@@ -47,6 +47,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <math.h>
 #include <io.h>
 #include <direct.h>
 
@@ -68,7 +69,7 @@
 #define RELEASE(p)      do { if (p) { (p)->lpVtbl->Release(p); (p) = NULL; } } while (0)
 
 #define ENG_MAX_OBJECTS   4096
-#define ENG_HELPER_CONSTANTS 8   /* the helper passes' root constants (b0) */
+#define ENG_HELPER_CONSTANTS 16  /* the helper passes' root constants (b0) */
 #define ENG_MAX_PIPES     4096
 #define ENG_MAX_RECORDS   8192
 #define ENG_MAX_VIEWS     256
@@ -370,6 +371,14 @@ static ID3D12PipelineState* s_present_pso, *s_fxaa_pso;   /* rsx_present_passes.
 static ID3D12PipelineState* s_present_hdr_pso;   /* kPresentHdrHLSL: into an scRGB back buffer (RSX_HDR) */
 static ID3D12PipelineState* s_overlay_hdr_pso;   /* kOverlayHdrHLSL: the host overlay over it (eng_overlay_draw) */
 int rsx_aa_mode(void);                                    /* rsx_draw_engine.c */
+/* RSX_UPSCALE=fsr: FidelityFX Super Resolution 1.0 (AMD, MIT, third_party/fsr1)
+ * on a frame smaller than its place in the window: EASU enlarges it to that
+ * size, RCAS sharpens it (RSX_FSR_SHARPNESS: stops of less sharpening, 0 the
+ * most, default 0.25), and the present blit is then one tap. After FXAA, if
+ * that is on. Not with an HDR back buffer, whose present reads the frame's
+ * own pixels against the HDR plane. */
+int rsx_upscale_mode(void);                               /* rsx_draw_engine.c */
+static ID3D12PipelineState* s_easu_pso, *s_rcas_pso;
 static ID3D12Resource* s_null_tex;
 static SRWLOCK s_pipe_lock = SRWLOCK_INIT;
 static int s_vsync = 1;
@@ -1335,6 +1344,7 @@ static HWND eng_create_window(u32 width, u32 height, const char* title)
 /* ---- helper shaders: present blit, depth resolve, depth pack --------------- */
 
 #include "rsx_present_passes.h"
+#include "../../third_party/fsr1/fsr1_hlsl.h"   /* kFsr1FfxA, kFsr1FfxFsr1 */
 
 static const char kHelperHLSL[] =
     "struct VSOut { float4 pos : SV_Position; float2 uv : TEXCOORD0; };\n"
@@ -2263,6 +2273,47 @@ static int eng_init_device(u32 width, u32 height)
           ID3DBlob* pf = eng_compile(kPresentHLSL, sizeof kPresentHLSL - 1, "ps_fxaa", "ps_5_0", "present fxaa");
           if (pvs && pa) s_present_pso = eng_helper_pso(pvs, pa, DXGI_FORMAT_R8G8B8A8_UNORM);
           if (pvs && pf) s_fxaa_pso = eng_helper_pso(pvs, pf, DXGI_FORMAT_R8G8B8A8_UNORM);
+          if (pvs && !s_easu_pso) {   /* RSX_UPSCALE=fsr: its two passes over the FidelityFX headers' text */
+              static const char kHead[] = "#define A_GPU 1\n#define A_HLSL 1\n";
+              static const char kMid[] =
+                  "cbuffer FsrConstants : register(b0) { uint4 fc0; uint4 fc1; uint4 fc2; uint4 fc3; };\n"
+                  "Texture2D<float4> src : register(t0);\n"
+                  "SamplerState smp : register(s1);\n"
+                  "#define FSR_EASU_F 1\n"
+                  "AF4 FsrEasuRF(AF2 p) { return src.GatherRed(smp, p, ASU2(0, 0)); }\n"
+                  "AF4 FsrEasuGF(AF2 p) { return src.GatherGreen(smp, p, ASU2(0, 0)); }\n"
+                  "AF4 FsrEasuBF(AF2 p) { return src.GatherBlue(smp, p, ASU2(0, 0)); }\n"
+                  "#define FSR_RCAS_F 1\n"
+                  "AF4 FsrRcasLoadF(ASU2 p) { return src.Load(int3(p, 0)); }\n"
+                  "void FsrRcasInputF(inout AF1 r, inout AF1 g, inout AF1 b) {}\n";
+              static const char kTail[] =
+                  "struct VSOut { float4 pos : SV_Position; float2 uv : TEXCOORD0; };\n"
+                  "float4 ps_easu(VSOut i) : SV_Target {\n"
+                  "    AF3 c; FsrEasuF(c, AU2(i.pos.xy), fc0, fc1, fc2, fc3); return float4(c, 1.0);\n"
+                  "}\n"
+                  "float4 ps_rcas(VSOut i) : SV_Target {\n"
+                  "    AF1 r, g, b; FsrRcasF(r, g, b, AU2(i.pos.xy), fc0); return float4(r, g, b, 1.0);\n"
+                  "}\n";
+              const char* part[5] = { kHead, kFsr1FfxA, kMid, kFsr1FfxFsr1, kTail };
+              const size_t len[5] = { sizeof kHead - 1, sizeof kFsr1FfxA - 1, sizeof kMid - 1, sizeof kFsr1FfxFsr1 - 1,
+                                      sizeof kTail - 1 };
+              size_t n = 0;
+              for (int i = 0; i < 5; i++) n += len[i];
+              char* text = (char*)malloc(n + 1);
+              if (text) {
+                  char* w = text;
+                  for (int i = 0; i < 5; i++) { memcpy(w, part[i], len[i]); w += len[i]; }
+                  *w = 0;
+                  ID3DBlob* pe = eng_compile(text, (u32)n, "ps_easu", "ps_5_0", "fsr easu");
+                  ID3DBlob* pr = eng_compile(text, (u32)n, "ps_rcas", "ps_5_0", "fsr rcas");
+                  if (pe && pr) {
+                      s_easu_pso = eng_helper_pso(pvs, pe, DXGI_FORMAT_R8G8B8A8_UNORM);
+                      s_rcas_pso = eng_helper_pso(pvs, pr, DXGI_FORMAT_R8G8B8A8_UNORM);
+                  }
+                  RELEASE(pe); RELEASE(pr);
+                  free(text);
+              }
+          }
           RELEASE(pvs); RELEASE(pa); RELEASE(pf); }
         { ID3DBlob* hvs = eng_compile(kPresentHdrHLSL, sizeof kPresentHdrHLSL - 1, "vs_main", "vs_5_0", "present hdr vs");
           ID3DBlob* hps = eng_compile(kPresentHdrHLSL, sizeof kPresentHdrHLSL - 1, "ps_blit_area_hdr", "ps_5_0", "present hdr");
@@ -4784,6 +4835,30 @@ static u32 eng_aa_target(u32 w, u32 h)
     return handle;
 }
 
+/* FSR 1.0's two targets (RSX_UPSCALE=fsr), the size of the frame's place in
+ * the window: EASU's, and RCAS's, which the present blit then shows. As the
+ * FXAA one, objects with no guest size. s_up_shown: the second while the last
+ * present used it (the frame grab shows what the window got), else 0. */
+static u32 s_up_obj[2], s_up_shown;
+static u32 eng_up_target(int i, u32 w, u32 h)
+{
+    EngObj* o = eng_obj(s_up_obj[i]);
+    if (o && o->w == w && o->h == h) return s_up_obj[i];
+    if (o) eng_obj_release(NULL, s_up_obj[i]);
+    s_up_obj[i] = 0;
+    D3D12_CLEAR_VALUE cv = {0}; cv.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    ID3D12Resource* t = make_texture(DXGI_FORMAT_R8G8B8A8_UNORM, w, h, 1, 1, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+                                     D3D12_RESOURCE_STATE_RENDER_TARGET, &cv);
+    const u32 handle = eng_obj_add(t, OBJ_COLOR, DXGI_FORMAT_R8G8B8A8_UNORM, w, h, 1, 1, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    if (!handle) return 0;
+    s_obj[handle - 1].gw = s_obj[handle - 1].gh = 0;
+    eng_write_srv(handle, t, DXGI_FORMAT_R8G8B8A8_UNORM, 1, 1, D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING);
+    CALL(s_dev, CreateRenderTargetView, t, NULL, obj_rtv(handle));
+    s_obj[handle - 1].has_rtv = 1;
+    s_up_obj[i] = handle;
+    return handle;
+}
+
 /* s_walker_tid (above eng_pso): the thread that encodes -- PSO time there is walker time. */
 /* The overlay's RGBA8 target while the back buffer is HDR (eng_overlay_draw),
  * the window's size: made or made again; 0 if it cannot be. */
@@ -4904,6 +4979,47 @@ static void eng_submit(u32 present_surface, int wait)
                     eng_fullscreen_pass(s_fxaa_pso, obj_rtv(aa), src->w, src->h, obj_srv(present_surface));
                     res_transition(ao->res, &ao->state, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
                     src = ao; shown = aa;
+                }
+            }
+            /* RSX_UPSCALE=fsr: a frame smaller than its place in the window is
+             * enlarged to that size by FSR 1.0 -- EASU, then RCAS -- and the blit
+             * below is one tap. */
+            s_up_shown = 0;
+            if (!s_headless && !s_hdr_on && rsx_upscale_mode() == 1 && s_easu_pso && s_rcas_pso) {
+                float uvp[4]; int urect[4];
+                rsx_present_layout(src->w, src->h, s_win_w, s_win_h, uvp, urect);
+                const u32 uw = (u32)(uvp[2] + 0.5f), uh = (u32)(uvp[3] + 0.5f);
+                if ((uw > src->w + 1 || uh > src->h + 1) && uw <= 16384 && uh <= 16384) {
+                    const u32 ua = eng_up_target(0, uw, uh), ub = eng_up_target(1, uw, uh);
+                    EngObj* oa = eng_obj(ua); EngObj* ob = eng_obj(ub);
+                    if (oa && ob && oa->res && ob->res) {
+                        static float sharp = -1.0f;   /* RSX_FSR_SHARPNESS: stops of less sharpening */
+                        if (sharp < 0.0f) {
+                            const char* e = getenv("RSX_FSR_SHARPNESS");
+                            sharp = e && *e ? (float)atof(e) : 0.25f;
+                            if (!(sharp >= 0.0f && sharp <= 2.0f)) sharp = 0.25f;
+                        }
+                        /* the constants as ffx_fsr1.h's FsrEasuCon and FsrRcasCon make them */
+                        const float iw = (float)src->w, ih = (float)src->h;
+                        const float ec[16] = { iw / (float)uw, ih / (float)uh, 0.5f * iw / (float)uw - 0.5f, 0.5f * ih / (float)uh - 0.5f,
+                                               1.0f / iw, 1.0f / ih, 1.0f / iw, -1.0f / ih,
+                                               -1.0f / iw, 2.0f / ih, 1.0f / iw, 2.0f / ih,
+                                               0.0f, 4.0f / ih, 0.0f, 0.0f };
+                        float rc[16] = { 0 };
+                        rc[0] = (float)pow(2.0, -(double)sharp);
+                        res_transition(oa->res, &oa->state, D3D12_RESOURCE_STATE_RENDER_TARGET);
+                        res_transition(src->res, &src->state, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+                        bar_flush();
+                        eng_helper_constants(ec, 16);
+                        eng_fullscreen_pass(s_easu_pso, obj_rtv(ua), uw, uh, obj_srv(shown));
+                        res_transition(oa->res, &oa->state, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+                        res_transition(ob->res, &ob->state, D3D12_RESOURCE_STATE_RENDER_TARGET);
+                        bar_flush();
+                        eng_helper_constants(rc, 16);
+                        eng_fullscreen_pass(s_rcas_pso, obj_rtv(ub), uw, uh, obj_srv(ua));
+                        res_transition(ob->res, &ob->state, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+                        src = ob; shown = ub; s_up_shown = ub;
+                    }
                 }
             }
             D3D12_RESOURCE_STATES st = before;
@@ -5179,7 +5295,8 @@ static void eng_present(void* user, u32 surface)
     if (!eng_owner(surface)) { eng_submit(0, 0); return; }
     eng_submit(surface, 0);
     /* The frame grab shows what was presented: after FXAA when it is on. */
-    eng_dump_frame(rsx_aa_mode() == 1 && s_aa_obj && !s_headless ? s_aa_obj : surface);
+    eng_dump_frame(s_up_shown && !s_headless ? s_up_shown
+                   : rsx_aa_mode() == 1 && s_aa_obj && !s_headless ? s_aa_obj : surface);
 }
 
 static const rsx_draw_backend s_engine_backend = {
@@ -5234,6 +5351,7 @@ static void eng_release_device(void)
     RELEASE(s_zero_cb); RELEASE(s_readback); s_readback_cap = 0; RELEASE(s_aux_alloc);
     RELEASE(s_null_tex); RELEASE(s_blit_pso); RELEASE(s_depth_pso); RELEASE(s_depth_pack_pso);
     RELEASE(s_present_pso); RELEASE(s_fxaa_pso); RELEASE(s_present_hdr_pso); rsx_hdr_display_release();
+    RELEASE(s_easu_pso); RELEASE(s_rcas_pso);
     RELEASE(s_plane); RELEASE(s_plane_rtv); RELEASE(s_plane_srv); s_plane_w = s_plane_h = s_plane_surface = 0;
     RELEASE(s_overlay_hdr_pso); RELEASE(s_ovl); RELEASE(s_ovl_rtv); RELEASE(s_ovl_srv); s_ovl_w = s_ovl_h = 0;
     RELEASE(s_depth_ms_pso); RELEASE(s_depth_pack_ms_pso); RELEASE(s_zcopy_ms_pso);

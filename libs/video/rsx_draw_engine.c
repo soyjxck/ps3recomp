@@ -1644,6 +1644,20 @@ int rsx_aa_mode(void)
     return g_rsx_aa;
 }
 
+/* RSX_UPSCALE: fsr (1) -- a frame smaller than its place in the window is
+ * enlarged at present with FidelityFX Super Resolution 1.0 (third_party/fsr1;
+ * the Direct3D 12 engine's eng_submit) instead of the filtered blit alone.
+ * Read on first use; the port's settings may set it while running. */
+int g_rsx_upscale = -1;
+int rsx_upscale_mode(void)
+{
+    if (g_rsx_upscale < 0) {
+        const char* e = getenv("RSX_UPSCALE");
+        g_rsx_upscale = e && (!strcmp(e, "fsr") || !strcmp(e, "fsr1") || !strcmp(e, "FSR")) ? 1 : 0;
+    }
+    return g_rsx_upscale;
+}
+
 /* Set (by the port's settings page) when RSX_VSYNC / RSX_DISPLAY /
  * RSX_WINDOW have changed; the backend applies them at its next message
  * pump and clears it. */

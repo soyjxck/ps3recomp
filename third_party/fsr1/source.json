@@ -1,0 +1,34 @@
+{
+  "repository": "https://github.com/GPUOpen-Effects/FidelityFX-FSR",
+  "commit": "a21ffb8f6c13233ba336352bdff293894c706575",
+  "license": "MIT",
+  "upstream_files": [
+    {
+      "path": "ffx_a.h",
+      "upstream_path": "ffx-fsr/ffx_a.h",
+      "sha256": "c82c2092e0739121f9c26aee5b6afec765d44466f010518cbc43fdbc6dcbc7b7"
+    },
+    {
+      "path": "ffx_fsr1.h",
+      "upstream_path": "ffx-fsr/ffx_fsr1.h",
+      "sha256": "6d16231b29f0537f7737aebdb4affabba6da114247fecb8da93b060511659ce0"
+    },
+    {
+      "path": "LICENSE.txt",
+      "upstream_path": "license.txt",
+      "sha256": "84bb6af6a570cc2d737b1d530534139592c89f5a9114e4c6aabf0fb8e7762375"
+    }
+  ],
+  "local_files": [
+    {
+      "path": "fsr1_hlsl.h",
+      "origin": "generated, not vendored: gen_fsr1_hlsl.py output from ffx_a.h + ffx_fsr1.h (their text without comment-only lines, as byte arrays); regenerating reproduces it byte for byte",
+      "sha256": "b10d8ad90e14939afddc926b0fde0b932f0965ea32aaa20ca9472eae085007fa"
+    },
+    {
+      "path": "gen_fsr1_hlsl.py",
+      "origin": "written for this repository: regenerates fsr1_hlsl.h",
+      "sha256": "c2e97ee9423c319826c45a94f32c10629813391529df1c8357c8101e459ca708"
+    }
+  ]
+}
