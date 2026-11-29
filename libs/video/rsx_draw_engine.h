@@ -345,6 +345,12 @@ typedef struct rsx_draw_backend {
      * above such a shader's text; zero leaves the RGBA16F plane (rgb what
      * went to the frame, a how many times brighter it was). */
     int hdr_plane_packed;
+    /* Optional. The vertex constants (the 512 rows) the same draw had in the
+     * last frame, for the next draw only: a backend whose temporal upscaler
+     * wants each surface's own motion (g_rsx_motion_on) draws the geometry
+     * again with both sets. Called only for an opaque draw of the title's
+     * view whose constants changed, after bind_vs_constants. */
+    void (*bind_vs_constants_prev)(void* user, const void* data, u32 bytes);
 } rsx_draw_backend;
 
 /* ---- the engine --------------------------------------------------------- */
@@ -456,6 +462,11 @@ enum {
 int   rsx_upscale_mode(void);
 /* The scene's size as a fraction of the frame's, each way (RSX_UPSCALE_QUALITY). */
 float rsx_render_fraction(void);
+/* RSX_FRAMEGEN: 1 (fsr) -- a frame made between each two the title draws, by
+ * the FidelityFX library's own swap chain (rsx_upscalers.h; Direct3D 12). It
+ * needs what a temporal upscaler is given, so with none chosen FSR is used
+ * at the frame's own size. 0 off. */
+int   rsx_framegen_mode(void);
 
 /* What a temporal upscaler needs of the title's view, for the backend.
  *
@@ -485,6 +496,8 @@ float rsx_render_fraction(void);
  * outputs alone. */
 void rsx_view_constants_set(int first, int translation);
 extern float g_rsx_jitter[2];
+/* Set by a backend while it wants bind_vs_constants_prev (above). */
+extern int g_rsx_motion_on;
 u32  rsx_view_frame(float view_proj[16], float translation[3], float xf[8]);
 
 /* The draws of the last frame presented. */

@@ -61,6 +61,44 @@ void rsx_up_close(void);
  * a successful open, else the library's plain name. */
 const char* rsx_up_name(int mode);
 
+/* ---- frame generation (RSX_FRAMEGEN=fsr) ------------------------------------
+ * AMD's, through the FidelityFX API: amd_fidelityfx_framegeneration_dx12.dll
+ * beside the loader. The library owns the window's swap chain: a proxy that
+ * the engine presents into as into any other, and that shows a frame of its
+ * own making between each two. It works on any GPU, with any upscaler. */
+
+/* The window's swap chain made by the library instead of DXGI: device
+ * (ID3D12Device*), queue (ID3D12CommandQueue*), factory (IDXGIFactory*), hwnd,
+ * desc (const DXGI_SWAP_CHAIN_DESC1*). *swapchain receives an
+ * IDXGISwapChain4* the caller owns. 0 (and a line on stderr) when the
+ * library is not there or refuses: the caller makes an ordinary one. */
+int  rsx_fg_swapchain(void* device, void* queue, void* factory, void* hwnd, const void* desc, void** swapchain);
+
+/* What the library is told before each present. With enabled = 0 the frame
+ * is shown alone (a frame with no view: a menu, a movie). */
+typedef struct rsx_fg_frame {
+    void*    list;                  /* ID3D12GraphicsCommandList*, open: the frame's own */
+    void*    depth;                 /* as rsx_up_frame's */
+    void*    motion;
+    void*    hudless;               /* the back buffer's picture without the title's interface (same size and
+                                       format, a shader-resource state), or NULL */
+    uint32_t render_w, render_h;    /* depth's and motion's size */
+    uint32_t display_w, display_h;  /* the swap chain's */
+    uint32_t format;                /* its DXGI_FORMAT */
+    int      hdr;                   /* it is scRGB */
+    int      enabled;
+    int      rect[4];               /* the picture's place in the window (x, y, w, h); w = 0: all of it */
+    float    jitter_x, jitter_y, frame_ms;
+    int      reset;
+    float    fov_y, z_near, z_far;
+    float    cam_pos[3], cam_right[3], cam_up[3], cam_fwd[3];   /* world space */
+} rsx_fg_frame;
+/* 1 when the library took the frame (it will generate one unless enabled = 0). */
+int  rsx_fg_frame_begin(const rsx_fg_frame* f);
+/* Its contexts destroyed: before the swap chain's last reference is released,
+ * with the GPU idle. */
+void rsx_fg_close(void);
+
 #ifdef __cplusplus
 }
 #endif

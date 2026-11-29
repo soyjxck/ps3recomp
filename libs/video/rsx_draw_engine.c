@@ -1664,6 +1664,16 @@ int rsx_upscale_mode(void)
     return g_rsx_upscale;
 }
 
+int g_rsx_framegen = -1;
+int rsx_framegen_mode(void)
+{
+    if (g_rsx_framegen < 0) {
+        const char* e = getenv("RSX_FRAMEGEN");
+        g_rsx_framegen = e && (!strcmp(e, "fsr") || !strcmp(e, "fsr3") || !strcmp(e, "1")) ? 1 : 0;
+    }
+    return g_rsx_framegen;
+}
+
 /* RSX_UPSCALE_QUALITY: how much smaller than the frame the scene is drawn,
  * each way, while an upscaler is on: native (1, the upscaler as anti-aliasing
  * only), quality (1/1.5), balanced (1/1.7), performance (1/2), ultra (1/3),
@@ -1678,7 +1688,7 @@ float rsx_render_fraction(void)
     if (g_rsx_render_fraction < 0.0f) {
         const char* e = getenv("RSX_UPSCALE_QUALITY");
         const int mode = rsx_upscale_mode();
-        float f = mode >= RSX_UPSCALE_TAA ? 1.0f / 1.5f : 1.0f;
+        float f = mode >= RSX_UPSCALE_TAA ? 1.0f / 1.5f : 1.0f;   /* (frame generation alone: the frame's own size) */
         if (e && *e) {
             if (!strcmp(e, "native") || !strcmp(e, "aa")) f = 1.0f;
             else if (!strcmp(e, "quality")) f = 1.0f / 1.5f;
@@ -1723,6 +1733,112 @@ u32 rsx_view_frame(float view_proj[16], float translation[3], float xf[8])
     if (translation) memcpy(translation, s_view_pre, 3 * sizeof(float));
     if (xf) memcpy(xf, s_view_xf, sizeof s_view_xf);
     return s_view_draws;
+}
+
+/* An object's own motion (rsx_draw_backend.bind_vs_constants_prev): the
+ * vertex constants each opaque draw of the view had in the last frame. A draw
+ * is found again by its vertex program, where its first attribute and its
+ * indices are in the guest's memory, and its size. A mesh drawn several
+ * times in a frame (a row of the same prop) is paired with the nearest of
+ * its last-frame draws -- the one whose constants differ least -- not the
+ * one in the same turn: their order changes as the camera moves, and the
+ * wrong pairing is a prop that "jumped" from its neighbour's place. Two
+ * tables, this frame's and the last's, swapped at each new frame. Kept only
+ * while a backend asks (g_rsx_motion_on); RSX_OBJECT_MOTION=0 leaves it out. */
+int g_rsx_motion_on;
+#define ENG_PREV_SLOTS 2048u
+#define ENG_PREV_BYTES (RSX_DSP_NUM_CONSTANTS * 16u)
+#define ENG_PREV_TURNS 48u     /* draws of one mesh in a frame that are told apart */
+typedef struct { u64 key; u32 frame, taken; u8 c[ENG_PREV_BYTES]; } eng_prev_entry;
+static eng_prev_entry* s_prev[2];
+static u32 s_prev_frame = ~0u; static int s_prev_now;
+static struct { u64 key; u32 frame, n; } s_prev_turn[1024];
+static eng_prev_entry* eng_prev_find(eng_prev_entry* tab, u64 key, int make, u32 frame)
+{
+    eng_prev_entry* spare = NULL;
+    for (u32 p = 0; p < 12; p++) {
+        eng_prev_entry* q = &tab[(u32)((key >> 13) + p) % ENG_PREV_SLOTS];
+        if (q->key == key && q->frame == frame) return q;
+        if (!spare && (!q->key || q->frame != frame)) spare = q;
+    }
+    return make ? spare : NULL;
+}
+/* How far apart two sets of constants are: the sum of their differences. */
+static float eng_prev_distance(const u8* a, const u8* b, float stop)
+{
+    const float* fa = (const float*)(const void*)a; const float* fb = (const float*)(const void*)b;
+    float d = 0.0f;
+    for (u32 i = 0; i < ENG_PREV_BYTES / 4u; i += 4) {
+        if (!memcmp(&fa[i], &fb[i], 16)) continue;
+        for (u32 k = 0; k < 4; k++) {
+            float x = fa[i + k] - fb[i + k];
+            if (x < 0.0f) x = -x;
+            if (!(x < 1e30f)) x = 1e30f;   /* not a number, or infinite */
+            d += x;
+        }
+        if (d > stop) break;
+    }
+    return d;
+}
+static void eng_motion_prev(u64 vp_hash, u32 n_draw)
+{
+    static int off = -1;
+    if (off < 0) { const char* e = getenv("RSX_OBJECT_MOTION"); off = e && e[0] == '0'; }
+    if (off || !vp_hash) return;
+    { static int set = -1; static u64 only;   /* RSX_OBJECT_MOTION_VP=<hash>: that vertex program's draws only (a test) */
+      if (set < 0) { const char* e = getenv("RSX_OBJECT_MOTION_VP"); set = e && *e; only = set ? strtoull(e, 0, 16) : 0; }
+      if (set && vp_hash != only) return; }
+    if (!s_prev[0]) {
+        s_prev[0] = (eng_prev_entry*)calloc(ENG_PREV_SLOTS, sizeof(eng_prev_entry));
+        s_prev[1] = (eng_prev_entry*)calloc(ENG_PREV_SLOTS, sizeof(eng_prev_entry));
+        if (!s_prev[0] || !s_prev[1]) { free(s_prev[0]); free(s_prev[1]); s_prev[0] = s_prev[1] = NULL; return; }
+    }
+    if (s_prev_frame != g.frames) { s_prev_frame = g.frames; s_prev_now ^= 1; }
+    eng_prev_entry* now = s_prev[s_prev_now];
+    eng_prev_entry* last = s_prev[s_prev_now ^ 1];
+    rsx_dsp_vertex_attr a0; rsx_dsp_get_vertex_attr(&g.rsx, 0, &a0);
+    rsx_dsp_index_array ia; rsx_dsp_get_index_array(&g.rsx, &ia);
+    u64 key = vp_hash;
+    key = (key ^ a0.offset) * 0x9E3779B97F4A7C15ull;
+    key = (key ^ ((u64)a0.location << 40) ^ ((u64)ia.offset << 8) ^ ia.location) * 0x9E3779B97F4A7C15ull;
+    key = (key ^ n_draw) * 0x9E3779B97F4A7C15ull;
+    if (!key) key = 1;
+    /* its turn among this frame's draws of that mesh: where it is kept */
+    u32 turn = 0;
+    for (u32 p = 0; p < 8; p++) {
+        const u32 i = (u32)((key >> 20) + p) & 1023u;
+        if (s_prev_turn[i].key == key && s_prev_turn[i].frame == g.frames) { turn = s_prev_turn[i].n++; break; }
+        if (s_prev_turn[i].frame != g.frames) { s_prev_turn[i].key = key; s_prev_turn[i].frame = g.frames; s_prev_turn[i].n = 1; break; }
+    }
+    /* the nearest of the last frame's draws of it that no draw of this frame has taken */
+    eng_prev_entry* best = NULL; float best_d = 3.0e38f; u32 found = 0;
+    if (g.frames) {
+        for (u32 t = 0; t < ENG_PREV_TURNS; t++) {
+            eng_prev_entry* q = eng_prev_find(last, key ^ ((u64)(t + 1u) * 0xD6E8FEB86659FD93ull), 0, g.frames - 1u);
+            if (!q) break;
+            found++;
+            if (q->taken == g.frames) continue;
+            if (!t && !eng_prev_find(last, key ^ (2ull * 0xD6E8FEB86659FD93ull), 0, g.frames - 1u)) { best = q; break; }   /* the only one */
+            const float d = eng_prev_distance(q->c, (const u8*)g.rsx.constants, best_d);
+            if (d < best_d) { best_d = d; best = q; }
+        }
+    }
+    { static int lg = -1; static u32 from;   /* RSX_OBJECT_MOTION_LOG=<frame>: every such draw from that frame */
+      if (lg < 0) { const char* le = getenv("RSX_OBJECT_MOTION_LOG"); lg = le ? 1 : 0; from = le ? (u32)atoi(le) : 0; }
+      if (lg && g.frames >= from)
+          fprintf(stderr, "[object-motion] f%u vp %016llx attr0 %u/0x%08X idx %u/0x%08X n %u turn %u of %u last frame: %s\n", g.frames,
+                  (unsigned long long)vp_hash, a0.location, a0.offset, ia.location, ia.offset, n_draw, turn, found,
+                  !best ? "not drawn last frame" : memcmp(best->c, g.rsx.constants, ENG_PREV_BYTES) ? "moved" : "the same"); }
+    if (best) {
+        best->taken = g.frames;
+        if (memcmp(best->c, g.rsx.constants, ENG_PREV_BYTES) != 0)
+            g.be->bind_vs_constants_prev(g.be->user, best->c, ENG_PREV_BYTES);
+    }
+    if (turn >= ENG_PREV_TURNS) return;
+    eng_prev_entry* e = eng_prev_find(now, key ^ ((u64)(turn + 1u) * 0xD6E8FEB86659FD93ull), 1, g.frames);
+    if (!e) return;
+    e->key = key ^ ((u64)(turn + 1u) * 0xD6E8FEB86659FD93ull); e->frame = g.frames; e->taken = 0;
+    memcpy(e->c, g.rsx.constants, ENG_PREV_BYTES);
 }
 
 /* Set (by the port's settings page) when RSX_VSYNC / RSX_DISPLAY /
@@ -4955,6 +5071,7 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
     const float W = sf.clip_w ? (float)sf.clip_w : (float)g.width;
     const float H = sf.clip_h ? (float)sf.clip_h : (float)g.height;
     float xf[8] = { 1, 1, 1, 0, 0, 0, 0, 0 };
+    int motion_prev = 0;   /* an opaque draw of the view: last frame's constants go to the backend (below) */
     if (vp.scale[0] != 0.0f || vp.translate[0] != 0.0f) {
         xf[0] = vp.scale[0] / (W * 0.5f);
         xf[1] = -(vp.scale[1] / (H * 0.5f));
@@ -4979,6 +5096,7 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
             g.surfaces[target].w == g.width && g.surfaces[target].h == g.height) {
             const u8* vu = NULL; u32 vn = 0;
             if (eng_guest_programs(&vu, &vn, NULL, NULL) && eng_vp_reads_view(vu, vn)) {
+                motion_prev = rs.depth_write && g_rsx_motion_on && g.be->bind_vs_constants_prev;
                 if (rs.depth_write) {
                     memcpy(s_view_proj, g.rsx.constants[eng_view_first()], sizeof s_view_proj);
                     if (s_view_trans >= 0) memcpy(s_view_pre, g.rsx.constants[s_view_trans], sizeof s_view_pre);
@@ -5089,6 +5207,9 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
         !g.be->reuse_vs_constants(g.be->user))
         g.be->bind_vs_constants(g.be->user, g.vp_cb, ENG_VP_CB_BYTES);
     g.vp_cb_bound = 1;
+    /* (after bind_targets: a backend may hand its work over there, and what
+     * is staged before that is not this draw's) */
+    if (motion_prev) eng_motion_prev(s_vpi.valid && s_vpi.hash_valid ? s_vpi.hash : 0, n_draw);
     g.be->bind_ps_constants(g.be->user, g.fp_cb, fp_bytes);
     g.be->bind_textures(g.be->user, textures, samplers, tex_mask);
     g.be->bind_vertex_textures(g.be->user, vtextures, vsamplers, vtex_mask);

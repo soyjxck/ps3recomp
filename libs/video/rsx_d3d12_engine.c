@@ -191,7 +191,17 @@ static u32 s_scale_min = 64;
 static float s_out_scale = 1.0f;
 static int s_split;
 static int s_up_mode;                            /* rsx_upscale_mode() as last applied */
+extern int g_rsx_motion_on;                      /* rsx_draw_engine.c */
 float rsx_render_fraction(void);                 /* rsx_draw_engine.c */
+/* RSX_FRAMEGEN=fsr (rsx_framegen_mode): the window's swap chain is the
+ * FidelityFX library's (rsx_upscalers.h), which shows a frame of its own
+ * making between each two presented. s_fg_want: asked for; s_fg_on: the
+ * swap chain in use is the library's. It is given the frame's depth, motion
+ * and view before each present (eng_framegen_frame), so a temporal upscaler
+ * runs while it is on: FSR at the frame's own size when none is chosen. Not
+ * in exclusive full screen, nor headless. */
+int rsx_framegen_mode(void);                     /* rsx_draw_engine.c */
+static int s_fg_want, s_fg_on;
 extern volatile int g_rsx_display_reload;   /* rsx_draw_engine.c */
 static u32 s_win_w, s_win_h;                 /* the window and swap chain */
 typedef enum { DISP_WINDOWED = 0, DISP_BORDERLESS, DISP_FULLSCREEN } EngDisplayMode;
@@ -221,12 +231,15 @@ static void eng_read_scale(void)
     /* The frame's size, and the scene's within it. */
     s_out_scale = s_scale;
     s_up_mode = rsx_upscale_mode();
+    s_fg_want = rsx_framegen_mode() == 1;
+    if (s_fg_want && s_up_mode < RSX_UPSCALE_TAA) s_up_mode = RSX_UPSCALE_FSR3;   /* its inputs are a temporal upscaler's */
     const float frac = rsx_render_fraction();
     s_split = 0;
     if (frac < 0.999f || s_up_mode >= RSX_UPSCALE_TAA) {
         s_scale = s_out_scale * frac;
         s_split = 1;
     }
+    g_rsx_motion_on = s_up_mode >= RSX_UPSCALE_TAA;   /* each surface's own motion (eng_velocity_draw) */
 }
 /* The same for a display buffer's full-size image. */
 static u32 out_dim(u32 v) { u32 r = (u32)((float)v * s_out_scale + 0.5f); return v && !r ? 1u : r; }
@@ -250,6 +263,12 @@ typedef struct {
     ID3DBlob* ps2;
     ID3D12PipelineState* pso2[3];
     int failed2[3];
+    /* Object motion (eng_velocity_draw): the vertex program's text, kept
+     * while a temporal upscaler is on, and the build that runs it on this
+     * frame's and the last frame's constants, by topology class. */
+    char* vs_text;
+    ID3D12PipelineState* vel_pso[3];
+    int vel_failed[3], vel_asked[3];
     /* The same geometry with the snapshot-copy pixel shader (see
      * eng_encode_copy_draw), by topology class, for one target format. */
     ID3D12PipelineState* copy_pso[3];
@@ -332,6 +351,9 @@ typedef struct {
     u32   clear_rect[4];
     /* ENG_REC_UPLOAD: stage offset, subresource and footprint. */
     u32   up_off, up_sub, up_w, up_h, up_pitch;
+    /* The draw's vertex constants of the last frame (bind_vs_constants_prev),
+     * staged; vsp_bytes 0: none. */
+    u32   vsp_off, vsp_bytes;
 } EngRecord;
 
 /* One UPLOAD-heap chunk, mapped for its whole life. What a submit stages is
@@ -430,6 +452,7 @@ int rsx_upscale_mode(void);                               /* rsx_draw_engine.c *
 static ID3D12PipelineState* s_easu_pso, *s_rcas_pso;
 /* The temporal upscalers' passes (rsx_temporal_passes.h; "temporal" below). */
 static ID3D12PipelineState* s_motion_pso, *s_taa_pso, *s_taa_out_pso, *s_up_in_pso, *s_motion_show_pso;
+static ID3DBlob* s_vel_ps;   /* kVelocityPS: an "again" draw's pixel shader (object motion) */
 static ID3D12Resource* s_null_tex;
 static SRWLOCK s_pipe_lock = SRWLOCK_INIT;
 static int s_vsync = 1;
@@ -1969,15 +1992,17 @@ static int eng_make_root_signatures(void)
     r_ps_smp.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER; r_ps_smp.NumDescriptors = RSX_BE_MAX_TEXTURES;
     r_vs_srv.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;     r_vs_srv.NumDescriptors = RSX_BE_MAX_VERTEX_TEXTURES; r_vs_srv.BaseShaderRegister = 16;
     r_vs_smp.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER; r_vs_smp.NumDescriptors = RSX_BE_MAX_VERTEX_TEXTURES;
-    D3D12_ROOT_PARAMETER p[6] = {0};
+    D3D12_ROOT_PARAMETER p[7] = {0};
     p[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV; p[0].Descriptor.ShaderRegister = 0; p[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_VERTEX;
     p[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE; p[1].DescriptorTable.NumDescriptorRanges = 1; p[1].DescriptorTable.pDescriptorRanges = &r_ps_srv; p[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
     p[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE; p[2].DescriptorTable.NumDescriptorRanges = 1; p[2].DescriptorTable.pDescriptorRanges = &r_ps_smp; p[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
     p[3].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE; p[3].DescriptorTable.NumDescriptorRanges = 1; p[3].DescriptorTable.pDescriptorRanges = &r_vs_srv; p[3].ShaderVisibility = D3D12_SHADER_VISIBILITY_VERTEX;
     p[4].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV; p[4].Descriptor.ShaderRegister = 1; p[4].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
     p[5].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE; p[5].DescriptorTable.NumDescriptorRanges = 1; p[5].DescriptorTable.pDescriptorRanges = &r_vs_smp; p[5].ShaderVisibility = D3D12_SHADER_VISIBILITY_VERTEX;
+    /* b2, vertex: the last frame's vertex constants, for an "again" draw (object motion) */
+    p[6].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV; p[6].Descriptor.ShaderRegister = 2; p[6].ShaderVisibility = D3D12_SHADER_VISIBILITY_VERTEX;
     D3D12_ROOT_SIGNATURE_DESC rd = {0};
-    rd.NumParameters = 6; rd.pParameters = p;
+    rd.NumParameters = 7; rd.pParameters = p;
     rd.Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
     ID3DBlob* sig = NULL; ID3DBlob* err = NULL;
     if (FAILED(D3D12SerializeRootSignature(&rd, D3D_ROOT_SIGNATURE_VERSION_1, &sig, &err))) {
@@ -2135,7 +2160,20 @@ static int eng_swapchain_create(IDXGIFactory4* factory)
         fsd.Scaling = DXGI_MODE_SCALING_UNSPECIFIED;
         fsd.ScanlineOrdering = DXGI_MODE_SCANLINE_ORDER_UNSPECIFIED;
     }
-    hr = CALL(factory, CreateSwapChainForHwnd, (IUnknown*)s_queue, s_hwnd, &sd, &fsd, NULL, &sc1);
+    /* RSX_FRAMEGEN: the library's swap chain where it can be had (a window
+     * or a borderless one), else DXGI's as ever. */
+    s_fg_on = 0;
+    hr = E_FAIL;
+    if (s_fg_want && s_display != DISP_FULLSCREEN) {
+        void* fg_swap = NULL;
+        if (rsx_fg_swapchain(s_dev, s_queue, factory, s_hwnd, &sd, &fg_swap) && fg_swap) {
+            sc1 = (IDXGISwapChain1*)fg_swap;
+            s_fg_on = 1;
+            hr = S_OK;
+        }
+    }
+    if (!s_fg_on)
+        hr = CALL(factory, CreateSwapChainForHwnd, (IUnknown*)s_queue, s_hwnd, &sd, &fsd, NULL, &sc1);
     if (FAILED(hr) && s_display == DISP_FULLSCREEN) {
         /* The output refused the mode: fall back to a borderless window
          * of the same size rather than no window at all. */
@@ -2353,6 +2391,7 @@ static int eng_init_device(u32 width, u32 height)
               if (tvs && tm) s_motion_pso = eng_helper_pso(tvs, tm, DXGI_FORMAT_R16G16_FLOAT);
               if (tvs && tt) s_taa_pso = eng_helper_pso(tvs, tt, DXGI_FORMAT_R16G16B16A16_FLOAT);
               if (tvs && to) s_taa_out_pso = eng_helper_pso(tvs, to, DXGI_FORMAT_R8G8B8A8_UNORM);
+              if (!s_vel_ps) s_vel_ps = eng_compile(kVelocityPS, sizeof kVelocityPS - 1, "main", "ps_5_0", "object motion ps");
               ID3DBlob* ti = eng_compile(kTemporalHLSL, sizeof kTemporalHLSL - 1, "ps_up_in", "ps_5_0", "upscaler input");
               if (tvs && ti) s_up_in_pso = eng_helper_pso(tvs, ti, DXGI_FORMAT_R16G16B16A16_FLOAT);
               RELEASE(ti);
@@ -2907,7 +2946,7 @@ static ID3DBlob* eng_fp_blob_at(const char* ps_hlsl, float scale)
 static ID3DBlob* eng_fp_blob(const char* ps_hlsl) { return eng_fp_blob_at(ps_hlsl, s_scale); }
 
 /* The entry, from shaders already compiled (eng_pipeline_create). */
-static u32 eng_pipeline_create_locked(ID3DBlob* vs, ID3DBlob* ps, const char* ps_hlsl,
+static u32 eng_pipeline_create_locked(ID3DBlob* vs, ID3DBlob* ps, const char* vs_hlsl, const char* ps_hlsl,
                                       const rsx_be_render_state* rs,
                                       const rsx_vertex_layout_plan* layout,
                                       u32 vertex_stride, rsx_be_format rt_fmt, u32 rt_count)
@@ -2923,6 +2962,7 @@ static u32 eng_pipeline_create_locked(ID3DBlob* vs, ID3DBlob* ps, const char* ps
     CALL0(vs, AddRef); CALL0(ps, AddRef);
     p->vs = vs; p->ps = ps;
     if (wp) p->ps_plain = _strdup(ps_hlsl);   /* at any scale: a rescale rebuilds from it */
+    if (g_rsx_motion_on && vs_hlsl) p->vs_text = _strdup(vs_hlsl);
     p->hdr_plane = strstr(ps_hlsl, "rsx_hdr_plane") != NULL;
     /* Input slot i carries attribute attrs[i] at i*16: the layout SLOT, as
      * rsx_metal_backend.m's eng_pipeline_create explains. */
@@ -3018,7 +3058,7 @@ static u32 eng_pipeline_create(void* user, const char* vs_hlsl, const char* ps_h
     ID3DBlob* ps = vs ? eng_fp_blob(ps_hlsl) : NULL;
     if (!vs || !ps) return 0;
     AcquireSRWLockExclusive(&s_pipe_lock);
-    const u32 h = eng_pipeline_create_locked(vs, ps, ps_hlsl, rs, layout, vertex_stride, rt_fmt, rt_count);
+    const u32 h = eng_pipeline_create_locked(vs, ps, vs_hlsl, ps_hlsl, rs, layout, vertex_stride, rt_fmt, rt_count);
     ReleaseSRWLockExclusive(&s_pipe_lock);
     /* The pipeline state for triangles too, here: this runs on the draw
      * engine's build thread (RSX_ASYNC_SHADERS), and a state object is the
@@ -3298,6 +3338,13 @@ static int eng_reuse_vs_constants(void* user)
     s_pending.vs_cb_bytes = s_vs_cb_bytes;
     return 1;
 }
+extern int g_rsx_motion_on;   /* rsx_draw_engine.c */
+static void eng_bind_vs_constants_prev(void* user, const void* data, u32 bytes)
+{
+    (void)user;
+    if (!eng_stage_copy(data, bytes, &s_pending.vsp_off)) bytes = 0;
+    s_pending.vsp_bytes = bytes;
+}
 static void eng_bind_ps_constants(void* user, const void* data, u32 bytes)
 {
     (void)user;
@@ -3343,6 +3390,7 @@ static void eng_draw(void* user, rsx_topology topology, const void* vertices, u3
     r->vb_off = vb_off; r->stride = stride; r->vertex_count = vertex_count;
     r->ib_off = ib_off; r->index_count = indices ? index_count : 0;
     r->vis = s_vis_cur;
+    s_pending.vsp_bytes = 0;   /* (they were this draw's) */
 }
 static void eng_draw_buffer(void* user, rsx_topology topology, u32 buffer, u32 vb_off,
                             u32 vertex_count, u32 stride, u32 ib_off, u32 index_count)
@@ -3356,6 +3404,7 @@ static void eng_draw_buffer(void* user, rsx_topology topology, u32 buffer, u32 v
     r->vb_off = vb_off; r->stride = stride; r->vertex_count = vertex_count;
     r->ib_off = ib_off; r->index_count = index_count;
     r->vis = s_vis_cur;
+    s_pending.vsp_bytes = 0;   /* (they were this draw's) */
 }
 
 static void eng_clear_color(void* user, u32 surface, const float rgba[4])
@@ -4062,6 +4111,159 @@ static void eng_ms_apply(int want)
     fprintf(stderr, "[RSX d3d12] MSAA %s\n", s_ms_n > 1 ? (s_ms_n == 2 ? "x2" : s_ms_n == 4 ? "x4" : "x8") : "off");
 }
 
+/* ---- object motion ----------------------------------------------------------------
+ *
+ * The motion made from depth and the view (eng_temporal_inputs) is the
+ * camera's: a character running in front of it would be told to have moved
+ * with the ground behind. So each opaque draw of the view whose vertex
+ * constants changed since the last frame (the draw engine hands those over:
+ * bind_vs_constants_prev) is drawn again, right after itself, into a target
+ * of its own (s_om_obj, RGBA32F, the scene's size) with the scene's depth
+ * bound for testing only: by a build of its pipeline whose vertex shader is
+ * the title's vertex program twice -- once as it is, once with every constant
+ * read from the last frame's -- and whose pixel shader writes the difference
+ * of the two positions in UV with the pixel's depth. Bones, a moving prop and
+ * the camera are all in the constants, so nothing about the title's programs
+ * needs to be known. The motion pass then takes a pixel's own motion where its
+ * depth is still the scene's there (not hidden since, not an alpha-tested
+ * hole) and the camera's elsewhere.
+ *
+ * The build is made on the copy pipelines' thread; until it is ready the
+ * draw has the camera's motion. */
+static u32 s_om_obj;
+static u32 s_om_frame;                 /* the present number + 1 of its last clear */
+
+/* The vertex program's text with a second run of it on the last frame's
+ * constants (vp_p, at b2): rsx_cur and rsx_prev, and a main that passes on
+ * both positions. NULL if the text is not of the decompiler's shape. */
+static char* eng_vel_vs_text(const char* vs)
+{
+    static const char kOff[] = "    float4 vp_posoffset;\n";
+    static const char kMain[] = "VSOutput main(VSInput input) {\n";
+    static const char kPrevCb[] = "};\ncbuffer VPPrev : register(b2) { float4 vp_p[512]; };\n";
+    static const char kCur[] = "VSOutput rsx_cur(VSInput input) {\n";
+    static const char kPrev[] = "#define vp_c vp_p\nVSOutput rsx_prev(VSInput input) {\n";
+    static const char kTail[] =
+        "#undef vp_c\n"
+        "struct VelOutput { float4 pos:SV_Position; float4 cur:TEXCOORD0; float4 prev:TEXCOORD1; };\n"
+        "VelOutput main(VSInput input) {\n"
+        "    VSOutput a = rsx_cur(input); VSOutput b = rsx_prev(input);\n"
+        "    VelOutput v; v.pos = a.pos; v.cur = a.pos; v.prev = b.pos; return v;\n"
+        "}\n";
+    const char* off = strstr(vs, kOff);
+    const char* cb_end = off ? strstr(off, "};\n") : NULL;
+    const char* mn = strstr(vs, kMain);
+    if (!cb_end || !mn || mn < cb_end || strstr(mn + 1, kMain)) return NULL;
+    const char* body = mn + sizeof kMain - 1;
+    const size_t body_len = strlen(body);
+    const size_t n = (size_t)(cb_end - vs) + sizeof kPrevCb + (size_t)(mn - (cb_end + 3)) + sizeof kCur + body_len +
+                     sizeof kPrev + body_len + sizeof kTail + 8;
+    char* out = (char*)malloc(n);
+    if (!out) return NULL;
+    char* w = out;
+    memcpy(w, vs, (size_t)(cb_end - vs)); w += cb_end - vs;
+    memcpy(w, kPrevCb, sizeof kPrevCb - 1); w += sizeof kPrevCb - 1;
+    memcpy(w, cb_end + 3, (size_t)(mn - (cb_end + 3))); w += mn - (cb_end + 3);
+    memcpy(w, kCur, sizeof kCur - 1); w += sizeof kCur - 1;
+    memcpy(w, body, body_len); w += body_len;
+    memcpy(w, kPrev, sizeof kPrev - 1); w += sizeof kPrev - 1;
+    memcpy(w, body, body_len); w += body_len;
+    memcpy(w, kTail, sizeof kTail); /* with its 0 */
+    return out;
+}
+
+static ID3D12PipelineState* eng_vel_pso_build(u32 pipeline, int cls)
+{
+    if (!s_vel_ps || !pipeline || pipeline > s_pipe_count) return NULL;
+    EngPipeline* p = &s_pipe[pipeline - 1];
+    if (!p->vs_text || p->vel_failed[cls]) return NULL;
+    if (p->vel_pso[cls]) return p->vel_pso[cls];
+    char* text = eng_vel_vs_text(p->vs_text);
+    ID3DBlob* vs = text ? eng_shader(text, 0, "vpv") : NULL;
+    free(text);
+    ID3D12PipelineState* pso = NULL;
+    HRESULT hr = E_FAIL;
+    if (vs) {
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC pd = p->desc;
+        pd.InputLayout.pInputElementDescs = pd.InputLayout.NumElements ? p->il : NULL;
+        pd.VS.pShaderBytecode = CALL0(vs, GetBufferPointer); pd.VS.BytecodeLength = CALL0(vs, GetBufferSize);
+        pd.PS.pShaderBytecode = CALL0(s_vel_ps, GetBufferPointer); pd.PS.BytecodeLength = CALL0(s_vel_ps, GetBufferSize);
+        pd.NumRenderTargets = 1;
+        for (u32 r = 0; r < 8; r++) pd.RTVFormats[r] = DXGI_FORMAT_UNKNOWN;
+        pd.RTVFormats[0] = DXGI_FORMAT_R32G32B32A32_FLOAT;
+        memset(&pd.BlendState, 0, sizeof pd.BlendState);
+        D3D12_RENDER_TARGET_BLEND_DESC* b = &pd.BlendState.RenderTarget[0];
+        b->SrcBlend = D3D12_BLEND_ONE; b->DestBlend = D3D12_BLEND_ZERO; b->BlendOp = D3D12_BLEND_OP_ADD;
+        b->SrcBlendAlpha = D3D12_BLEND_ONE; b->DestBlendAlpha = D3D12_BLEND_ZERO; b->BlendOpAlpha = D3D12_BLEND_OP_ADD;
+        b->LogicOp = D3D12_LOGIC_OP_NOOP;
+        b->RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+        /* against the depth the draw itself just wrote: where it is in front */
+        memset(&pd.DepthStencilState, 0, sizeof pd.DepthStencilState);
+        pd.DepthStencilState.DepthEnable = TRUE;
+        pd.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
+        pd.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_LESS_EQUAL;
+        const D3D12_DEPTH_STENCILOP_DESC keep = { D3D12_STENCIL_OP_KEEP, D3D12_STENCIL_OP_KEEP,
+                                                  D3D12_STENCIL_OP_KEEP, D3D12_COMPARISON_FUNC_ALWAYS };
+        pd.DepthStencilState.FrontFace = keep; pd.DepthStencilState.BackFace = keep;
+        pd.PrimitiveTopologyType = cls == 0 ? D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT
+                                 : cls == 1 ? D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE
+                                            : D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+        hr = CALL(s_dev, CreateGraphicsPipelineState, &pd, &IID_ID3D12PipelineState, (void**)&pso);
+    }
+    AcquireSRWLockExclusive(&s_pipe_lock);
+    if (p->vel_pso[cls]) { RELEASE(pso); pso = p->vel_pso[cls]; }
+    else if (FAILED(hr) || !pso) {
+        static int n = 0;
+        if (n < 8 && ++n) fprintf(stderr, "[rsx engine/d3d12] object motion: no build for pipeline %u (0x%08lX)\n", pipeline, (long)hr);
+        p->vel_failed[cls] = 1; pso = NULL;
+    } else p->vel_pso[cls] = pso;
+    ReleaseSRWLockExclusive(&s_pipe_lock);
+    return pso;
+}
+/* As the copy pipelines: built on a thread of its own, asked for once. */
+static SRWLOCK s_vel_lock = SRWLOCK_INIT;
+static CONDITION_VARIABLE s_vel_cv = CONDITION_VARIABLE_INIT;
+static struct { u32 pipeline; int cls; } s_vel_req[512];
+static u32 s_vel_head, s_vel_tail;
+static int s_vel_thread_started;
+static DWORD WINAPI eng_vel_pso_worker(LPVOID arg)
+{
+    (void)arg;
+    for (;;) {
+        AcquireSRWLockExclusive(&s_vel_lock);
+        while (s_vel_head == s_vel_tail) SleepConditionVariableSRW(&s_vel_cv, &s_vel_lock, INFINITE, 0);
+        const u32 i = s_vel_head++ % 512u;
+        const u32 pl = s_vel_req[i].pipeline; const int cls = s_vel_req[i].cls;
+        ReleaseSRWLockExclusive(&s_vel_lock);
+        eng_vel_pso_build(pl, cls);
+    }
+    return 0;
+}
+static ID3D12PipelineState* eng_vel_pso(u32 pipeline, int cls)
+{
+    if (!s_vel_ps || !pipeline || pipeline > s_pipe_count) return NULL;
+    EngPipeline* p = &s_pipe[pipeline - 1];
+    if (p->vel_pso[cls]) return p->vel_pso[cls];
+    if (!p->vs_text || p->vel_failed[cls]) return NULL;
+    static int async = -1;
+    if (async < 0) { const char* e = getenv("RSX_ASYNC_SHADERS"); async = !(e && e[0] == '0'); }
+    if (!async) return eng_vel_pso_build(pipeline, cls);
+    if (p->vel_asked[cls]) return NULL;
+    p->vel_asked[cls] = 1;
+    AcquireSRWLockExclusive(&s_vel_lock);
+    if (!s_vel_thread_started) {
+        HANDLE th = CreateThread(NULL, 1u << 20, eng_vel_pso_worker, NULL, 0, NULL);
+        if (th) { SetThreadDescription(th, L"rsx motion pipelines"); CloseHandle(th); s_vel_thread_started = 1; }
+    }
+    if (s_vel_thread_started && s_vel_tail - s_vel_head < 512u) {
+        const u32 i = s_vel_tail++ % 512u;
+        s_vel_req[i].pipeline = pipeline; s_vel_req[i].cls = cls;
+        WakeConditionVariable(&s_vel_cv);
+    } else p->vel_asked[cls] = 0;
+    ReleaseSRWLockExclusive(&s_vel_lock);
+    return NULL;
+}
+
 /* ---- two sizes: the composite and the upscale ---------------------------------
  * (see "two sizes" at the top) */
 
@@ -4266,7 +4468,33 @@ typedef struct {
     float jit[2];                  /* the frame's sub-pixel offset, scene pixels */
     int reset;                     /* nothing earlier belongs to this picture */
     float fov_y, z_near, z_far;    /* of the view, where the matrix tells (0 otherwise) */
+    float cam_pos[3], cam_right[3], cam_up[3], cam_fwd[3];   /* the view in the world */
 } EngTemporal;
+/* The last frame's, for frame generation at its present: valid for the
+ * present whose number + 1 is s_fg_t_frame. */
+static EngTemporal s_fg_t;
+static u32 s_fg_t_frame;
+/* ... and the frame as the upscaler left it, before the title drew its
+ * interface over it (s_fg_plain_obj: a copy of the display buffer's
+ * full-size image; s_fg_plain_frame as above), which the present draws a
+ * second time into s_fg_hudless_obj, a texture like the back buffer: frame
+ * generation moves that picture and lays the interface, which it finds as
+ * the difference, over the frame it makes unmoved. */
+static u32 s_fg_plain_obj, s_fg_plain_frame, s_fg_hudless_obj, s_fg_hudless_frame;
+static void eng_fg_keep_plain(u32 dh)
+{
+    EngObj* d = eng_obj(dh);
+    if (!s_fg_on || !d || !d->out) return;
+    const u32 pc = eng_temporal_target(&s_fg_plain_obj, d->fmt, d->out_w, d->out_h);
+    EngObj* po = eng_obj(pc);
+    d = eng_obj(dh);
+    if (!po || !d) return;
+    res_transition(d->out, &d->out_state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    res_transition(po->res, &po->state, D3D12_RESOURCE_STATE_COPY_DEST);
+    bar_flush();
+    CALL(s_list, CopyResource, po->res, d->out);
+    s_fg_plain_frame = s_present_no + 1u;
+}
 
 /* This frame's motion (s_mv_obj) from the scene's depth and the view of this
  * frame and the last, and what else an upscaler needs. 0 if the frame has no
@@ -4343,6 +4571,13 @@ static int eng_temporal_inputs(u32 dh, EngTemporal* t)
         const double ry = sqrt(m[4] * m[4] + m[5] * m[5] + m[6] * m[6]);
         const double rw = sqrt(m[12] * m[12] + m[13] * m[13] + m[14] * m[14]);
         if (ry > 0.0 && rw > 0.0) {
+            const double rx = sqrt(m[0] * m[0] + m[1] * m[1] + m[2] * m[2]);
+            for (int i = 0; i < 3; i++) {
+                t->cam_right[i] = rx > 0.0 ? (float)(m[i] / rx) : 0.0f;
+                t->cam_up[i] = (float)(m[4 + i] / ry);
+                t->cam_fwd[i] = (float)(m[12 + i] / rw);
+                t->cam_pos[i] = -pre[i];   /* the title's translation is minus the camera's place */
+            }
             t->fov_y = (float)(2.0 * atan(rw / ry));
             double un[16];
             m4_mul(inv, unxf, un);
@@ -4371,6 +4606,16 @@ static int eng_temporal_inputs(u32 dh, EngTemporal* t)
     z = eng_obj(t->depth);
     res_transition(z->res, &z->state, ENG_SHADER_READ);
     res_transition(mo->res, &mo->state, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    /* each surface's own motion, where this frame drew any (and none carried over a cut) */
+    {
+        EngObj* oo = eng_obj(s_om_obj);
+        if (oo && s_om_frame == s_present_no + 1u && oo->w == t->rw && oo->h == t->rh && have_last) {
+            res_transition(oo->res, &oo->state, ENG_SHADER_READ);
+            eng_helper_tex(1, obj_srv(s_om_obj));
+            k[14] = 1.0f;
+            k[15] = 4e-6f;   /* depth: the same surface */
+        }
+    }
     bar_flush();
     eng_helper_constants(k, 32);
     eng_fullscreen_pass(s_motion_pso, obj_rtv(mv), t->rw, t->rh, obj_srv(t->depth));
@@ -4378,7 +4623,57 @@ static int eng_temporal_inputs(u32 dh, EngTemporal* t)
     memcpy(s_view_last, m, sizeof s_view_last);
     memcpy(s_xf_last, xf, sizeof s_xf_last);
     s_view_last_frame = s_present_no + 1u;
+    s_fg_t = *t;
+    s_fg_t_frame = s_present_no + 1u;
     return 1;
+}
+
+/* Frame generation's part of a present (RSX_FRAMEGEN): the library is told
+ * whether to make a frame after this one -- only when the frame had a view,
+ * so its depth and motion exist -- and is given them, recorded into the
+ * frame's list. rect: the picture's place in the window. */
+static void eng_framegen_frame(const int rect[4], DXGI_FORMAT fmt)
+{
+    static LARGE_INTEGER last;
+    LARGE_INTEGER now, freq;
+    QueryPerformanceCounter(&now); QueryPerformanceFrequency(&freq);
+    rsx_fg_frame f;
+    memset(&f, 0, sizeof f);
+    const EngTemporal* t = &s_fg_t;
+    EngObj* zo = eng_obj(t->depth); EngObj* mo = eng_obj(t->motion);
+    f.enabled = s_fg_t_frame == s_present_no + 1u && zo && mo;
+    { EngObj* ho = eng_obj(s_fg_hudless_obj);
+      if (f.enabled && ho && s_fg_hudless_frame == s_present_no + 1u) {
+          res_transition(ho->res, &ho->state, ENG_SHADER_READ);
+          f.hudless = ho->res;
+      } }
+    f.list = s_list;
+    f.display_w = s_win_w; f.display_h = s_win_h;
+    f.format = (u32)fmt;
+    f.hdr = s_hdr_on;
+    if (rect) memcpy(f.rect, rect, sizeof f.rect);
+    f.frame_ms = last.QuadPart ? (float)((double)(now.QuadPart - last.QuadPart) * 1000.0 / (double)freq.QuadPart) : 16.7f;
+    if (f.frame_ms > 200.0f) f.frame_ms = 200.0f;
+    last = now;
+    if (f.enabled) {
+        res_transition(zo->res, &zo->state, ENG_SHADER_READ);
+        res_transition(mo->res, &mo->state, ENG_SHADER_READ);
+        bar_flush();
+        f.depth = zo->res; f.motion = mo->res;
+        f.render_w = t->rw; f.render_h = t->rh;
+        f.jitter_x = t->jit[0]; f.jitter_y = t->jit[1];
+        f.reset = t->reset;
+        f.fov_y = t->fov_y; f.z_near = t->z_near; f.z_far = t->z_far;
+        memcpy(f.cam_pos, t->cam_pos, sizeof f.cam_pos); memcpy(f.cam_right, t->cam_right, sizeof f.cam_right);
+        memcpy(f.cam_up, t->cam_up, sizeof f.cam_up); memcpy(f.cam_fwd, t->cam_fwd, sizeof f.cam_fwd);
+    }
+    rsx_fg_frame_begin(&f);
+    /* the library's own heaps and pipeline are on the list now */
+    ID3D12DescriptorHeap* heaps[2] = { s_srv_gpu, s_smp_gpu[s_slot] };
+    CALL(s_list, SetDescriptorHeaps, 2, heaps);
+    CALL(s_list, SetGraphicsRootSignature, s_cur_helper_rs ? s_helper_rootsig : s_rootsig);
+    s_cur_pso = NULL; s_cur_targets_valid = 0; s_srv_last_valid = 0;
+    s_cur_topo = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
 }
 
 /* The engine's own accumulation (RSX_UPSCALE=taa): the frame from this
@@ -4812,9 +5107,39 @@ static void eng_encode_draw(const EngRecord* r)
         s_q_vis[s_q_used++] = (r->vis - 1) | (scaled ? ENG_Q_SCALED : 0u) | (lg << ENG_Q_MS_SHIFT);
     }
     if (ms) for (u32 k = 0; k < nrt; k++) eng_ms_touch(r->rt[k], &sc);
+    /* Object motion: the draw again, with last frame's constants beside
+     * this frame's, into the object-motion target (see "object motion"). */
+    if (r->vsp_bytes && g_rsx_motion_on && s_split && !to_out && !ms && real_depth && nrt &&
+        s_pipe[r->pipeline - 1].desc.DepthStencilState.DepthWriteMask == D3D12_DEPTH_WRITE_MASK_ALL &&
+        tw == sc_dim(s_width) && th == sc_dim(s_height)) {
+        ID3D12PipelineState* vp = eng_vel_pso(r->pipeline, topo_class(r->topology));
+        const u32 om = vp ? eng_temporal_target(&s_om_obj, DXGI_FORMAT_R32G32B32A32_FLOAT, tw, th) : 0;
+        EngObj* oo = eng_obj(om);
+        if (vp && oo) {
+            res_transition(oo->res, &oo->state, D3D12_RESOURCE_STATE_RENDER_TARGET);
+            bar_flush();
+            const D3D12_CPU_DESCRIPTOR_HANDLE ort = obj_rtv(om);
+            if (s_om_frame != s_present_no + 1u) {
+                const float none[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+                CALL(s_list, ClearRenderTargetView, ort, none, 0, NULL);
+                s_om_frame = s_present_no + 1u;
+            }
+            D3D12_CPU_DESCRIPTOR_HANDLE dsv = obj_dsv(depth);
+            CALL(s_list, OMSetRenderTargets, 1, &ort, FALSE, &dsv);
+            CALL(s_list, SetPipelineState, vp);
+            CALL(s_list, SetGraphicsRootConstantBufferView, 6, eng_cb_va(r->vsp_off, r->vsp_bytes));
+            if (r->index_count) CALL(s_list, DrawIndexedInstanced, r->index_count, 1, 0, 0, 0);
+            else                CALL(s_list, DrawInstanced, r->vertex_count, 1, 0, 0);
+            /* the next draw sets its own pipeline and targets; the rest it left bound still is */
+            s_cur_pso = NULL; s_cur_nrt = 0xFFFFFFFFu;
+            s_gt_draws++;
+        }
+    }
     if (up_after) {
         eng_upscale(dh);
+        d0 = eng_obj(dh);
         d0->out_draw = 1; d0->out_cur = 1;
+        eng_fg_keep_plain(dh);   /* frame generation: the frame before the interface */
     }
 }
 
@@ -5401,6 +5726,8 @@ static void eng_swapchain_release(void)
     eng_present_join();
     if (s_display == DISP_FULLSCREEN) CALL(s_swap, SetFullscreenState, FALSE, NULL);
     for (u32 i = 0; i < 3; i++) RELEASE(s_backbuf[i]);
+    /* the library's: its contexts first, then the proxy's last reference */
+    if (s_fg_on) { rsx_fg_close(); s_fg_on = 0; }
     RELEASE(s_swap);
 }
 
@@ -5836,27 +6163,48 @@ static void eng_submit(u32 present_surface, int wait)
                 CALL(s_list, ClearRenderTargetView, rtv, black, 0, NULL);
             }
             ID3D12PipelineState* ppso = s_present_pso && !s_headless ? s_present_pso : s_blit_pso;
-            if (!s_headless && s_hdr_on && s_present_hdr_pso) {
-                const int hl = s_hdr_highlights && s_plane && s_plane_surface &&
-                               eng_owner(s_plane_surface) == eng_owner(present_surface) &&
-                               s_plane_w == src->w && s_plane_h == src->h;
-                static int dbg = -1;   /* RSX_HDR_DEBUG=1: the plane shown (kPresentHdrHLSL) */
-                if (dbg < 0) { const char* e = getenv("RSX_HDR_DEBUG"); dbg = e && *e && *e != '0'; }
-                const float k[8] = { s_hdr_white / 80.0f, s_hdr_peak / 80.0f, s_hdr_srgb ? 1.0f : 0.0f,
-                                     hl ? (dbg ? 2.0f : 1.0f) : 0.0f, 0.0f, s_hdr_hue, 0.0f, 0.0f };
-                eng_helper_constants(k, 8);
-                if (hl) {
-                    res_transition(s_plane, &s_plane_state, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+            /* Frame generation: the same pass over the frame as it was before
+             * the interface, into a texture like the back buffer, first. */
+            EngObj* plain = (windowed && s_fg_on && src == &out_img && s_fg_plain_frame == s_present_no + 1u)
+                          ? eng_obj(s_fg_plain_obj) : NULL;
+            if (plain && (plain->w != src->w || plain->h != src->h)) plain = NULL;
+            const u32 hud = plain ? eng_temporal_target(&s_fg_hudless_obj, s_hdr_on ? DXGI_FORMAT_R16G16B16A16_FLOAT
+                                                                                     : DXGI_FORMAT_R8G8B8A8_UNORM, s_win_w, s_win_h) : 0;
+            EngObj* hudo = eng_obj(hud);
+            plain = hudo ? eng_obj(s_fg_plain_obj) : NULL;
+            for (int pass = plain ? 0 : 1; pass < 2; pass++) {
+                const D3D12_CPU_DESCRIPTOR_HANDLE prtv = pass ? rtv : obj_rtv(hud);
+                if (!pass) {
+                    const float black[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+                    res_transition(plain->res, &plain->state, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+                    res_transition(hudo->res, &hudo->state, D3D12_RESOURCE_STATE_RENDER_TARGET);
                     bar_flush();
-                    eng_helper_t1(cpu_handle(s_plane_srv, s_srv_step, 0));
+                    CALL(s_list, ClearRenderTargetView, prtv, black, 0, NULL);
                 }
-                ppso = s_present_hdr_pso;
+                if (!s_headless && s_hdr_on && s_present_hdr_pso) {
+                    const int hl = s_hdr_highlights && s_plane && s_plane_surface &&
+                                   eng_owner(s_plane_surface) == eng_owner(present_surface) &&
+                                   s_plane_w == src->w && s_plane_h == src->h;
+                    static int dbg = -1;   /* RSX_HDR_DEBUG=1: the plane shown (kPresentHdrHLSL) */
+                    if (dbg < 0) { const char* e = getenv("RSX_HDR_DEBUG"); dbg = e && *e && *e != '0'; }
+                    const float k[8] = { s_hdr_white / 80.0f, s_hdr_peak / 80.0f, s_hdr_srgb ? 1.0f : 0.0f,
+                                         hl ? (dbg ? 2.0f : 1.0f) : 0.0f, 0.0f, s_hdr_hue, 0.0f, 0.0f };
+                    eng_helper_constants(k, 8);
+                    if (hl) {
+                        res_transition(s_plane, &s_plane_state, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+                        bar_flush();
+                        eng_helper_t1(cpu_handle(s_plane_srv, s_srv_step, 0));
+                    }
+                    ppso = s_present_hdr_pso;
+                }
+                eng_fullscreen_pass_at(ppso, prtv, s_win_w, s_win_h,
+                                       pass ? src_srv : obj_srv(s_fg_plain_obj), s_headless ? NULL : lvp, s_headless ? NULL : lrect);
+                if (!pass) s_fg_hudless_frame = s_present_no + 1u;
             }
-            eng_fullscreen_pass_at(ppso, rtv, s_win_w, s_win_h,
-                                   src_srv, s_headless ? NULL : lvp, s_headless ? NULL : lrect);
             if (src == &out_img) disp_obj->out_state = out_img.state;
             (void)shown;
             if (windowed) eng_overlay_draw(rtv);
+            if (windowed && s_fg_on) eng_framegen_frame(lrect, s_hdr_on ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_R8G8B8A8_UNORM);
             if (windowed) res_transition(dst, &st, D3D12_RESOURCE_STATE_PRESENT);
             else s_offscreen_state = st;
             bar_flush();
@@ -6159,6 +6507,7 @@ static const rsx_draw_backend s_engine_backend = {
     .present              = eng_present,
     .readback             = eng_readback,
     .hdr_plane_packed     = 1,
+    .bind_vs_constants_prev = eng_bind_vs_constants_prev,
 };
 
 /* ---- public API -------------------------------------------------------------- */

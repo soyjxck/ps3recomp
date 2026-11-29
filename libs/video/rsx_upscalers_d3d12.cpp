@@ -24,6 +24,8 @@
 #include "../../third_party/fidelityfx/api/include/ffx_api.h"
 #include "../../third_party/fidelityfx/api/include/dx12/ffx_api_dx12.h"
 #include "../../third_party/fidelityfx/upscalers/include/ffx_upscale.h"
+#include "../../third_party/fidelityfx/framegeneration/include/ffx_framegeneration.h"
+#include "../../third_party/fidelityfx/framegeneration/include/dx12/ffx_api_framegeneration_dx12.h"
 #include "../../third_party/xess/inc/xess/xess_d3d12.h"
 
 #ifdef PS3RECOMP_DLSS
@@ -82,6 +84,7 @@ struct Fsr {
     PfnFfxDestroyContext destroy = nullptr;
     PfnFfxQuery query = nullptr;
     PfnFfxDispatch dispatch = nullptr;
+    PfnFfxConfigure configure = nullptr;
     ffxContext ctx = nullptr;
     Sizes at;
     char name[64] = "FSR";
@@ -106,7 +109,8 @@ bool fsr_load()
     g_fsr.destroy = (PfnFfxDestroyContext)(void*)GetProcAddress(m, "ffxDestroyContext");
     g_fsr.query = (PfnFfxQuery)(void*)GetProcAddress(m, "ffxQuery");
     g_fsr.dispatch = (PfnFfxDispatch)(void*)GetProcAddress(m, "ffxDispatch");
-    if (!g_fsr.create || !g_fsr.destroy || !g_fsr.query || !g_fsr.dispatch) {
+    g_fsr.configure = (PfnFfxConfigure)(void*)GetProcAddress(m, "ffxConfigure");
+    if (!g_fsr.create || !g_fsr.destroy || !g_fsr.query || !g_fsr.dispatch || !g_fsr.configure) {
         fprintf(stderr, "[upscaler] FSR: the library has not the FidelityFX API's functions\n");
         FreeLibrary(m);
         return false;
@@ -193,6 +197,69 @@ bool fsr_run(const rsx_up_frame* f)
         if (n < 4 && ++n) fprintf(stderr, "[upscaler] FSR: dispatch failed (code %u)\n", (unsigned)rc);
         return false;
     }
+    return true;
+}
+
+/* ---- FSR frame generation ---------------------------------------------------- */
+
+struct Fg {
+    ffxContext swap_ctx = nullptr;   /* the proxy swap chain's */
+    ffxContext fg_ctx = nullptr;     /* frame generation's, made at the first frame */
+    IDXGISwapChain4* swap = nullptr; /* the proxy (the caller's reference; not counted here) */
+    ID3D12Device* dev = nullptr;
+    uint32_t dw = 0, dh = 0, fmt = 0;
+    int hdr = 0;
+    uint64_t frame_id = 0;
+    int failed = 0;
+} g_fg;
+
+ffxReturnCode_t fg_dispatch(ffxDispatchDescFrameGeneration* params, void* ctx)
+{
+    return g_fsr.dispatch((ffxContext*)ctx, &params->header);
+}
+
+bool fg_context(const rsx_fg_frame* f)
+{
+    if (g_fg.fg_ctx && g_fg.dw == f->display_w && g_fg.dh == f->display_h && g_fg.fmt == f->format && g_fg.hdr == f->hdr)
+        return true;
+    if (g_fg.fg_ctx || g_fg.failed) return false;   /* a size is the swap chain's: a new one comes with a new chain */
+    ffxCreateContextDescFrameGeneration c = {};
+    c.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION;
+    c.flags = f->hdr ? FFX_FRAMEGENERATION_ENABLE_HIGH_DYNAMIC_RANGE : 0;
+    c.displaySize.width = f->display_w; c.displaySize.height = f->display_h;
+    c.maxRenderSize.width = f->display_w; c.maxRenderSize.height = f->display_h;
+    c.backBufferFormat = ffxApiGetSurfaceFormatDX12((DXGI_FORMAT)f->format);
+    ffxCreateContextDescFrameGenerationVersion ver = {};
+    ver.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION_VERSION;
+    ver.version = FFX_FRAMEGENERATION_VERSION;
+    ffxCreateBackendDX12Desc be = {};
+    be.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_DX12;
+    be.device = g_fg.dev;
+    /* the picture without the interface is handed over in the back buffer's own format */
+    ffxCreateContextDescFrameGenerationHudless hud = {};
+    hud.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION_HUDLESS;
+    hud.hudlessBackBufferFormat = c.backBufferFormat;
+    c.header.pNext = &ver.header;
+    ver.header.pNext = &be.header;
+    be.header.pNext = &hud.header;
+    ffxReturnCode_t rc = g_fsr.create(&g_fg.fg_ctx, &c.header, nullptr);
+    if (rc != FFX_API_RETURN_OK) {
+        c.header.pNext = &be.header;
+        g_fg.fg_ctx = nullptr;
+        rc = g_fsr.create(&g_fg.fg_ctx, &c.header, nullptr);
+    }
+    if (rc != FFX_API_RETURN_OK || !g_fg.fg_ctx) {
+        fprintf(stderr, "[upscaler] frame generation: no context for a %ux%u window (code %u)\n", f->display_w, f->display_h, (unsigned)rc);
+        g_fg.fg_ctx = nullptr;
+        g_fg.failed = 1;
+        return false;
+    }
+    g_fg.dw = f->display_w; g_fg.dh = f->display_h; g_fg.fmt = f->format; g_fg.hdr = f->hdr;
+    ffxQueryGetProviderVersion pv = {};
+    pv.header.type = FFX_API_QUERY_DESC_TYPE_GET_PROVIDER_VERSION;
+    const char* name = "";
+    if (g_fsr.query(&g_fg.fg_ctx, &pv.header) == FFX_API_RETURN_OK && pv.versionName) name = pv.versionName;
+    fprintf(stderr, "[upscaler] FSR frame generation %s: a %ux%u window%s\n", name, f->display_w, f->display_h, f->hdr ? ", HDR" : "");
     return true;
 }
 
@@ -494,6 +561,127 @@ extern "C" void rsx_up_close(void)
 #ifdef PS3RECOMP_DLSS
     dlss_close();
 #endif
+}
+
+extern "C" int rsx_fg_swapchain(void* device, void* queue, void* factory, void* hwnd, const void* desc, void** swapchain)
+{
+    if (!device || !queue || !factory || !hwnd || !desc || !swapchain) return 0;
+    if (!fsr_load()) return 0;
+    if (GetFileAttributesW((exe_dir() + L"amd_fidelityfx_framegeneration_dx12.dll").c_str()) == INVALID_FILE_ATTRIBUTES) {
+        static int said = 0;
+        if (!said++) fprintf(stderr, "[upscaler] frame generation: amd_fidelityfx_framegeneration_dx12.dll is not beside the executable\n");
+        return 0;
+    }
+    if (g_fg.swap_ctx) return 0;   /* one window */
+    DXGI_SWAP_CHAIN_DESC1 sd = *(const DXGI_SWAP_CHAIN_DESC1*)desc;
+    IDXGISwapChain4* sc = nullptr;
+    ffxCreateContextDescFrameGenerationSwapChainForHwndDX12 c = {};
+    c.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATIONSWAPCHAIN_FOR_HWND_DX12;
+    c.swapchain = &sc;
+    c.hwnd = (HWND)hwnd;
+    c.desc = &sd;
+    c.fullscreenDesc = nullptr;
+    c.dxgiFactory = (IDXGIFactory*)factory;
+    c.gameQueue = (ID3D12CommandQueue*)queue;
+    ffxCreateContextDescFrameGenerationSwapChainVersionDX12 ver = {};
+    ver.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATIONSWAPCHAIN_VERSION_DX12;
+    ver.version = FFX_FRAMEGENERATION_SWAPCHAIN_DX12_VERSION;
+    c.header.pNext = &ver.header;
+    ffxReturnCode_t rc = g_fsr.create(&g_fg.swap_ctx, &c.header, nullptr);
+    if (rc != FFX_API_RETURN_OK) {
+        c.header.pNext = nullptr;
+        g_fg.swap_ctx = nullptr;
+        sc = nullptr;
+        rc = g_fsr.create(&g_fg.swap_ctx, &c.header, nullptr);
+    }
+    if (rc != FFX_API_RETURN_OK || !g_fg.swap_ctx || !sc) {
+        fprintf(stderr, "[upscaler] frame generation: the library made no swap chain (code %u)\n", (unsigned)rc);
+        if (g_fg.swap_ctx) g_fsr.destroy(&g_fg.swap_ctx, nullptr);
+        g_fg.swap_ctx = nullptr;
+        return 0;
+    }
+    g_fg.swap = sc;
+    g_fg.dev = (ID3D12Device*)device;
+    g_fg.frame_id = 0;
+    g_fg.failed = 0;
+    *swapchain = sc;
+    return 1;
+}
+
+extern "C" int rsx_fg_frame_begin(const rsx_fg_frame* f)
+{
+    if (!f || !g_fg.swap_ctx || !g_fg.swap) return 0;
+    if (!fg_context(f)) return 0;
+    const bool on = f->enabled && f->list && f->depth && f->motion;
+    ffxConfigureDescFrameGeneration cfg = {};
+    cfg.header.type = FFX_API_CONFIGURE_DESC_TYPE_FRAMEGENERATION;
+    cfg.swapChain = g_fg.swap;
+    cfg.presentCallback = nullptr;
+    cfg.frameGenerationCallback = fg_dispatch;
+    cfg.frameGenerationCallbackUserContext = &g_fg.fg_ctx;
+    cfg.frameGenerationEnabled = on;
+    if (on && f->hudless)
+        cfg.HUDLessColor = ffxApiGetResourceDX12((ID3D12Resource*)f->hudless, FFX_API_RESOURCE_STATE_PIXEL_COMPUTE_READ);
+    cfg.allowAsyncWorkloads = false;
+    cfg.flags = 0;
+    { static int dbg = -1;   /* RSX_FRAMEGEN_DEBUG=1: the library's tear lines and reset marks */
+      if (dbg < 0) { const char* e = getenv("RSX_FRAMEGEN_DEBUG"); dbg = e && *e && *e != '0'; }
+      if (dbg) cfg.flags |= FFX_FRAMEGENERATION_FLAG_DRAW_DEBUG_TEAR_LINES | FFX_FRAMEGENERATION_FLAG_DRAW_DEBUG_RESET_INDICATORS; }
+    cfg.onlyPresentGenerated = false;
+    if (f->rect[2] > 0 && f->rect[3] > 0) {
+        cfg.generationRect.left = f->rect[0]; cfg.generationRect.top = f->rect[1];
+        cfg.generationRect.width = f->rect[2]; cfg.generationRect.height = f->rect[3];
+    } else {
+        cfg.generationRect.left = 0; cfg.generationRect.top = 0;
+        cfg.generationRect.width = (int32_t)f->display_w; cfg.generationRect.height = (int32_t)f->display_h;
+    }
+    cfg.frameID = g_fg.frame_id;
+    ffxReturnCode_t rc = g_fsr.configure(&g_fg.fg_ctx, &cfg.header);
+    if (rc != FFX_API_RETURN_OK) {
+        static int n = 0;
+        if (n < 4 && ++n) fprintf(stderr, "[upscaler] frame generation: configure failed (code %u)\n", (unsigned)rc);
+        g_fg.frame_id++;
+        return 0;
+    }
+    if (on) {
+        ffxDispatchDescFrameGenerationPrepareV2 p = {};
+        p.header.type = FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATION_PREPARE_V2;
+        p.frameID = g_fg.frame_id;
+        p.flags = cfg.flags;
+        p.commandList = f->list;
+        p.renderSize.width = f->render_w; p.renderSize.height = f->render_h;
+        p.jitterOffset.x = f->jitter_x; p.jitterOffset.y = f->jitter_y;
+        p.motionVectorScale.x = (float)f->render_w; p.motionVectorScale.y = (float)f->render_h;
+        p.frameTimeDelta = f->frame_ms > 0.0f ? f->frame_ms : 16.7f;
+        p.reset = f->reset != 0;
+        p.cameraNear = f->z_near > 0.0f ? f->z_near : 1.0f;
+        p.cameraFar = f->z_far > p.cameraNear ? f->z_far : p.cameraNear * 10000.0f;
+        p.cameraFovAngleVertical = f->fov_y > 0.0f ? f->fov_y : 1.0f;
+        p.viewSpaceToMetersFactor = 0.01f;
+        p.depth = ffxApiGetResourceDX12((ID3D12Resource*)f->depth, FFX_API_RESOURCE_STATE_PIXEL_COMPUTE_READ);
+        p.motionVectors = ffxApiGetResourceDX12((ID3D12Resource*)f->motion, FFX_API_RESOURCE_STATE_PIXEL_COMPUTE_READ);
+        for (int i = 0; i < 3; i++) {
+            p.cameraPosition[i] = f->cam_pos[i]; p.cameraUp[i] = f->cam_up[i];
+            p.cameraRight[i] = f->cam_right[i]; p.cameraForward[i] = f->cam_fwd[i];
+        }
+        rc = g_fsr.dispatch(&g_fg.fg_ctx, &p.header);
+        if (rc != FFX_API_RETURN_OK) {
+            static int n = 0;
+            if (n < 4 && ++n) fprintf(stderr, "[upscaler] frame generation: prepare failed (code %u)\n", (unsigned)rc);
+        }
+    }
+    g_fg.frame_id++;
+    return 1;
+}
+
+extern "C" void rsx_fg_close(void)
+{
+    if (g_fg.fg_ctx && g_fsr.destroy) g_fsr.destroy(&g_fg.fg_ctx, nullptr);
+    g_fg.fg_ctx = nullptr;
+    if (g_fg.swap_ctx && g_fsr.destroy) g_fsr.destroy(&g_fg.swap_ctx, nullptr);
+    g_fg.swap_ctx = nullptr;
+    g_fg.swap = nullptr;
+    g_fg.dw = g_fg.dh = g_fg.fmt = 0;
 }
 
 extern "C" const char* rsx_up_name(int mode)

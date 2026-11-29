@@ -10,8 +10,15 @@
  * previous frame's view, and the offset in UV. The result is where the pixel
  * was minus where it is, in UV of the frame (x right, y down), without either
  * frame's sub-pixel offset: what the libraries call motion vectors, at the
- * scene's size. Only the camera moves in it; an object's own motion is
- * written over this by a later pass.
+ * scene's size. That is the camera's motion; where a surface's own was drawn
+ * (t1: kVelocityPS's output for the frame, when k3.z is set) and is still the
+ * surface in front (its depth is this pixel's, within k3.w), that is taken
+ * instead.
+ *
+ * kVelocityPS: the pixel shader of an "again" draw (rsx_d3d12_engine.c, object
+ * motion): the vertex program was run on this frame's constants and on the
+ * last frame's; the result is where the surface was minus where it is, in
+ * UV, with its depth, and 1 in alpha.
  *
  * ps_taa: the engine's own accumulation, at the frame's size. t0 the scene
  * (drawn with this frame's sub-pixel offset), t1 the last result, t2 the
@@ -41,9 +48,14 @@ static const char kTemporalHLSL[] =
     /* ---- motion from depth: k0, k1, k2 the rows for x, y, w; k3.xy the
      * sub-pixel offset in UV; k4.xy the scene's size, k4.zw its inverse ---- */
     "Texture2D<float> zsrc : register(t0);\n"
+    "Texture2D<float4> own : register(t1);\n"
     "float2 ps_motion(VSOut i) : SV_Target {\n"
     "    const int2 p = int2(i.pos.xy);\n"
     "    const float d = zsrc.Load(int3(p, 0));\n"
+    "    if (k3.z > 0.5) {\n"
+    "        const float4 o = own.Load(int3(p, 0));\n"
+    "        if (o.a > 0.5 && abs(o.z - d) <= k3.w) return o.xy;\n"
+    "    }\n"
     "    const float2 uv = (float2(p) + 0.5) * k4.zw;\n"
     "    const float4 h = float4(uv, d, 1.0);\n"
     "    const float w = dot(k2, h);\n"
@@ -144,6 +156,14 @@ static const char kTemporalHLSL[] =
     /* ---- the scene for a library: the frame's 8-bit encoding to linear light ---- */
     "float4 ps_up_in(VSOut i) : SV_Target {\n"
     "    return float4(pow(saturate(cur.Load(int3(int2(i.pos.xy), 0)).rgb), 2.2), 1.0);\n"
+    "}\n";
+
+static const char kVelocityPS[] =
+    "struct VelIn { float4 pos : SV_Position; float4 cur : TEXCOORD0; float4 prev : TEXCOORD1; };\n"
+    "float4 main(VelIn i) : SV_Target {\n"
+    "    if (i.prev.w <= 1e-6 || i.cur.w <= 1e-6) return float4(0.0, 0.0, i.pos.z, 0.0);\n"
+    "    const float2 c = i.cur.xy / i.cur.w, p = i.prev.xy / i.prev.w;\n"
+    "    return float4((p - c) * float2(0.5, -0.5), i.pos.z, 1.0);\n"
     "}\n";
 
 #endif /* PS3RECOMP_RSX_TEMPORAL_PASSES_H */
