@@ -38,6 +38,8 @@ typedef struct rsx_up_frame {
     float    fov_y, z_near, z_far; /* the view's vertical field of view (radians) and planes; 0 unknown */
     float    sharpness;            /* 0 none to 1: for a library with a sharpening pass of its own */
 } rsx_up_frame;
+/* hdr (rsx_up_open): the colour is linear light that goes past 1 (an HDR
+ * picture, 1 at SDR white), always in RGBA16F; else it is limited to 1. */
 
 /* rsx_up_open's flags. */
 #define RSX_UP_LINEAR    1u   /* colour in and out is linear light in RGBA16F; else the frame's own 8-bit encoding */
@@ -49,9 +51,9 @@ typedef struct rsx_up_frame {
  * caller waits first when rsx_up_needs_idle says so). Returns 1 and the
  * flags, or 0 with a line on stderr the first time. */
 int  rsx_up_open(int mode, void* device, uint32_t render_w, uint32_t render_h,
-                 uint32_t out_w, uint32_t out_h, uint32_t* flags);
+                 uint32_t out_w, uint32_t out_h, int hdr, uint32_t* flags);
 /* Whether rsx_up_open would have to destroy a context the GPU may be using. */
-int  rsx_up_needs_idle(int mode, uint32_t render_w, uint32_t render_h, uint32_t out_w, uint32_t out_h);
+int  rsx_up_needs_idle(int mode, uint32_t render_w, uint32_t render_h, uint32_t out_w, uint32_t out_h, int hdr);
 /* The upscale, recorded into the frame's list. It leaves the list's
  * descriptor heaps, root signatures and pipeline state changed. 1 if done. */
 int  rsx_up_run(int mode, const rsx_up_frame* f);

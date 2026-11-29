@@ -32,7 +32,18 @@
  * the contrast-adaptive cross of FSR 1.0's second pass (RCAS; AMD, MIT,
  * third_party/fsr1), without its noise test. A vendor's library (linear
  * light in, linear light out) is given the scene by ps_up_in, and its result
- * comes back through ps_taa_out with k0.y set: each tap encoded first. */
+ * comes back through ps_taa_out with k0.y set: each tap encoded first.
+ *
+ * With an HDR back buffer the upscaler works on the HDR picture. ps_up_in_hdr
+ * makes it from the scene's 8-bit frame and the composite's HDR plane exactly
+ * as the HDR present would show each pixel (kPresentHdrHLSL's texel: k0 its
+ * hdr constants, k1 its hdr2), linear light with 1 at SDR white. ps_up_out_hdr
+ * turns the result into what that present reads again: the frame's 8-bit
+ * image at the first target and, at the second, an HDR plane of the frame's
+ * size in the composite's packing (RGB9E5 colour; the 8-bit colour written,
+ * bit 24 set), so the title's interface, drawn over the 8-bit image after,
+ * is told from the scene as before. k1.z: the source is of another size and
+ * is read filtered (no upscaler ran). */
 #ifndef PS3RECOMP_RSX_TEMPORAL_PASSES_H
 #define PS3RECOMP_RSX_TEMPORAL_PASSES_H
 
@@ -146,6 +157,59 @@ static const char kTemporalHLSL[] =
     "    const float3 lim = max(-hi, lo);\n"
     "    const float lobe = max(-0.1875, min(max(lim.r, max(lim.g, lim.b)), 0.0)) * k0.x;\n"
     "    return float4(saturate((lobe * (b + d + f + hh) + e) / (4.0 * lobe + 1.0)), 1.0);\n"
+    "}\n"
+    /* ---- HDR in and out: k0 = (paper white / 80, peak / 80, 1 for the sRGB
+     * curve, 1 when the plane is there), k1 = (-, how much of the plane's hue,
+     * 1 to read the source filtered, -) ---- */
+    "Texture2D<uint2> hplane : register(t1);\n"
+    "float3 hdr_decode(float3 c) {\n"
+    "    c = saturate(c);\n"
+    "    if (k0.z > 0.5) return c <= 0.04045 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4);\n"
+    "    return pow(c, 2.2);\n"
+    "}\n"
+    "float3 hdr_encode(float3 c) {\n"
+    "    c = saturate(c);\n"
+    "    if (k0.z > 0.5) return c <= 0.0031308 ? c * 12.92 : 1.055 * pow(c, 1.0 / 2.4) - 0.055;\n"
+    "    return pow(c, 1.0 / 2.2);\n"
+    "}\n"
+    "float3 hdr_unpack(uint p) {\n"
+    "    return float3(p & 511u, (p >> 9) & 511u, (p >> 18) & 511u) * exp2((float)(p >> 27) - 24.0);\n"
+    "}\n"
+    "uint hdr_pack(float3 c) {\n"
+    "    c = clamp(c, 0.0, 65408.0);\n"
+    "    const float m = max(max(c.r, c.g), c.b);\n"
+    "    int e = max(-16, (int)floor(log2(max(m, 1e-30)))) + 16;\n"
+    "    float d = exp2((float)(e - 24));\n"
+    "    if (floor(m / d + 0.5) >= 512.0) { d *= 2.0; e += 1; }\n"
+    "    const uint3 q = (uint3)floor(c / d + 0.5);\n"
+    "    return q.r | (q.g << 9) | (q.b << 18) | ((uint)e << 27);\n"
+    "}\n"
+    "float hdr_luma(float3 c) { return dot(c, float3(0.2126, 0.7152, 0.0722)); }\n"
+    "float4 ps_up_in_hdr(VSOut i) : SV_Target {\n"
+    "    const int2 t = int2(i.pos.xy);\n"
+    "    const float3 s = saturate(cur.Load(int3(t, 0)).rgb);\n"
+    "    const float3 lv = hdr_decode(s);\n"
+    "    if (k0.w < 0.5) return float4(lv, 1.0);\n"
+    "    const uint2 p = hplane.Load(int3(t, 0));\n"
+    "    const float3 q = float3(p.y & 255u, (p.y >> 8) & 255u, (p.y >> 16) & 255u);\n"
+    "    const float3 dd = abs(s * 255.0 - q);\n"
+    "    if ((p.y >> 24) == 0u || max(max(dd.x, dd.y), dd.z) > 3.5) return float4(lv, 1.0);\n"
+    "    const float3 h = hdr_unpack(p.x) + (lv - pow(s, 2.2));\n"
+    "    const float yl = hdr_luma(lv);\n"
+    "    const float3 native = yl > 1e-5 ? lv * (hdr_luma(h) / yl) : h;\n"
+    "    return float4(max(lerp(native, h, k1.y), 0.0), 1.0);\n"
+    "}\n"
+    "struct HdrOut { float4 frame : SV_Target0; uint2 plane : SV_Target1; };\n"
+    "HdrOut ps_up_out_hdr(VSOut i) {\n"
+    "    float3 u = k1.z > 0.5 ? cur.SampleLevel(lin, i.uv, 0).rgb : cur.Load(int3(int2(i.pos.xy), 0)).rgb;\n"
+    "    u = max(u, 0.0);\n"
+    "    const uint3 q = (uint3)(hdr_encode(u) * 255.0 + 0.5);\n"
+    "    const float3 s = float3(q) / 255.0;\n"
+    "    HdrOut o;\n"
+    "    o.frame = float4(s, 1.0);\n"
+    /* the present adds (decode(s) - s^2.2) to the plane's colour: taken out here */
+    "    o.plane = uint2(hdr_pack(max(u - (hdr_decode(s) - pow(s, 2.2)), 0.0)), q.r | (q.g << 8) | (q.b << 16) | (1u << 24));\n"
+    "    return o;\n"
     "}\n"
     /* ---- RSX_TEMPORAL_SHOW=motion: the motion in the frame, in scene pixels
      * (k0.xy the scene's size): red and green 0.5 + pixels / 32 ---- */

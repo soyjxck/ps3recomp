@@ -452,6 +452,7 @@ int rsx_upscale_mode(void);                               /* rsx_draw_engine.c *
 static ID3D12PipelineState* s_easu_pso, *s_rcas_pso;
 /* The temporal upscalers' passes (rsx_temporal_passes.h; "temporal" below). */
 static ID3D12PipelineState* s_motion_pso, *s_taa_pso, *s_taa_out_pso, *s_up_in_pso, *s_motion_show_pso;
+static ID3D12PipelineState* s_up_in_hdr_pso, *s_up_out_hdr_pso;   /* the same with an HDR back buffer */
 static ID3DBlob* s_vel_ps;   /* kVelocityPS: an "again" draw's pixel shader (object motion) */
 static ID3D12Resource* s_null_tex;
 static SRWLOCK s_pipe_lock = SRWLOCK_INIT;
@@ -2395,6 +2396,30 @@ static int eng_init_device(u32 width, u32 height)
               ID3DBlob* ti = eng_compile(kTemporalHLSL, sizeof kTemporalHLSL - 1, "ps_up_in", "ps_5_0", "upscaler input");
               if (tvs && ti) s_up_in_pso = eng_helper_pso(tvs, ti, DXGI_FORMAT_R16G16B16A16_FLOAT);
               RELEASE(ti);
+              {   /* the HDR pair: in as one target, out as the frame and the plane together */
+                  ID3DBlob* hi = eng_compile(kTemporalHLSL, sizeof kTemporalHLSL - 1, "ps_up_in_hdr", "ps_5_0", "upscaler input (HDR)");
+                  ID3DBlob* ho = eng_compile(kTemporalHLSL, sizeof kTemporalHLSL - 1, "ps_up_out_hdr", "ps_5_0", "upscaler output (HDR)");
+                  if (tvs && hi && !s_up_in_hdr_pso) s_up_in_hdr_pso = eng_helper_pso(tvs, hi, DXGI_FORMAT_R16G16B16A16_FLOAT);
+                  if (tvs && ho && !s_up_out_hdr_pso) {
+                      D3D12_GRAPHICS_PIPELINE_STATE_DESC pd = {0};
+                      pd.pRootSignature = s_helper_rootsig;
+                      pd.VS.pShaderBytecode = CALL0(tvs, GetBufferPointer); pd.VS.BytecodeLength = CALL0(tvs, GetBufferSize);
+                      pd.PS.pShaderBytecode = CALL0(ho, GetBufferPointer); pd.PS.BytecodeLength = CALL0(ho, GetBufferSize);
+                      pd.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+                      pd.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+                      pd.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+                      pd.BlendState.RenderTarget[1].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+                      pd.BlendState.IndependentBlendEnable = TRUE;
+                      pd.SampleMask = UINT_MAX;
+                      pd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+                      pd.NumRenderTargets = 2;
+                      pd.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM; pd.RTVFormats[1] = DXGI_FORMAT_R32G32_UINT;
+                      pd.SampleDesc.Count = 1;
+                      if (FAILED(CALL(s_dev, CreateGraphicsPipelineState, &pd, &IID_ID3D12PipelineState, (void**)&s_up_out_hdr_pso)))
+                          s_up_out_hdr_pso = NULL;
+                  }
+                  RELEASE(hi); RELEASE(ho);
+              }
               if (getenv("RSX_TEMPORAL_SHOW")) {
                   ID3DBlob* ts = eng_compile(kTemporalHLSL, sizeof kTemporalHLSL - 1, "ps_motion_show", "ps_5_0", "motion shown");
                   if (tvs && ts) s_motion_show_pso = eng_helper_pso(tvs, ts, DXGI_FORMAT_R8G8B8A8_UNORM);
@@ -4676,10 +4701,105 @@ static void eng_framegen_frame(const int rect[4], DXGI_FORMAT fmt)
     s_cur_topo = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
 }
 
+/* ---- the upscalers with an HDR back buffer ---------------------------------------
+ *
+ * The HDR present shows, per pixel, the composite's HDR colour (its plane)
+ * where the frame's 8-bit pixel is still the one the composite wrote, and
+ * the 8-bit pixel elsewhere (the interface). An upscaler changes every pixel,
+ * so it is given the HDR picture itself: eng_hdr_scene makes it from the
+ * scene-sized frame and plane (s_up_in_obj, RGBA16F, linear light with 1 at
+ * SDR white); the upscaler's result is turned by eng_hdr_frame into the
+ * display buffer's full-size 8-bit image and a second plane of that size
+ * (s_plane2), which the present reads for that buffer instead of the
+ * composite's, with the plane's hue taken whole (it was mixed going in). */
+static ID3D12Resource* s_plane2; static D3D12_RESOURCE_STATES s_plane2_state;
+static u32 s_plane2_w, s_plane2_h, s_plane2_surface;
+static ID3D12DescriptorHeap* s_plane2_rtv; static ID3D12DescriptorHeap* s_plane2_srv;
+static u32 s_up_in_obj;
+static int eng_hdr_plane2_ready(u32 w, u32 h)
+{
+    if (!s_plane2_rtv) s_plane2_rtv = eng_make_heap(D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1, 0);
+    if (!s_plane2_srv) s_plane2_srv = eng_make_heap(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1, 0);
+    if (!s_plane2_rtv || !s_plane2_srv) return 0;
+    if (!s_plane2 || s_plane2_w != w || s_plane2_h != h) {
+        static ID3D12Resource* dead; static u64 dead_fence;
+        if (dead) { fence_wait(dead_fence); RELEASE(dead); }
+        if (s_plane2) { dead = s_plane2; dead_fence = eng_retire_fence(); s_plane2 = NULL; }
+        D3D12_CLEAR_VALUE cv = {0}; cv.Format = DXGI_FORMAT_R32G32_UINT;
+        s_plane2 = make_texture(DXGI_FORMAT_R32G32_UINT, w, h, 1, 1, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+                                D3D12_RESOURCE_STATE_RENDER_TARGET, &cv);
+        if (!s_plane2) return 0;
+        s_plane2_state = D3D12_RESOURCE_STATE_RENDER_TARGET;
+        s_plane2_w = w; s_plane2_h = h;
+        CALL(s_dev, CreateRenderTargetView, s_plane2, NULL, cpu_handle(s_plane2_rtv, s_rtv_step, 0));
+        D3D12_SHADER_RESOURCE_VIEW_DESC sd = {0};
+        sd.Format = DXGI_FORMAT_R32G32_UINT; sd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        sd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING; sd.Texture2D.MipLevels = 1;
+        CALL(s_dev, CreateShaderResourceView, s_plane2, &sd, cpu_handle(s_plane2_srv, s_srv_step, 0));
+    }
+    return 1;
+}
+/* The scene as the HDR picture, scene-sized: its object, or 0. */
+static u32 eng_hdr_scene(u32 dh)
+{
+    EngObj* d = eng_obj(dh);
+    if (!d || !s_up_in_hdr_pso) return 0;
+    const u32 ic = eng_temporal_target(&s_up_in_obj, DXGI_FORMAT_R16G16B16A16_FLOAT, d->w, d->h);
+    EngObj* io = eng_obj(ic);
+    d = eng_obj(dh);
+    if (!io || !d) return 0;
+    const int hl = s_hdr_highlights && s_plane && s_plane_surface == dh && s_plane_w == d->w && s_plane_h == d->h;
+    const float k[32] = { s_hdr_white / 80.0f, s_hdr_peak / 80.0f, s_hdr_srgb ? 1.0f : 0.0f, hl ? 1.0f : 0.0f,
+                          0.0f, s_hdr_hue, 0.0f, 0.0f };
+    res_transition(d->res, &d->state, ENG_SHADER_READ);
+    res_transition(io->res, &io->state, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    if (hl) res_transition(s_plane, &s_plane_state, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+    bar_flush();
+    eng_helper_constants(k, 32);
+    if (hl) eng_helper_tex(1, cpu_handle(s_plane_srv, s_srv_step, 0));
+    eng_fullscreen_pass(s_up_in_hdr_pso, obj_rtv(ic), d->w, d->h, obj_srv(dh));
+    res_transition(io->res, &io->state, ENG_SHADER_READ);
+    return ic;
+}
+/* The HDR picture `src` (an object in a shader-resource state; of the
+ * frame's size, or with filtered = 1 any) into the display buffer's
+ * full-size image and the frame-sized plane. */
+static int eng_hdr_frame(u32 dh, u32 src, int filtered)
+{
+    EngObj* d = eng_obj(dh);
+    if (!d || !d->out || !s_up_out_hdr_pso || !eng_hdr_plane2_ready(d->out_w, d->out_h)) return 0;
+    const float k[32] = { s_hdr_white / 80.0f, s_hdr_peak / 80.0f, s_hdr_srgb ? 1.0f : 0.0f, 0.0f,
+                          0.0f, 0.0f, filtered ? 1.0f : 0.0f, 0.0f };
+    res_transition(d->out, &d->out_state, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    res_transition(s_plane2, &s_plane2_state, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    bar_flush();
+    eng_helper_constants(k, 32);
+    /* a helper pass with two targets */
+    eng_use_helper_rootsig();
+    const D3D12_CPU_DESCRIPTOR_HANDLE two[2] = { obj_rtv_out(dh), cpu_handle(s_plane2_rtv, s_rtv_step, 0) };
+    CALL(s_list, OMSetRenderTargets, 2, two, FALSE, NULL);
+    const D3D12_VIEWPORT vp = { 0.0f, 0.0f, (float)d->out_w, (float)d->out_h, 0.0f, 1.0f };
+    const D3D12_RECT sc = { 0, 0, (LONG)d->out_w, (LONG)d->out_h };
+    CALL(s_list, RSSetViewports, 1, &vp);
+    CALL(s_list, RSSetScissorRects, 1, &sc);
+    CALL(s_list, SetPipelineState, s_up_out_hdr_pso);
+    CALL(s_list, IASetPrimitiveTopology, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    s_cur_topo = D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
+    D3D12_CPU_DESCRIPTOR_HANDLE tex[ENG_HELPER_SRVS];
+    tex[0] = obj_srv(src);
+    for (u32 u = 1; u < ENG_HELPER_SRVS; u++) { tex[u] = obj_srv(0); s_helper_tex_set[u] = 0; }
+    CALL(s_list, SetGraphicsRootDescriptorTable, 0, eng_srv_table(tex, ENG_HELPER_SRVS));
+    CALL(s_list, DrawInstanced, 3, 1, 0, 0);
+    s_cur_pso = NULL; s_cur_targets_valid = 0;
+    s_plane2_surface = dh;
+    return 1;
+}
+
 /* The engine's own accumulation (RSX_UPSCALE=taa): the frame from this
  * frame's scene and the last result, then into the display buffer's
- * full-size image. */
-static int eng_taa(u32 dh, const EngTemporal* t)
+ * full-size image. hdr_in: the scene as the HDR picture (eng_hdr_scene)
+ * with an HDR back buffer, else 0 and the scene is the buffer's own image. */
+static int eng_taa(u32 dh, const EngTemporal* t, u32 hdr_in)
 {
     EngObj* d = eng_obj(dh);
     if (!d || !s_taa_pso || !s_taa_out_pso) return 0;
@@ -4702,8 +4822,11 @@ static int eng_taa(u32 dh, const EngTemporal* t)
     eng_helper_tex(1, obj_srv(hp));
     eng_helper_tex(2, obj_srv(t->motion));
     eng_helper_tex(3, obj_srv(t->depth));
-    eng_fullscreen_pass(s_taa_pso, obj_rtv(hn), t->ow, t->oh, obj_srv(dh));
+    eng_fullscreen_pass(s_taa_pso, obj_rtv(hn), t->ow, t->oh, hdr_in ? obj_srv(hdr_in) : obj_srv(dh));
     res_transition(on->res, &on->state, ENG_SHADER_READ);
+    s_hist_at = next;
+    s_hist_frame = s_present_no + 1u;
+    if (hdr_in) return eng_hdr_frame(dh, hn, 0);
     res_transition(d->out, &d->out_state, D3D12_RESOURCE_STATE_RENDER_TARGET);
     bar_flush();
     static float sharp = -1.0f;   /* RSX_TAA_SHARPNESS: 0 none to 1 the most (default 0.5) */
@@ -4716,8 +4839,6 @@ static int eng_taa(u32 dh, const EngTemporal* t)
     ko[0] = sharp;
     eng_helper_constants(ko, 32);
     eng_fullscreen_pass(s_taa_out_pso, obj_rtv_out(dh), t->ow, t->oh, obj_srv(hn));
-    s_hist_at = next;
-    s_hist_frame = s_present_no + 1u;
     return 1;
 }
 
@@ -4729,27 +4850,28 @@ static int eng_taa(u32 dh, const EngTemporal* t)
  * buffer's full-size image (sharpened here when the library does not).
  * RSX_UPSCALE_SHARPNESS: 0 none to 1 (default 0.3). 0 when the library is
  * not there or refuses: the engine's own accumulation takes the frame. */
-static u32 s_up_in_obj, s_up_out_obj;
+static u32 s_up_out_obj;
 static u32 s_up_frame;                 /* the present number + 1 of the library's last frame */
 static LARGE_INTEGER s_up_time;
-static int eng_vendor_upscale(u32 dh, const EngTemporal* t)
+static int eng_vendor_upscale(u32 dh, const EngTemporal* t, u32 hdr_in)
 {
     EngObj* d = eng_obj(dh);
     if (!d || !s_taa_out_pso) return 0;
+    const int hdr = hdr_in != 0;
     /* a context of other sizes is destroyed in the open: nothing submitted may still use it */
-    if (rsx_up_needs_idle(s_up_mode, t->rw, t->rh, t->ow, t->oh)) fence_wait(s_fence_value);
+    if (rsx_up_needs_idle(s_up_mode, t->rw, t->rh, t->ow, t->oh, hdr)) fence_wait(s_fence_value);
     u32 flags = 0;
-    if (!rsx_up_open(s_up_mode, s_dev, t->rw, t->rh, t->ow, t->oh, &flags)) return 0;
-    const int linear = (flags & RSX_UP_LINEAR) != 0;
-    if (linear && !s_up_in_pso) return 0;
+    if (!rsx_up_open(s_up_mode, s_dev, t->rw, t->rh, t->ow, t->oh, hdr, &flags)) return 0;
+    const int linear = hdr || (flags & RSX_UP_LINEAR) != 0;
+    if (linear && !hdr && !s_up_in_pso) return 0;
     const u32 zc = t->depth;   /* the scene's depth, already a plain R32_FLOAT copy */
     const u32 oc = eng_temporal_target_ex(&s_up_out_obj, linear ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_R8G8B8A8_UNORM,
                                           t->ow, t->oh, 1);
-    const u32 ic = linear ? eng_temporal_target(&s_up_in_obj, DXGI_FORMAT_R16G16B16A16_FLOAT, t->rw, t->rh) : dh;
+    const u32 ic = hdr ? hdr_in : linear ? eng_temporal_target(&s_up_in_obj, DXGI_FORMAT_R16G16B16A16_FLOAT, t->rw, t->rh) : dh;
     EngObj* zo = eng_obj(zc); EngObj* oo = eng_obj(oc); EngObj* io = eng_obj(ic); EngObj* mo = eng_obj(t->motion);
     d = eng_obj(dh);
     if (!zo || !oo || !io || !mo || !d) return 0;
-    if (linear) {
+    if (linear && !hdr) {
         res_transition(d->res, &d->state, ENG_SHADER_READ);
         res_transition(io->res, &io->state, D3D12_RESOURCE_STATE_RENDER_TARGET);
         bar_flush();
@@ -4793,6 +4915,10 @@ static int eng_vendor_upscale(u32 dh, const EngTemporal* t)
     if (!ran) return 0;
     s_up_frame = s_present_no + 1u;
     res_transition(oo->res, &oo->state, ENG_SHADER_READ);
+    { static int said = 0;
+      if (!said++) fprintf(stderr, "[rsx engine/d3d12] upscaling with %s, the scene at %ux%u, the frame at %ux%u%s\n",
+                           rsx_up_name(s_up_mode), t->rw, t->rh, t->ow, t->oh, hdr ? ", HDR" : ""); }
+    if (hdr) return eng_hdr_frame(dh, oc, 0);
     res_transition(d->out, &d->out_state, D3D12_RESOURCE_STATE_RENDER_TARGET);
     bar_flush();
     float ko[32] = { 0 };
@@ -4800,9 +4926,6 @@ static int eng_vendor_upscale(u32 dh, const EngTemporal* t)
     ko[1] = linear ? 1.0f : 0.0f;
     eng_helper_constants(ko, 32);
     eng_fullscreen_pass(s_taa_out_pso, obj_rtv_out(dh), t->ow, t->oh, obj_srv(oc));
-    { static int said = 0;
-      if (!said++) fprintf(stderr, "[rsx engine/d3d12] upscaling with %s, the scene at %ux%u, the frame at %ux%u\n",
-                           rsx_up_name(s_up_mode), t->rw, t->rh, t->ow, t->oh); }
     return 1;
 }
 
@@ -4811,7 +4934,9 @@ static int eng_vendor_upscale(u32 dh, const EngTemporal* t)
  * full-size image, where its own filtered reads enlarge the scene. */
 static int eng_upscale_ready(const EngObj* d0)
 {
-    if (d0->fmt != DXGI_FORMAT_R8G8B8A8_UNORM || s_hdr_on) return 0;
+    if (d0->fmt != DXGI_FORMAT_R8G8B8A8_UNORM) return 0;
+    /* with an HDR back buffer: the temporal ones, through the HDR passes */
+    if (s_hdr_on) return s_up_mode >= RSX_UPSCALE_TAA && s_up_in_hdr_pso && s_up_out_hdr_pso;
     if (s_up_mode == RSX_UPSCALE_FSR1)
         return s_easu_pso && s_rcas_pso && (d0->out_w > d0->w || d0->out_h > d0->h);
     if (s_up_mode >= RSX_UPSCALE_TAA) return 1;
@@ -4840,10 +4965,20 @@ static void eng_upscale(u32 dh)
                 eng_fullscreen_pass(s_motion_show_pso, obj_rtv_out(dh), t.ow, t.oh, obj_srv(t.motion));
                 return;
             }
-            if (s_up_mode > RSX_UPSCALE_TAA && eng_vendor_upscale(dh, &t)) return;
-            if (eng_taa(dh, &t)) return;
+            const u32 hdr_in = s_hdr_on ? eng_hdr_scene(dh) : 0;
+            if (!s_hdr_on || hdr_in) {
+                if (s_up_mode > RSX_UPSCALE_TAA && eng_vendor_upscale(dh, &t, hdr_in)) return;
+                if (eng_taa(dh, &t, hdr_in)) return;
+            }
         }
         d = eng_obj(dh);
+        /* an HDR back buffer and no upscaler ran (a frame with no view): the
+         * HDR picture enlarged by a filtered read, plane and all */
+        if (s_hdr_on) {
+            const u32 hdr_in = eng_hdr_scene(dh);
+            if (hdr_in && eng_hdr_frame(dh, hdr_in, 1)) return;
+            d = eng_obj(dh);
+        }
     }
     if (s_up_mode == RSX_UPSCALE_FSR1 && s_easu_pso && s_rcas_pso) {
         const u32 ua = eng_up_target(0, uw, uh);
@@ -4963,6 +5098,7 @@ static void eng_encode_draw(const EngRecord* r)
         if (ph && eng_hdr_plane_ready((u32)(t0 - s_obj) + 1, tw, th)) {
             pso = ph; plane = 1;
             res_transition(s_plane, &s_plane_state, D3D12_RESOURCE_STATE_RENDER_TARGET);
+            if (to_out && s_plane2_surface == (u32)(t0 - s_obj) + 1) s_plane2_surface = 0;   /* (not an upscaler's any more) */
         }
     }
     if (ms) {
@@ -6182,15 +6318,24 @@ static void eng_submit(u32 present_surface, int wait)
                     CALL(s_list, ClearRenderTargetView, prtv, black, 0, NULL);
                 }
                 if (!s_headless && s_hdr_on && s_present_hdr_pso) {
-                    const int hl = s_hdr_highlights && s_plane && s_plane_surface &&
-                                   eng_owner(s_plane_surface) == eng_owner(present_surface) &&
-                                   s_plane_w == src->w && s_plane_h == src->h;
+                    /* the frame an upscaler made has a plane of its own size (eng_hdr_frame),
+                     * whose hue is taken whole; else the composite's */
+                    const int up = src == &out_img && s_plane2 && s_plane2_surface &&
+                                   eng_owner(s_plane2_surface) == eng_owner(present_surface) &&
+                                   s_plane2_w == src->w && s_plane2_h == src->h;
+                    const int hl = up || (s_hdr_highlights && s_plane && s_plane_surface &&
+                                          eng_owner(s_plane_surface) == eng_owner(present_surface) &&
+                                          s_plane_w == src->w && s_plane_h == src->h);
                     static int dbg = -1;   /* RSX_HDR_DEBUG=1: the plane shown (kPresentHdrHLSL) */
                     if (dbg < 0) { const char* e = getenv("RSX_HDR_DEBUG"); dbg = e && *e && *e != '0'; }
                     const float k[8] = { s_hdr_white / 80.0f, s_hdr_peak / 80.0f, s_hdr_srgb ? 1.0f : 0.0f,
-                                         hl ? (dbg ? 2.0f : 1.0f) : 0.0f, 0.0f, s_hdr_hue, 0.0f, 0.0f };
+                                         hl ? (dbg ? 2.0f : 1.0f) : 0.0f, 0.0f, up ? 1.0f : s_hdr_hue, 0.0f, 0.0f };
                     eng_helper_constants(k, 8);
-                    if (hl) {
+                    if (up) {
+                        res_transition(s_plane2, &s_plane2_state, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+                        bar_flush();
+                        eng_helper_t1(cpu_handle(s_plane2_srv, s_srv_step, 0));
+                    } else if (hl) {
                         res_transition(s_plane, &s_plane_state, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
                         bar_flush();
                         eng_helper_t1(cpu_handle(s_plane_srv, s_srv_step, 0));
@@ -6521,8 +6666,10 @@ static void eng_release_device(void)
     RELEASE(s_present_pso); RELEASE(s_fxaa_pso); RELEASE(s_present_hdr_pso); rsx_hdr_display_release();
     RELEASE(s_easu_pso); RELEASE(s_rcas_pso);
     RELEASE(s_motion_pso); RELEASE(s_taa_pso); RELEASE(s_taa_out_pso); RELEASE(s_up_in_pso);
+    RELEASE(s_up_in_hdr_pso); RELEASE(s_up_out_hdr_pso);
     rsx_up_close();
     RELEASE(s_plane); RELEASE(s_plane_rtv); RELEASE(s_plane_srv); s_plane_w = s_plane_h = s_plane_surface = 0;
+    RELEASE(s_plane2); RELEASE(s_plane2_rtv); RELEASE(s_plane2_srv); s_plane2_w = s_plane2_h = s_plane2_surface = 0;
     RELEASE(s_overlay_hdr_pso); RELEASE(s_ovl); RELEASE(s_ovl_rtv); RELEASE(s_ovl_srv); s_ovl_w = s_ovl_h = 0;
     RELEASE(s_depth_ms_pso); RELEASE(s_depth_pack_ms_pso); RELEASE(s_zcopy_ms_pso);
     RELEASE(s_helper_vs_blob); RELEASE(s_helper_blit_blob);

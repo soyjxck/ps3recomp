@@ -71,8 +71,9 @@ void jitter_signed(const rsx_up_frame* f, float* x, float* y)
 
 struct Sizes {
     uint32_t rw = 0, rh = 0, ow = 0, oh = 0;
-    bool same(uint32_t a, uint32_t b, uint32_t c, uint32_t d) const { return rw == a && rh == b && ow == c && oh == d; }
-    void set(uint32_t a, uint32_t b, uint32_t c, uint32_t d) { rw = a; rh = b; ow = c; oh = d; }
+    int hdr = 0;
+    bool same(uint32_t a, uint32_t b, uint32_t c, uint32_t d, int h) const { return rw == a && rh == b && ow == c && oh == d && hdr == h; }
+    void set(uint32_t a, uint32_t b, uint32_t c, uint32_t d, int h) { rw = a; rh = b; ow = c; oh = d; hdr = h; }
 };
 
 /* ---- FSR (the FidelityFX API) ---------------------------------------------- */
@@ -126,14 +127,15 @@ void fsr_close()
     g_fsr.at = Sizes();
 }
 
-bool fsr_open(ID3D12Device* dev, uint32_t rw, uint32_t rh, uint32_t ow, uint32_t oh)
+bool fsr_open(ID3D12Device* dev, uint32_t rw, uint32_t rh, uint32_t ow, uint32_t oh, int hdr)
 {
     if (!fsr_load()) return false;
-    if (g_fsr.ctx && g_fsr.at.same(rw, rh, ow, oh)) return true;
+    if (g_fsr.ctx && g_fsr.at.same(rw, rh, ow, oh, hdr)) return true;
     fsr_close();
     ffxCreateContextDescUpscale up = {};
     up.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE;
-    up.flags = 0;   /* linear colour limited to 1, depth 0 near to 1 far, motion at the scene's size */
+    /* linear colour (limited to 1 unless hdr), depth 0 near to 1 far, motion at the scene's size */
+    up.flags = hdr ? FFX_UPSCALE_ENABLE_HIGH_DYNAMIC_RANGE : 0;
     up.maxRenderSize.width = rw; up.maxRenderSize.height = rh;
     up.maxUpscaleSize.width = ow; up.maxUpscaleSize.height = oh;
     up.fpMessage = fsr_message;
@@ -158,12 +160,12 @@ bool fsr_open(ID3D12Device* dev, uint32_t rw, uint32_t rh, uint32_t ow, uint32_t
         g_fsr.ctx = nullptr;
         return false;
     }
-    g_fsr.at.set(rw, rh, ow, oh);
+    g_fsr.at.set(rw, rh, ow, oh, hdr);
     ffxQueryGetProviderVersion pv = {};
     pv.header.type = FFX_API_QUERY_DESC_TYPE_GET_PROVIDER_VERSION;
     if (g_fsr.query(&g_fsr.ctx, &pv.header) == FFX_API_RETURN_OK && pv.versionName)
         snprintf(g_fsr.name, sizeof g_fsr.name, "FSR %s", pv.versionName);
-    fprintf(stderr, "[upscaler] %s: %ux%u -> %ux%u\n", g_fsr.name, rw, rh, ow, oh);
+    fprintf(stderr, "[upscaler] %s: %ux%u -> %ux%u%s\n", g_fsr.name, rw, rh, ow, oh, hdr ? ", HDR" : "");
     return true;
 }
 
@@ -313,10 +315,10 @@ void xess_close()
     g_xess.at = Sizes();
 }
 
-bool xess_open(ID3D12Device* dev, uint32_t rw, uint32_t rh, uint32_t ow, uint32_t oh)
+bool xess_open(ID3D12Device* dev, uint32_t rw, uint32_t rh, uint32_t ow, uint32_t oh, int hdr)
 {
     if (!xess_load()) return false;
-    if (g_xess.ctx && g_xess.at.same(rw, rh, ow, oh)) return true;
+    if (g_xess.ctx && g_xess.at.same(rw, rh, ow, oh, hdr)) return true;
     xess_close();
     xess_result_t r = g_xess.create(dev, &g_xess.ctx);
     if (r < 0 || !g_xess.ctx) {
@@ -336,7 +338,7 @@ bool xess_open(ID3D12Device* dev, uint32_t rw, uint32_t rh, uint32_t ow, uint32_
                       : ratio < 2.15f ? XESS_QUALITY_SETTING_BALANCED
                       : ratio < 2.65f ? XESS_QUALITY_SETTING_PERFORMANCE
                                       : XESS_QUALITY_SETTING_ULTRA_PERFORMANCE;
-    ip.initFlags = XESS_INIT_FLAG_LDR_INPUT_COLOR;   /* colour limited to 1: no tone mapping of its own */
+    ip.initFlags = hdr ? 0u : (uint32_t)XESS_INIT_FLAG_LDR_INPUT_COLOR;   /* colour limited to 1: no tone mapping of its own */
     r = g_xess.init(g_xess.ctx, &ip);
     if (r < 0) {
         static int said = 0;
@@ -345,8 +347,8 @@ bool xess_open(ID3D12Device* dev, uint32_t rw, uint32_t rh, uint32_t ow, uint32_
         return false;
     }
     g_xess.velocity_scale(g_xess.ctx, (float)rw, (float)rh);   /* motion is in UV; it wants pixels */
-    g_xess.at.set(rw, rh, ow, oh);
-    fprintf(stderr, "[upscaler] %s: %ux%u -> %ux%u\n", g_xess.name, rw, rh, ow, oh);
+    g_xess.at.set(rw, rh, ow, oh, hdr);
+    fprintf(stderr, "[upscaler] %s: %ux%u -> %ux%u%s\n", g_xess.name, rw, rh, ow, oh, hdr ? ", HDR" : "");
     return true;
 }
 
@@ -444,11 +446,11 @@ void dlss_close()
     g_dlss.ready = 0; g_dlss.tried = 0;
 }
 
-bool dlss_open(ID3D12Device* dev, uint32_t rw, uint32_t rh, uint32_t ow, uint32_t oh)
+bool dlss_open(ID3D12Device* dev, uint32_t rw, uint32_t rh, uint32_t ow, uint32_t oh, int hdr)
 {
     if (!dlss_load(dev)) return false;
-    if (g_dlss.feature && !g_dlss.at.same(rw, rh, ow, oh)) dlss_release_feature();
-    g_dlss.want.set(rw, rh, ow, oh);   /* the feature itself is made on the frame's list (dlss_run) */
+    if (g_dlss.feature && !g_dlss.at.same(rw, rh, ow, oh, hdr)) dlss_release_feature();
+    g_dlss.want.set(rw, rh, ow, oh, hdr);   /* the feature itself is made on the frame's list (dlss_run) */
     return true;
 }
 
@@ -466,8 +468,9 @@ bool dlss_run(const rsx_up_frame* f)
                                       : ratio < 1.85f ? NVSDK_NGX_PerfQuality_Value_Balanced
                                       : ratio < 2.50f ? NVSDK_NGX_PerfQuality_Value_MaxPerf
                                                       : NVSDK_NGX_PerfQuality_Value_UltraPerformance;
-        /* the frame's own 8-bit colour (not HDR), motion at the scene's size */
-        cp.InFeatureCreateFlags = NVSDK_NGX_DLSS_Feature_Flags_MVLowRes;
+        /* the frame's own 8-bit colour, or linear light past 1 (hdr); motion at the scene's size */
+        cp.InFeatureCreateFlags = NVSDK_NGX_DLSS_Feature_Flags_MVLowRes |
+                                  (g_dlss.want.hdr ? NVSDK_NGX_DLSS_Feature_Flags_IsHDR : 0);
         const NVSDK_NGX_Result r = NGX_D3D12_CREATE_DLSS_EXT(list, 1, 1, &g_dlss.feature, g_dlss.params, &cp);
         if (!NVSDK_NGX_SUCCEED(r) || !g_dlss.feature) {
             static int said = 0;
@@ -476,8 +479,9 @@ bool dlss_run(const rsx_up_frame* f)
             g_dlss.feature = nullptr;
             return false;
         }
-        g_dlss.at.set(f->render_w, f->render_h, f->out_w, f->out_h);
-        fprintf(stderr, "[upscaler] DLSS: %ux%u -> %ux%u\n", f->render_w, f->render_h, f->out_w, f->out_h);
+        g_dlss.at.set(f->render_w, f->render_h, f->out_w, f->out_h, g_dlss.want.hdr);
+        fprintf(stderr, "[upscaler] DLSS: %ux%u -> %ux%u%s\n", f->render_w, f->render_h, f->out_w, f->out_h,
+                g_dlss.want.hdr ? ", HDR" : "");
     }
     NVSDK_NGX_D3D12_DLSS_Eval_Params e = {};
     e.Feature.pInColor = (ID3D12Resource*)f->color;
@@ -505,35 +509,35 @@ bool dlss_run(const rsx_up_frame* f)
 
 }   /* namespace */
 
-extern "C" int rsx_up_needs_idle(int mode, uint32_t rw, uint32_t rh, uint32_t ow, uint32_t oh)
+extern "C" int rsx_up_needs_idle(int mode, uint32_t rw, uint32_t rh, uint32_t ow, uint32_t oh, int hdr)
 {
     switch (mode) {
-    case RSX_UPSCALE_FSR3: return g_fsr.ctx && !g_fsr.at.same(rw, rh, ow, oh);
-    case RSX_UPSCALE_XESS: return g_xess.ctx && !g_xess.at.same(rw, rh, ow, oh);
+    case RSX_UPSCALE_FSR3: return g_fsr.ctx && !g_fsr.at.same(rw, rh, ow, oh, hdr);
+    case RSX_UPSCALE_XESS: return g_xess.ctx && !g_xess.at.same(rw, rh, ow, oh, hdr);
 #ifdef PS3RECOMP_DLSS
-    case RSX_UPSCALE_DLSS: return g_dlss.feature && !g_dlss.at.same(rw, rh, ow, oh);
+    case RSX_UPSCALE_DLSS: return g_dlss.feature && !g_dlss.at.same(rw, rh, ow, oh, hdr);
 #endif
     default: return 0;
     }
 }
 
-extern "C" int rsx_up_open(int mode, void* device, uint32_t rw, uint32_t rh, uint32_t ow, uint32_t oh, uint32_t* flags)
+extern "C" int rsx_up_open(int mode, void* device, uint32_t rw, uint32_t rh, uint32_t ow, uint32_t oh, int hdr, uint32_t* flags)
 {
     ID3D12Device* dev = (ID3D12Device*)device;
     if (!dev || !rw || !rh || !ow || !oh) return 0;
     uint32_t fl = 0;
     bool ok = false;
     switch (mode) {
-    case RSX_UPSCALE_FSR3: ok = fsr_open(dev, rw, rh, ow, oh); fl = RSX_UP_LINEAR | RSX_UP_SHARPENS; break;
-    case RSX_UPSCALE_XESS: ok = xess_open(dev, rw, rh, ow, oh); fl = RSX_UP_LINEAR; break;
+    case RSX_UPSCALE_FSR3: ok = fsr_open(dev, rw, rh, ow, oh, hdr); fl = RSX_UP_LINEAR | RSX_UP_SHARPENS; break;
+    case RSX_UPSCALE_XESS: ok = xess_open(dev, rw, rh, ow, oh, hdr); fl = RSX_UP_LINEAR; break;
     case RSX_UPSCALE_DLSS:
 #ifdef PS3RECOMP_DLSS
-        ok = dlss_open(dev, rw, rh, ow, oh);
+        ok = dlss_open(dev, rw, rh, ow, oh, hdr);
 #else
         { static int said = 0;
           if (!said++) fprintf(stderr, "[upscaler] DLSS: this build was made without the DLSS SDK\n"); }
 #endif
-        fl = 0;
+        fl = hdr ? RSX_UP_LINEAR : 0;   /* 8-bit colour as it is, unless it is an HDR picture */
         break;
     default: break;
     }
