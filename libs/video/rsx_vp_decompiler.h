@@ -133,6 +133,10 @@ void rsx_vp_set_branch_base(u32 start_slot);
 void rsx_vp_set_branch_bits(u32 bits);
 int rsx_vp_uses_branch_bits(const u8* ucode, u32 max_bytes);
 
+/* Whether the program reads any of the constants first .. first+count-1 by
+ * their own number (an indexed read, c[a0 + n], is not counted). */
+int rsx_vp_reads_constants(const u8* ucode, u32 max_bytes, u32 first, u32 count);
+
 /* Bit N in vtex_mask declares NV40 2D vertex-texture unit N at t(16+N),
  * sampler sN, and turns TXL for that unit into SampleLevel(..., LOD 0).
  * Unmasked units retain the defined-zero fallback. */

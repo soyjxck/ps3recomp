@@ -117,6 +117,9 @@ list(APPEND HLE_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/rsx_shader_msl.c
 # HLSL -> SPIR-V for the Vulkan backend; a stub without glslang. See "Vulkan"
 # below.
 list(APPEND HLE_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/rsx_shader_spirv.cpp")
+# The vendors' temporal upscalers for the Direct3D 12 engine (FSR, XeSS, DLSS:
+# libs/video/rsx_upscalers.h); empty off Windows. See "Upscalers" below.
+list(APPEND HLE_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/rsx_upscalers_d3d12.cpp")
 # cellAtrac decodes with FFmpeg's ATRAC3plus decoder as extracted by PPSSPP
 # (LGPL-2.1, kept separate in third_party/at3_standalone -- see its README).
 # PS3RECOMP_ATRAC_LGPL=OFF swaps the decoder for a stub that fails every open, which keeps the library and any
@@ -275,6 +278,27 @@ if(PS3RECOMP_DEBUG_INFO)
         target_compile_options(ps3recomp_runtime PRIVATE -g)
     endif()
     message(STATUS "  Debug info:   on")
+endif()
+
+# Upscalers (libs/video/rsx_upscalers_d3d12.cpp, Windows). FSR and XeSS need
+# nothing at build time: their API headers are in third_party/fidelityfx and
+# third_party/xess, and their libraries are loaded at run time if they are
+# beside the executable. DLSS is NVIDIA's NGX, whose SDK may not be kept in
+# this repository: PS3RECOMP_DLSS_SDK=<a checkout of github.com/NVIDIA/DLSS>
+# compiles the DLSS path against it and links its stub library; without it
+# RSX_UPSCALE=dlss says the build has no DLSS and another upscaler is used.
+set(PS3RECOMP_DLSS_SDK "" CACHE PATH "A checkout of the NVIDIA DLSS SDK (Windows): builds DLSS support")
+if(WIN32 AND PS3RECOMP_DLSS_SDK AND EXISTS "${PS3RECOMP_DLSS_SDK}/include/nvsdk_ngx.h")
+    set_property(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/rsx_upscalers_d3d12.cpp"
+                 APPEND PROPERTY COMPILE_DEFINITIONS PS3RECOMP_DLSS=1)
+    set_property(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/rsx_upscalers_d3d12.cpp"
+                 APPEND PROPERTY INCLUDE_DIRECTORIES "${PS3RECOMP_DLSS_SDK}/include")
+    # the stub for the dynamic C runtime (/MD), which is what this is built with
+    target_link_libraries(ps3recomp_runtime PUBLIC
+        "${PS3RECOMP_DLSS_SDK}/lib/Windows_x86_64/x64/nvsdk_ngx_d.lib")
+    message(STATUS "  DLSS:         SDK at ${PS3RECOMP_DLSS_SDK}")
+elseif(WIN32)
+    message(STATUS "  DLSS:         not built (PS3RECOMP_DLSS_SDK is not set)")
 endif()
 
 if(APPLE)

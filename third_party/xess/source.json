@@ -1,0 +1,23 @@
+{
+  "repository": "https://github.com/intel/xess",
+  "release": "XeSS SDK 3.0.2 (XeSS_SDK_3.0.2.zip)",
+  "license": "Intel Simplified Software License, October 2022 (LICENSE.txt): redistribution without modification, with the notice",
+  "note": "The two API headers of XeSS Super Resolution only, unmodified. The library they describe, libxess.dll (the SDK's bin folder), is loaded at run time from beside the executable and is not part of this repository.",
+  "upstream_files": [
+    {
+      "path": "inc/xess/xess.h",
+      "upstream_path": "inc/xess/xess.h",
+      "sha256": "98dc435f5aed252d83a161fc1f86223f20c67eb863214fe3b5cb215a3f6e3319"
+    },
+    {
+      "path": "inc/xess/xess_d3d12.h",
+      "upstream_path": "inc/xess/xess_d3d12.h",
+      "sha256": "a582a60c3e39ee6fd6aa4871e23082cfb5ec510f98a19fc04acf7a7edb2f6b6c"
+    },
+    {
+      "path": "LICENSE.txt",
+      "upstream_path": "LICENSE.txt",
+      "sha256": "784be42c39a4a4d03cf85d88e15e59d75828fca773ce45b8dbfffbd7eaf208df"
+    }
+  ]
+}

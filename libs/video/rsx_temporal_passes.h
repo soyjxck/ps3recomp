@@ -1,0 +1,149 @@
+/* Passes for the temporal upscalers (RSX_UPSCALE=taa and the vendors'
+ * libraries; rsx_d3d12_engine.c), HLSL. Fullscreen triangle as the present
+ * passes: s0 point/clamp, s1 linear/clamp, constants at b0.
+ *
+ * ps_motion: screen-space motion of each pixel of the scene from its depth
+ * and the view's matrices, for a title that renders no motion of its own.
+ * t0 is the scene's depth target (standard Z); the constants hold three rows
+ * of the matrix that takes (u, v, depth, 1) of this frame -- its sub-pixel
+ * offset taken out -- to the same point's clip position (x, y, w) in the
+ * previous frame's view, and the offset in UV. The result is where the pixel
+ * was minus where it is, in UV of the frame (x right, y down), without either
+ * frame's sub-pixel offset: what the libraries call motion vectors, at the
+ * scene's size. Only the camera moves in it; an object's own motion is
+ * written over this by a later pass.
+ *
+ * ps_taa: the engine's own accumulation, at the frame's size. t0 the scene
+ * (drawn with this frame's sub-pixel offset), t1 the last result, t2 the
+ * motion, t3 the depth. Each output pixel takes the scene sample nearest to
+ * it, weighted by how near it fell this frame, and the last result from where
+ * the pixel was (the motion of the nearest surface in a 3x3 neighbourhood),
+ * clamped to the range of the scene's 3x3 neighbourhood in YCoCg, so a
+ * history that no longer belongs is pulled to the present.
+ *
+ * ps_taa_out: the accumulated picture into the frame, sharpened a little:
+ * the contrast-adaptive cross of FSR 1.0's second pass (RCAS; AMD, MIT,
+ * third_party/fsr1), without its noise test. A vendor's library (linear
+ * light in, linear light out) is given the scene by ps_up_in, and its result
+ * comes back through ps_taa_out with k0.y set: each tap encoded first. */
+#ifndef PS3RECOMP_RSX_TEMPORAL_PASSES_H
+#define PS3RECOMP_RSX_TEMPORAL_PASSES_H
+
+static const char kTemporalHLSL[] =
+    "struct VSOut { float4 pos : SV_Position; float2 uv : TEXCOORD0; };\n"
+    "VSOut vs_main(uint vid : SV_VertexID) {\n"
+    "    float2 p = float2((vid << 1) & 2, vid & 2);\n"
+    "    VSOut o; o.pos = float4(p * 2.0 - 1.0, 0.0, 1.0); o.uv = float2(p.x, 1.0 - p.y); return o;\n"
+    "}\n"
+    "SamplerState pt : register(s0);\n"
+    "SamplerState lin : register(s1);\n"
+    "cbuffer TemporalConstants : register(b0) { float4 k0; float4 k1; float4 k2; float4 k3; float4 k4; };\n"
+    /* ---- motion from depth: k0, k1, k2 the rows for x, y, w; k3.xy the
+     * sub-pixel offset in UV; k4.xy the scene's size, k4.zw its inverse ---- */
+    "Texture2D<float> zsrc : register(t0);\n"
+    "float2 ps_motion(VSOut i) : SV_Target {\n"
+    "    const int2 p = int2(i.pos.xy);\n"
+    "    const float d = zsrc.Load(int3(p, 0));\n"
+    "    const float2 uv = (float2(p) + 0.5) * k4.zw;\n"
+    "    const float4 h = float4(uv, d, 1.0);\n"
+    "    const float w = dot(k2, h);\n"
+    "    if (w <= 1e-6) return float2(0.0, 0.0);\n"
+    "    const float2 prev = float2(dot(k0, h), dot(k1, h)) / w * float2(0.5, -0.5) + 0.5;\n"
+    "    return prev - (uv - k3.xy);\n"
+    "}\n"
+    /* ---- accumulation: k0.xy the scene's size, k0.zw its inverse; k1.xy
+     * the frame's size, k1.zw its inverse; k2.xy the sub-pixel offset in
+     * scene pixels, k2.z 1 when there is no history, k2.w the frame's size
+     * over the scene's ---- */
+    "Texture2D<float4> cur : register(t0);\n"
+    "Texture2D<float4> hist : register(t1);\n"
+    "Texture2D<float2> mvt : register(t2);\n"
+    "Texture2D<float> zt : register(t3);\n"
+    "float3 to_ycc(float3 c) { return float3(dot(c, float3(0.25, 0.5, 0.25)), dot(c, float3(0.5, 0.0, -0.5)), dot(c, float3(-0.25, 0.5, -0.25))); }\n"
+    "float3 from_ycc(float3 c) { return float3(c.x + c.y - c.z, c.x + c.z, c.x - c.y - c.z); }\n"
+    /* the last result at uv: Catmull-Rom over 5 bilinear taps (the corners left out) */
+    "float3 hist_at(float2 uv) {\n"
+    "    const float2 pos = uv * k1.xy;\n"
+    "    const float2 c = floor(pos - 0.5) + 0.5;\n"
+    "    const float2 f = pos - c;\n"
+    "    const float2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f));\n"
+    "    const float2 w1 = 1.0 + f * f * (-2.5 + 1.5 * f);\n"
+    "    const float2 w2 = f * (0.5 + f * (2.0 - 1.5 * f));\n"
+    "    const float2 w3 = f * f * (-0.5 + 0.5 * f);\n"
+    "    const float2 w12 = w1 + w2;\n"
+    "    const float2 t0 = (c - 1.0) * k1.zw, t3 = (c + 2.0) * k1.zw, t12 = (c + w2 / w12) * k1.zw;\n"
+    "    float4 r = float4(hist.SampleLevel(lin, float2(t12.x, t0.y), 0).rgb, 1.0) * (w12.x * w0.y);\n"
+    "    r += float4(hist.SampleLevel(lin, float2(t0.x, t12.y), 0).rgb, 1.0) * (w0.x * w12.y);\n"
+    "    r += float4(hist.SampleLevel(lin, float2(t12.x, t12.y), 0).rgb, 1.0) * (w12.x * w12.y);\n"
+    "    r += float4(hist.SampleLevel(lin, float2(t3.x, t12.y), 0).rgb, 1.0) * (w3.x * w12.y);\n"
+    "    r += float4(hist.SampleLevel(lin, float2(t12.x, t3.y), 0).rgb, 1.0) * (w12.x * w3.y);\n"
+    "    return max(r.rgb / r.a, 0.0);\n"
+    "}\n"
+    "float4 ps_taa(VSOut i) : SV_Target {\n"
+    "    const float2 uv = i.uv;\n"
+    "    const int2 top = int2(k0.xy) - 1;\n"
+    /* this output pixel in the scene's texels (which hold the scene moved by the offset) */
+    "    const float2 s = uv * k0.xy + k2.xy;\n"
+    "    const int2 kc = clamp(int2(floor(s)), int2(0, 0), top);\n"
+    "    const float2 away = (float2(kc) + 0.5 - s) * k2.w;\n"   /* in output pixels */
+    "    const float3 now = cur.SampleLevel(lin, s * k0.zw, 0).rgb;\n"
+    /* the scene's 3x3 around it: its range, and the motion of its nearest surface */
+    "    float3 mn = 1e9, mx = -1e9, m1 = 0.0, m2 = 0.0;\n"
+    "    float zbest = 2.0; int2 zat = kc;\n"
+    "    for (int y = -1; y <= 1; y++)\n"
+    "        for (int x = -1; x <= 1; x++) {\n"
+    "            const int2 q = clamp(kc + int2(x, y), int2(0, 0), top);\n"
+    "            const float3 c = to_ycc(cur.Load(int3(q, 0)).rgb);\n"
+    "            mn = min(mn, c); mx = max(mx, c); m1 += c; m2 += c * c;\n"
+    "            const float z = zt.Load(int3(q, 0));\n"
+    "            if (z < zbest) { zbest = z; zat = q; }\n"
+    "        }\n"
+    "    m1 /= 9.0; const float3 sd = sqrt(max(m2 / 9.0 - m1 * m1, 0.0));\n"
+    "    mn = max(mn, m1 - 1.25 * sd); mx = min(mx, m1 + 1.25 * sd);\n"
+    "    const float2 mv = mvt.Load(int3(zat, 0));\n"
+    "    const float2 was = uv + mv;\n"
+    "    const bool ok = k2.z < 0.5 && all(was > 0.0) && all(was < 1.0);\n"
+    "    if (!ok) return float4(now, 1.0);\n"
+    "    const float3 h = from_ycc(clamp(to_ycc(hist_at(was)), mn, mx));\n"
+    /* the nearer this frame's sample fell to the pixel, the more it counts;
+     * faster motion, a little more of the present */
+    "    const float nearness = exp(-2.0 * dot(away, away));\n"
+    "    const float speed = saturate(length(mv * k1.xy) / 24.0);\n"
+    "    const float a = lerp(0.02, 0.14, nearness) + 0.10 * speed;\n"
+    "    return float4(lerp(h, now, saturate(a)), 1.0);\n"
+    "}\n"
+    /* ---- into the frame: k0.x how much sharpening (0 none, 1 the most) ---- */
+    "float3 out_tap(int2 q) {\n"
+    "    const float3 c = cur.Load(int3(q, 0)).rgb;\n"
+    "    return k0.y > 0.5 ? pow(saturate(c), 1.0 / 2.2) : c;\n"
+    "}\n"
+    "float4 ps_taa_out(VSOut i) : SV_Target {\n"
+    "    const int2 p = int2(i.pos.xy);\n"
+    "    uint w, h; cur.GetDimensions(w, h);\n"
+    "    const int2 top = int2(w, h) - 1;\n"
+    "    const float3 e = out_tap(p);\n"
+    "    if (k0.x <= 0.0) return float4(saturate(e), 1.0);\n"
+    "    const float3 b = out_tap(clamp(p + int2(0, -1), int2(0, 0), top));\n"
+    "    const float3 d = out_tap(clamp(p + int2(-1, 0), int2(0, 0), top));\n"
+    "    const float3 f = out_tap(clamp(p + int2(1, 0), int2(0, 0), top));\n"
+    "    const float3 hh = out_tap(clamp(p + int2(0, 1), int2(0, 0), top));\n"
+    "    const float3 mn4 = min(min(b, d), min(f, hh)), mx4 = max(max(b, d), max(f, hh));\n"
+    /* the most negative lobe that keeps the result inside the cross's range */
+    "    const float3 hi = min(mn4, e) / max(4.0 * mx4, 1e-5);\n"
+    "    const float3 lo = (1.0 - max(mx4, e)) / min(4.0 * mn4 - 4.0, -1e-5);\n"
+    "    const float3 lim = max(-hi, lo);\n"
+    "    const float lobe = max(-0.1875, min(max(lim.r, max(lim.g, lim.b)), 0.0)) * k0.x;\n"
+    "    return float4(saturate((lobe * (b + d + f + hh) + e) / (4.0 * lobe + 1.0)), 1.0);\n"
+    "}\n"
+    /* ---- RSX_TEMPORAL_SHOW=motion: the motion in the frame, in scene pixels
+     * (k0.xy the scene's size): red and green 0.5 + pixels / 32 ---- */
+    "float4 ps_motion_show(VSOut i) : SV_Target {\n"
+    "    const float2 m = cur.SampleLevel(pt, i.uv, 0).rg * k0.xy;\n"
+    "    return float4(saturate(0.5 + m / 32.0), 0.5, 1.0);\n"
+    "}\n"
+    /* ---- the scene for a library: the frame's 8-bit encoding to linear light ---- */
+    "float4 ps_up_in(VSOut i) : SV_Target {\n"
+    "    return float4(pow(saturate(cur.Load(int3(int2(i.pos.xy), 0)).rgb), 2.2), 1.0);\n"
+    "}\n";
+
+#endif /* PS3RECOMP_RSX_TEMPORAL_PASSES_H */

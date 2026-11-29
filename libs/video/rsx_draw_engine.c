@@ -1653,9 +1653,76 @@ int rsx_upscale_mode(void)
 {
     if (g_rsx_upscale < 0) {
         const char* e = getenv("RSX_UPSCALE");
-        g_rsx_upscale = e && (!strcmp(e, "fsr") || !strcmp(e, "fsr1") || !strcmp(e, "FSR")) ? 1 : 0;
+        g_rsx_upscale = RSX_UPSCALE_OFF;
+        if (!e || !*e) return g_rsx_upscale;
+        if (!strcmp(e, "fsr") || !strcmp(e, "fsr1") || !strcmp(e, "FSR")) g_rsx_upscale = RSX_UPSCALE_FSR1;
+        else if (!strcmp(e, "taa")) g_rsx_upscale = RSX_UPSCALE_TAA;
+        else if (!strcmp(e, "fsr3") || !strcmp(e, "fsr2")) g_rsx_upscale = RSX_UPSCALE_FSR3;
+        else if (!strcmp(e, "xess")) g_rsx_upscale = RSX_UPSCALE_XESS;
+        else if (!strcmp(e, "dlss")) g_rsx_upscale = RSX_UPSCALE_DLSS;
     }
     return g_rsx_upscale;
+}
+
+/* RSX_UPSCALE_QUALITY: how much smaller than the frame the scene is drawn,
+ * each way, while an upscaler is on: native (1, the upscaler as anti-aliasing
+ * only), quality (1/1.5), balanced (1/1.7), performance (1/2), ultra (1/3),
+ * or a number from 0.25 to 1. Unset: quality for the temporal ones, native
+ * for FSR 1.0 (which then works at present, on a frame smaller than the
+ * window). Without an upscaler the number alone is taken: the scene drawn
+ * smaller and enlarged by the composite's own filtered reads, the interface
+ * still at the frame's size. Negative until read; a port may set it. */
+float g_rsx_render_fraction = -1.0f;
+float rsx_render_fraction(void)
+{
+    if (g_rsx_render_fraction < 0.0f) {
+        const char* e = getenv("RSX_UPSCALE_QUALITY");
+        const int mode = rsx_upscale_mode();
+        float f = mode >= RSX_UPSCALE_TAA ? 1.0f / 1.5f : 1.0f;
+        if (e && *e) {
+            if (!strcmp(e, "native") || !strcmp(e, "aa")) f = 1.0f;
+            else if (!strcmp(e, "quality")) f = 1.0f / 1.5f;
+            else if (!strcmp(e, "balanced")) f = 1.0f / 1.7f;
+            else if (!strcmp(e, "performance")) f = 0.5f;
+            else if (!strcmp(e, "ultra")) f = 1.0f / 3.0f;
+            else {
+                const float v = (float)atof(e);
+                if (v >= 0.25f && v <= 1.0f) f = v;
+                else fprintf(stderr, "[rsx engine] RSX_UPSCALE_QUALITY=%s ignored (native, quality, balanced, performance, ultra, or 0.25 to 1)\n", e);
+            }
+        }
+        g_rsx_render_fraction = f;
+    }
+    return g_rsx_render_fraction;
+}
+
+/* The title's view, for a temporal upscaler (rsx_draw_engine.h). */
+static int s_view_first = -2;          /* -2: RSX_VIEW_CONSTANTS not read yet */
+static int s_view_trans = -1;
+float g_rsx_jitter[2];
+static float s_view_proj[16], s_view_pre[4], s_view_xf[8];
+static u32 s_view_draws;
+void rsx_view_constants_set(int first, int translation)
+{
+    s_view_first = (first >= 0 && first <= 464) ? first : -1;
+    s_view_trans = (translation >= 0 && translation <= 467) ? translation : -1;
+}
+static int eng_view_first(void)
+{
+    if (s_view_first == -2) {
+        const char* e = getenv("RSX_VIEW_CONSTANTS");
+        const char* c = e ? strchr(e, ',') : NULL;
+        rsx_view_constants_set((e && *e) ? atoi(e) : -1, c ? atoi(c + 1) : -1);
+    }
+    return s_view_first;
+}
+u32 rsx_view_frame(float view_proj[16], float translation[3], float xf[8])
+{
+    if (!s_view_draws) return 0;
+    if (view_proj) memcpy(view_proj, s_view_proj, sizeof s_view_proj);
+    if (translation) memcpy(translation, s_view_pre, 3 * sizeof(float));
+    if (xf) memcpy(xf, s_view_xf, sizeof s_view_xf);
+    return s_view_draws;
 }
 
 /* Set (by the port's settings page) when RSX_VSYNC / RSX_DISPLAY /
@@ -2250,6 +2317,7 @@ static struct {
     int mask_valid; u32 input_mask;
     int hash_valid; u64 hash;
     int bb_valid, bb_used;   /* rsx_vp_uses_branch_bits */
+    int view_valid, view;    /* reads the view-projection constants (eng_view_first) */
 } s_vpi;
 
 static int eng_vp_info_current(u32 start)
@@ -2259,8 +2327,21 @@ static int eng_vp_info_current(u32 start)
     if (!off && s_vpi.valid && s_vpi.gen == g.rsx.vp_gen && s_vpi.start == start)
         return 1;
     s_vpi.valid = 0;
-    s_vpi.mask_valid = s_vpi.hash_valid = s_vpi.bb_valid = 0;
+    s_vpi.mask_valid = s_vpi.hash_valid = s_vpi.bb_valid = s_vpi.view_valid = 0;
     return 0;
+}
+
+/* Whether the resident vertex program reads the title's view-projection
+ * constants: a draw of the view, when it also tests depth into a target the
+ * size of the frame (see rsx_view_constants_set). */
+static int eng_vp_reads_view(const u8* vp_uc, u32 vp_instrs)
+{
+    const int first = eng_view_first();
+    if (first < 0 || !vp_uc || !vp_instrs) return 0;
+    if (s_vpi.valid && s_vpi.view_valid) return s_vpi.view;
+    const int v = rsx_vp_reads_constants(vp_uc, vp_instrs * 16u, (u32)first, 4u) ? 1 : 0;
+    if (s_vpi.valid) { s_vpi.view = v; s_vpi.view_valid = 1; }
+    return v;
 }
 
 /* SET_TRANSFORM_BRANCH_BITS (0x1FF8) for a vertex program that tests it with
@@ -4892,6 +4973,35 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
             xf[4] = (mx + k * vp.translate[0] - W * 0.5f) / (W * 0.5f);
             xf[5] = -((my + k * vp.translate[1] - H * 0.5f) / (H * 0.5f));
         }
+        /* A draw of the title's view (rsx_view_constants_set): the frame's
+         * sub-pixel offset, and its matrix kept for the backend's upscaler. */
+        if (eng_view_first() >= 0 && rs.depth_test && !pipeline_is_fixed &&
+            g.surfaces[target].w == g.width && g.surfaces[target].h == g.height) {
+            const u8* vu = NULL; u32 vn = 0;
+            if (eng_guest_programs(&vu, &vn, NULL, NULL) && eng_vp_reads_view(vu, vn)) {
+                if (rs.depth_write) {
+                    memcpy(s_view_proj, g.rsx.constants[eng_view_first()], sizeof s_view_proj);
+                    if (s_view_trans >= 0) memcpy(s_view_pre, g.rsx.constants[s_view_trans], sizeof s_view_pre);
+                    else memset(s_view_pre, 0, sizeof s_view_pre);
+                    memcpy(s_view_xf, xf, sizeof s_view_xf);
+                    s_view_draws++;
+                    /* RSX_VIEW_LOG=<frame>: the first such draw of each of 60 frames
+                     * from that one, with the six constants from the view's first. */
+                    { static int lg = -1; static u32 last = ~0u, from = 0;
+                      if (lg < 0) { const char* e = getenv("RSX_VIEW_LOG"); lg = e ? 60 : 0; from = e ? (u32)atoi(e) : 0; }
+                      if (lg > 0 && last != g.frames && g.frames >= from) { last = g.frames; lg--;
+                          fprintf(stderr, "[view] f%u", g.frames);
+                          for (int k = 0; k < 6; k++) {
+                              const float* c = (const float*)g.rsx.constants[eng_view_first() + k];
+                              fprintf(stderr, " c%d=(%.9g %.9g %.9g %.9g)", eng_view_first() + k,
+                                      (double)c[0], (double)c[1], (double)c[2], (double)c[3]); }
+                          fprintf(stderr, " xf=(%.6g %.6g %.6g | %.6g %.6g %.6g)\n", (double)xf[0], (double)xf[1], (double)xf[2],
+                                  (double)xf[4], (double)xf[5], (double)xf[6]); } }
+                }
+                xf[4] += g_rsx_jitter[0];
+                xf[5] += g_rsx_jitter[1];
+            }
+        }
     }
     /* The 8 KB block is copied and staged again only when a constant, the
      * viewport or the point size changed since the last draw; otherwise the
@@ -5408,6 +5518,7 @@ static void eng_present(u32 buffer_id)
     g.last_present_surface = target;
     g.surfaces[target].last_use = g.frames;
     g.be->present(g.be->user, g.surfaces[target].handle);
+    s_view_draws = 0;
     g_rsx_frame_draws = s_frame_draws; s_frame_draws = 0;
     s_frame_video = 0;
     /* DOD3_STUTTER_MS=<n>: a frame longer than n ms says what the walker did

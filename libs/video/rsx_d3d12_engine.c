@@ -69,7 +69,8 @@
 #define RELEASE(p)      do { if (p) { (p)->lpVtbl->Release(p); (p) = NULL; } } while (0)
 
 #define ENG_MAX_OBJECTS   4096
-#define ENG_HELPER_CONSTANTS 16  /* the helper passes' root constants (b0) */
+#define ENG_HELPER_CONSTANTS 32  /* the helper passes' root constants (b0) */
+#define ENG_HELPER_SRVS 4        /* and their textures, t0..t3 */
 #define ENG_MAX_PIPES     4096
 #define ENG_MAX_RECORDS   8192
 #define ENG_MAX_VIEWS     256
@@ -126,6 +127,18 @@ typedef struct {
     int ms_dirty, ms_stale;
     int ms_znewer;              /* a depth twin has passes `res` lacks */
     u32 ms_x0, ms_y0, ms_x1, ms_y1;
+    /* A display buffer while the scene is drawn smaller than the frame (see
+     * "two sizes" below): `out` is the frame at its full size, `res` the
+     * scene-sized image the passes before the composite use. disp: it has
+     * been presented, so it is a display buffer. out_draw: this frame's
+     * draws go to `out` (from its first draw with every channel enabled to
+     * its present). out_cur: `out` holds the newest whole image, and is what
+     * a present and a readback take. res_fresh: `res` was drawn or cleared
+     * since the last present, so a texture read before out_draw means it. */
+    ID3D12Resource* out;
+    D3D12_RESOURCE_STATES out_state;
+    u32 out_w, out_h;
+    u8 disp, out_draw, out_cur, res_fresh;
 } EngObj;
 
 /* ---- internal resolution --------------------------------------------------
@@ -159,6 +172,26 @@ typedef struct {
  * Metal engine does (rsx_metal_backend.m, eng_obj_fx). */
 static float s_scale = 1.0f;
 static u32 s_scale_min = 64;
+/* ---- two sizes ---------------------------------------------------------------
+ *
+ * With an upscaler on (RSX_UPSCALE, RSX_UPSCALE_QUALITY) the scene is drawn
+ * smaller than the frame: RSX_SCALE stays the frame's size (s_out_scale), and
+ * every target is made at s_scale = RSX_SCALE x rsx_render_fraction() as
+ * above. A display buffer then has two images. `res`, at the scene's size, is
+ * what the passes before the title's composite use it for (Drakengard 3: the
+ * depth pre-pass's colour attachment, and the shadow mask in its red
+ * channel). `out` (EngObj.out), at the frame's size, is the frame: the first
+ * draw of a frame into a display buffer with every colour channel enabled
+ * moves the buffer's draws to `out` until its present. When that draw is the
+ * composite -- unblended, without depth, reading a target of the scene's size
+ * -- it is drawn into `res` as before and the upscaler makes `out` from it;
+ * otherwise (a menu, a movie) it is drawn into `out` directly, like every
+ * draw after it: the title's interface is drawn at the frame's size whatever
+ * the scene's. s_split: any of this is in effect. */
+static float s_out_scale = 1.0f;
+static int s_split;
+static int s_up_mode;                            /* rsx_upscale_mode() as last applied */
+float rsx_render_fraction(void);                 /* rsx_draw_engine.c */
 extern volatile int g_rsx_display_reload;   /* rsx_draw_engine.c */
 static u32 s_win_w, s_win_h;                 /* the window and swap chain */
 typedef enum { DISP_WINDOWED = 0, DISP_BORDERLESS, DISP_FULLSCREEN } EngDisplayMode;
@@ -185,7 +218,18 @@ static void eng_read_scale(void)
         if (f >= 0.5f && f <= 8.0f) s_scale = f;
         else fprintf(stderr, "[RSX d3d12] RSX_SCALE=%s ignored (0.5 to 8)\n", e);
     }
+    /* The frame's size, and the scene's within it. */
+    s_out_scale = s_scale;
+    s_up_mode = rsx_upscale_mode();
+    const float frac = rsx_render_fraction();
+    s_split = 0;
+    if (frac < 0.999f || s_up_mode >= RSX_UPSCALE_TAA) {
+        s_scale = s_out_scale * frac;
+        s_split = 1;
+    }
 }
+/* The same for a display buffer's full-size image. */
+static u32 out_dim(u32 v) { u32 r = (u32)((float)v * s_out_scale + 0.5f); return v && !r ? 1u : r; }
 
 typedef struct {
     ID3DBlob* vs; ID3DBlob* ps;
@@ -201,6 +245,11 @@ typedef struct {
     ID3DBlob* ps1;
     ID3D12PipelineState* pso1[3];
     int failed1[3];
+    /* ... and for a draw into a display buffer's full-size image (EngObj.out),
+     * the build that divides WPOS by the frame's scale, on first use. */
+    ID3DBlob* ps2;
+    ID3D12PipelineState* pso2[3];
+    int failed2[3];
     /* The same geometry with the snapshot-copy pixel shader (see
      * eng_encode_copy_draw), by topology class, for one target format. */
     ID3D12PipelineState* copy_pso[3];
@@ -379,6 +428,8 @@ int rsx_aa_mode(void);                                    /* rsx_draw_engine.c *
  * own pixels against the HDR plane. */
 int rsx_upscale_mode(void);                               /* rsx_draw_engine.c */
 static ID3D12PipelineState* s_easu_pso, *s_rcas_pso;
+/* The temporal upscalers' passes (rsx_temporal_passes.h; "temporal" below). */
+static ID3D12PipelineState* s_motion_pso, *s_taa_pso, *s_taa_out_pso, *s_up_in_pso, *s_motion_show_pso;
 static ID3D12Resource* s_null_tex;
 static SRWLOCK s_pipe_lock = SRWLOCK_INIT;
 static int s_vsync = 1;
@@ -593,6 +644,11 @@ static ID3D12DescriptorHeap* s_rtv_ms; static ID3D12DescriptorHeap* s_dsv_ms; st
 static D3D12_CPU_DESCRIPTOR_HANDLE obj_rtv_ms(u32 handle) { return cpu_handle(s_rtv_ms, s_rtv_step, handle - 1); }
 static D3D12_CPU_DESCRIPTOR_HANDLE obj_dsv_ms(u32 handle) { return cpu_handle(s_dsv_ms, s_dsv_step, handle - 1); }
 static D3D12_CPU_DESCRIPTOR_HANDLE obj_srv_ms(u32 handle) { return cpu_handle(s_srv_ms, s_srv_step, handle - 1); }
+/* A display buffer's full-size image (EngObj.out), likewise; a view of the
+ * buffer has its SRV of that image at its own slot. */
+static ID3D12DescriptorHeap* s_rtv_out; static ID3D12DescriptorHeap* s_srv_out;
+static D3D12_CPU_DESCRIPTOR_HANDLE obj_rtv_out(u32 handle) { return cpu_handle(s_rtv_out, s_rtv_step, handle - 1); }
+static D3D12_CPU_DESCRIPTOR_HANDLE obj_srv_out(u32 handle) { return cpu_handle(s_srv_out, s_srv_step, handle - 1); }
 
 static EngObj* eng_obj(u32 handle)
 {
@@ -901,6 +957,7 @@ static void eng_collect_retired(void)
         }
         RELEASE(o->res);
         RELEASE(o->ms);
+        RELEASE(o->out);
         theap_done(o->heap, o->heap_off, o->heap_size);
         memset(o, 0, sizeof *o);
         s_obj_free[s_obj_free_count++] = h - 1;
@@ -942,6 +999,17 @@ static void eng_write_srv(u32 handle, ID3D12Resource* res, DXGI_FORMAT fmt, u32 
         sd.Texture2D.MipLevels = mips;
     }
     CALL(s_dev, CreateShaderResourceView, res, &sd, obj_srv(handle));
+}
+/* The same of a display buffer's full-size image, at the handle's slot in
+ * the heap of those. */
+static void eng_write_srv_out(u32 handle, ID3D12Resource* res, DXGI_FORMAT fmt, UINT mapping)
+{
+    D3D12_SHADER_RESOURCE_VIEW_DESC sd = {0};
+    sd.Format = fmt;
+    sd.Shader4ComponentMapping = mapping;
+    sd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+    sd.Texture2D.MipLevels = 1;
+    CALL(s_dev, CreateShaderResourceView, res, &sd, obj_srv_out(handle));
 }
 
 /* ---- staging ---------------------------------------------------------------
@@ -1344,6 +1412,8 @@ static HWND eng_create_window(u32 width, u32 height, const char* title)
 /* ---- helper shaders: present blit, depth resolve, depth pack --------------- */
 
 #include "rsx_present_passes.h"
+#include "rsx_temporal_passes.h"
+#include "rsx_upscalers.h"
 #include "../../third_party/fsr1/fsr1_hlsl.h"   /* kFsr1FfxA, kFsr1FfxFsr1 */
 
 static const char kHelperHLSL[] =
@@ -1923,7 +1993,7 @@ static int eng_make_root_signatures(void)
      * present passes, rsx_present_passes.h); ENG_HELPER_CONSTANTS 32-bit
      * root constants at b0 (eng_helper_constants). */
     D3D12_DESCRIPTOR_RANGE hr_srv = {0};
-    hr_srv.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV; hr_srv.NumDescriptors = 2;   /* t1: eng_helper_t1 */
+    hr_srv.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV; hr_srv.NumDescriptors = ENG_HELPER_SRVS;   /* t1..t3: eng_helper_tex */
     D3D12_ROOT_PARAMETER hp[2] = {0};
     hp[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE; hp[0].DescriptorTable.NumDescriptorRanges = 1;
     hp[0].DescriptorTable.pDescriptorRanges = &hr_srv; hp[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
@@ -2216,6 +2286,8 @@ static int eng_init_device(u32 width, u32 height)
     s_rtv_ms = eng_make_heap(D3D12_DESCRIPTOR_HEAP_TYPE_RTV, ENG_MAX_OBJECTS, 0);
     s_dsv_ms = eng_make_heap(D3D12_DESCRIPTOR_HEAP_TYPE_DSV, ENG_MAX_OBJECTS, 0);
     s_srv_ms = eng_make_heap(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, ENG_MAX_OBJECTS, 0);
+    s_rtv_out = eng_make_heap(D3D12_DESCRIPTOR_HEAP_TYPE_RTV, ENG_MAX_OBJECTS, 0);
+    s_srv_out = eng_make_heap(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, ENG_MAX_OBJECTS, 0);
     s_smp_cpu = eng_make_heap(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, ENG_MAX_SAMPLERS + 1, 0);
     s_srv_gpu = eng_make_heap(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, ENG_FRAMES * ENG_SRV_PER_SLOT, 1);
     if (!s_srv_cpu || !s_rtv_cpu || !s_dsv_cpu || !s_smp_cpu || !s_srv_gpu) return -1;
@@ -2273,6 +2345,24 @@ static int eng_init_device(u32 width, u32 height)
           ID3DBlob* pf = eng_compile(kPresentHLSL, sizeof kPresentHLSL - 1, "ps_fxaa", "ps_5_0", "present fxaa");
           if (pvs && pa) s_present_pso = eng_helper_pso(pvs, pa, DXGI_FORMAT_R8G8B8A8_UNORM);
           if (pvs && pf) s_fxaa_pso = eng_helper_pso(pvs, pf, DXGI_FORMAT_R8G8B8A8_UNORM);
+          if (!s_motion_pso) {
+              ID3DBlob* tvs = eng_compile(kTemporalHLSL, sizeof kTemporalHLSL - 1, "vs_main", "vs_5_0", "temporal vs");
+              ID3DBlob* tm = eng_compile(kTemporalHLSL, sizeof kTemporalHLSL - 1, "ps_motion", "ps_5_0", "temporal motion");
+              ID3DBlob* tt = eng_compile(kTemporalHLSL, sizeof kTemporalHLSL - 1, "ps_taa", "ps_5_0", "temporal accumulation");
+              ID3DBlob* to = eng_compile(kTemporalHLSL, sizeof kTemporalHLSL - 1, "ps_taa_out", "ps_5_0", "temporal output");
+              if (tvs && tm) s_motion_pso = eng_helper_pso(tvs, tm, DXGI_FORMAT_R16G16_FLOAT);
+              if (tvs && tt) s_taa_pso = eng_helper_pso(tvs, tt, DXGI_FORMAT_R16G16B16A16_FLOAT);
+              if (tvs && to) s_taa_out_pso = eng_helper_pso(tvs, to, DXGI_FORMAT_R8G8B8A8_UNORM);
+              ID3DBlob* ti = eng_compile(kTemporalHLSL, sizeof kTemporalHLSL - 1, "ps_up_in", "ps_5_0", "upscaler input");
+              if (tvs && ti) s_up_in_pso = eng_helper_pso(tvs, ti, DXGI_FORMAT_R16G16B16A16_FLOAT);
+              RELEASE(ti);
+              if (getenv("RSX_TEMPORAL_SHOW")) {
+                  ID3DBlob* ts = eng_compile(kTemporalHLSL, sizeof kTemporalHLSL - 1, "ps_motion_show", "ps_5_0", "motion shown");
+                  if (tvs && ts) s_motion_show_pso = eng_helper_pso(tvs, ts, DXGI_FORMAT_R8G8B8A8_UNORM);
+                  RELEASE(ts);
+              }
+              RELEASE(tvs); RELEASE(tm); RELEASE(tt); RELEASE(to);
+          }
           if (pvs && !s_easu_pso) {   /* RSX_UPSCALE=fsr: its two passes over the FidelityFX headers' text */
               static const char kHead[] = "#define A_GPU 1\n#define A_HLSL 1\n";
               static const char kMid[] =
@@ -2513,7 +2603,45 @@ static u32 eng_surface_view(void* user, u32 surface, u32 remap, u32 rsx_format)
     s_view[s_view_count].surface = surface; s_view[s_view_count].remap = remap;
     s_view[s_view_count].format = rsx_format; s_view[s_view_count].view = handle;
     s_view_count++;
+    if (o->out) eng_write_srv_out(handle, o->out, o->fmt, eng_mapping(remap, rsx_format));
     return handle;
+}
+
+/* A display buffer's full-size image (see "two sizes"): made at its first
+ * use, at the frame's size, with its views' SRVs. eng_rescale drops them all,
+ * with the GPU idle, when a size changes. Returns 0 if there is none. */
+static int eng_out_ready(u32 h)
+{
+    EngObj* o = eng_obj(h);
+    if (!o || o->kind != OBJ_COLOR || !o->res || !o->gw || !o->gh) return 0;
+    if (o->out) return 1;
+    const u32 w = out_dim(o->gw), hh = out_dim(o->gh);
+    D3D12_CLEAR_VALUE cv = {0}; cv.Format = o->fmt;
+    o->out = make_texture(o->fmt, w, hh, 1, 1, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+                          D3D12_RESOURCE_STATE_RENDER_TARGET, &cv);
+    if (!o->out) return 0;
+    o->out_state = D3D12_RESOURCE_STATE_RENDER_TARGET;
+    o->out_w = w; o->out_h = hh;
+    o->out_cur = 0; o->out_draw = 0;
+    CALL(s_dev, CreateRenderTargetView, o->out, NULL, obj_rtv_out(h));
+    eng_write_srv_out(h, o->out, o->fmt, D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING);
+    for (u32 v = 0; v < s_view_count; v++)
+        if (s_view[v].surface == h)
+            eng_write_srv_out(s_view[v].view, o->out, o->fmt, eng_mapping(s_view[v].remap, s_view[v].format));
+    if (s_list_open) {
+        const float none[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+        CALL(s_list, ClearRenderTargetView, obj_rtv_out(h), none, 0, NULL);
+    }
+    fprintf(stderr, "[rsx engine/d3d12] display buffer %ux%u: the frame at %ux%u, the scene at %ux%u\n",
+            o->gw, o->gh, w, hh, o->w, o->h);
+    return 1;
+}
+/* Whether a texture read of this object (a display buffer with a full-size
+ * image) means that image now: after this frame's draws moved to it, or
+ * while nothing has touched the scene-sized one since the last present. */
+static int eng_reads_out(const EngObj* o)
+{
+    return o && o->out && (o->out_draw || (o->out_cur && !o->res_fresh));
 }
 
 static u32 eng_depth_target_create_host(u32 w, u32 h, u32 gw, u32 gh)
@@ -2741,7 +2869,7 @@ static ID3DBlob* eng_shader(const char* hlsl, int stage, const char* what)
 }
 
 /* A fragment program at the current internal resolution. */
-static ID3DBlob* eng_fp_blob(const char* ps_hlsl)
+static ID3DBlob* eng_fp_blob_at(const char* ps_hlsl, float scale)
 {
     /* With the internal resolution raised, a fragment program's WPOS (the
      * decompiler's `input.position`) arrives in host pixels; the title
@@ -2749,7 +2877,7 @@ static ID3DBlob* eng_fp_blob(const char* ps_hlsl)
      * every use of the input is wrapped, and the text is what the shader
      * cache is keyed on, so the two builds never collide. */
     ID3DBlob* ps = NULL;
-    const char* wp = (s_scale != 1.0f) ? strstr(ps_hlsl, "input.position") : NULL;
+    const char* wp = (scale != 1.0f) ? strstr(ps_hlsl, "input.position") : NULL;
     if (wp) {
         const char* needle = "input.position";
         const char* repl = "(input.position*RSX_WPOS)";
@@ -2758,7 +2886,7 @@ static ID3DBlob* eng_fp_blob(const char* ps_hlsl)
         for (const char* q = wp; (q = strstr(q, needle)) != NULL; q += nl) n++;
         char head[96];
         snprintf(head, sizeof head, "static const float4 RSX_WPOS = float4(%.8f, %.8f, 1.0, 1.0);\n",
-                 1.0 / (double)s_scale, 1.0 / (double)s_scale);
+                 1.0 / (double)scale, 1.0 / (double)scale);
         char* text = (char*)malloc(src_len + n * (rl - nl) + strlen(head) + 1);
         if (text) {
             char* d = text + sprintf(text, "%s", head);
@@ -2776,6 +2904,7 @@ static ID3DBlob* eng_fp_blob(const char* ps_hlsl)
     if (!ps) ps = eng_shader(ps_hlsl, 1, "fp");
     return ps;
 }
+static ID3DBlob* eng_fp_blob(const char* ps_hlsl) { return eng_fp_blob_at(ps_hlsl, s_scale); }
 
 /* The entry, from shaders already compiled (eng_pipeline_create). */
 static u32 eng_pipeline_create_locked(ID3DBlob* vs, ID3DBlob* ps, const char* ps_hlsl,
@@ -2996,6 +3125,38 @@ static ID3D12PipelineState* eng_pso_for(u32 pipeline, int cls, int unscaled)
     return p->pso1[cls];
 }
 
+/* The build for a draw into a display buffer's full-size image: WPOS divided
+ * by the frame's scale. One of the two above when that is the scene's scale,
+ * or 1, or the program does not read WPOS. */
+static ID3D12PipelineState* eng_pso_out(u32 pipeline, int cls)
+{
+    if (!pipeline || pipeline > s_pipe_count) return NULL;
+    EngPipeline* p = &s_pipe[pipeline - 1];
+    if (!p->ps_plain || s_out_scale == s_scale) return eng_pso(pipeline, cls);
+    if (s_out_scale == 1.0f) return eng_pso_for(pipeline, cls, 1);
+    if (p->pso2[cls]) return p->pso2[cls];
+    if (!p->vs || p->failed2[cls]) return NULL;
+    ID3DBlob* ps2 = p->ps2 ? p->ps2 : eng_fp_blob_at(p->ps_plain, s_out_scale);
+    ID3D12PipelineState* pso = NULL;
+    HRESULT hr = E_FAIL;
+    if (ps2) {
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC pd = p->desc;
+        pd.InputLayout.pInputElementDescs = pd.InputLayout.NumElements ? p->il : NULL;
+        pd.PS.pShaderBytecode = CALL0(ps2, GetBufferPointer); pd.PS.BytecodeLength = CALL0(ps2, GetBufferSize);
+        pd.PrimitiveTopologyType = cls == 0 ? D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT
+                                 : cls == 1 ? D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE
+                                            : D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+        hr = eng_create_pso(&pd, &pso);
+    }
+    AcquireSRWLockExclusive(&s_pipe_lock);
+    if (!p->ps2 && ps2) { p->ps2 = ps2; CALL0(ps2, AddRef); }
+    if (p->pso2[cls]) RELEASE(pso);
+    else if (FAILED(hr)) p->failed2[cls] = 1;
+    else p->pso2[cls] = pso;
+    ReleaseSRWLockExclusive(&s_pipe_lock);
+    return p->pso2[cls];
+}
+
 /* ---- per-draw binding ------------------------------------------------------ */
 
 /* RSX_ANISO=<1..16> (default 16): anisotropic filtering for the textures the
@@ -3024,10 +3185,30 @@ static int eng_aniso_tex(u32 handle)
     const EngObj* o = eng_obj(handle);
     return o && o->kind == OBJ_TEXTURE && o->mips > 1;
 }
+/* Under a temporal upscaler the scene is drawn smaller than the frame, and a
+ * texture's mip level is picked for that smaller size: the frame would show
+ * the texture a level or two blurrier than it can. The upscalers ask for a
+ * negative LOD bias on the scene's textures -- log2(scene / frame) - 1 for
+ * FSR and DLSS, log2(scene / frame) for XeSS -- and resolve the finer level's
+ * shimmer over their frames. For the title's own mipmapped textures (the same
+ * test as anisotropy: not render targets, shadow maps or the interface's
+ * unmipped art). RSX_MIP_BIAS=<n> sets it by hand (0: none). */
+static float eng_mip_bias(void)
+{
+    static int set = -1; static float forced;
+    if (set < 0) { const char* e = getenv("RSX_MIP_BIAS"); set = e && *e; forced = set ? (float)atof(e) : 0.0f; }
+    if (set) return forced < -4.0f ? -4.0f : forced > 0.0f ? 0.0f : forced;
+    if (s_up_mode < RSX_UPSCALE_TAA || !s_split || s_out_scale <= 0.0f) return 0.0f;
+    float b = (float)(log((double)(s_scale / s_out_scale)) / log(2.0));
+    if (s_up_mode != RSX_UPSCALE_XESS) b -= 1.0f;
+    return b < -3.0f ? -3.0f : b > 0.0f ? 0.0f : b;
+}
 static int eng_sampler_slot(const rsx_be_sampler_desc* d, int aniso_ok)
 {
+    const float bias = aniso_ok && d->mip_present ? eng_mip_bias() : 0.0f;
     aniso_ok = aniso_ok && g_eng_aniso_on && eng_aniso() > 1 && d->min_linear && d->mag_linear && d->mip_present;
-    const u64 key = ((u64)(aniso_ok ? eng_aniso() : 0) << 56) | (u64)d->min_linear | ((u64)d->mag_linear << 1)
+    const u64 key = ((u64)(aniso_ok ? eng_aniso() : 0) << 56) | ((u64)(u32)(-bias * 32.0f + 0.5f) << 44)
+                  | (u64)d->min_linear | ((u64)d->mag_linear << 1)
                   | ((u64)d->mip_linear << 2) | ((u64)d->mip_present << 3)
                   | ((u64)d->wrap_s << 4) | ((u64)d->wrap_t << 8) | ((u64)d->wrap_r << 12)
                   | ((u64)(u32)(d->min_lod * 256.0f) << 16)
@@ -3045,6 +3226,7 @@ static int eng_sampler_slot(const rsx_be_sampler_desc* d, int aniso_ok)
     sd.MaxLOD = d->mip_present ? d->max_lod : 0.0f;
     if (sd.MaxLOD < sd.MinLOD) sd.MaxLOD = sd.MinLOD;
     sd.MaxAnisotropy = 1;
+    sd.MipLODBias = bias;
     if (aniso_ok) {
         sd.Filter = D3D12_FILTER_ANISOTROPIC;
         sd.MaxAnisotropy = (UINT)eng_aniso();
@@ -3428,9 +3610,13 @@ static D3D12_GPU_DESCRIPTOR_HANDLE eng_smp_table(const int* slots)
     return t->gpu;
 }
 
-/* The next helper pass's t1 (the null texture otherwise). */
-static D3D12_CPU_DESCRIPTOR_HANDLE s_helper_t1; static int s_helper_t1_set;
-static void eng_helper_t1(D3D12_CPU_DESCRIPTOR_HANDLE srv) { s_helper_t1 = srv; s_helper_t1_set = 1; }
+/* The next helper pass's t1..t3 (the null texture otherwise). */
+static D3D12_CPU_DESCRIPTOR_HANDLE s_helper_tex[ENG_HELPER_SRVS]; static int s_helper_tex_set[ENG_HELPER_SRVS];
+static void eng_helper_tex(u32 unit, D3D12_CPU_DESCRIPTOR_HANDLE srv)
+{
+    if (unit && unit < ENG_HELPER_SRVS) { s_helper_tex[unit] = srv; s_helper_tex_set[unit] = 1; }
+}
+static void eng_helper_t1(D3D12_CPU_DESCRIPTOR_HANDLE srv) { eng_helper_tex(1, srv); }
 
 /* A helper pass over a whole colour target: dst bound, src sampled at t0. */
 /* The source drawn over a w x h target; or, with at (rsx_present_layout's
@@ -3451,9 +3637,13 @@ static void eng_fullscreen_pass_at(ID3D12PipelineState* pso, D3D12_CPU_DESCRIPTO
     CALL(s_list, SetPipelineState, pso);
     CALL(s_list, IASetPrimitiveTopology, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     s_cur_topo = D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
-    const D3D12_CPU_DESCRIPTOR_HANDLE two[2] = { src_srv, s_helper_t1_set ? s_helper_t1 : obj_srv(0) };
-    s_helper_t1_set = 0;
-    CALL(s_list, SetGraphicsRootDescriptorTable, 0, eng_srv_table(two, 2));
+    D3D12_CPU_DESCRIPTOR_HANDLE tex[ENG_HELPER_SRVS];
+    tex[0] = src_srv;
+    for (u32 u = 1; u < ENG_HELPER_SRVS; u++) {
+        tex[u] = s_helper_tex_set[u] ? s_helper_tex[u] : obj_srv(0);
+        s_helper_tex_set[u] = 0;
+    }
+    CALL(s_list, SetGraphicsRootDescriptorTable, 0, eng_srv_table(tex, ENG_HELPER_SRVS));
     CALL(s_list, DrawInstanced, 3, 1, 0, 0);
     s_cur_pso = NULL; s_cur_targets_valid = 0;
 }
@@ -3466,15 +3656,18 @@ static void eng_fullscreen_pass(ID3D12PipelineState* pso, D3D12_CPU_DESCRIPTOR_H
 
 /* A record's viewport and scissor (guest pixels) for a target of tw x th
  * host pixels, scaled if the target is. Empty ones cover the target. */
-static void eng_vp_sc(const EngRecord* r, int scaled, u32 tw, u32 th, D3D12_VIEWPORT* vp, D3D12_RECT* sc)
+static void eng_vp_sc(const EngRecord* r, float f, u32 tw, u32 th, D3D12_VIEWPORT* vp, D3D12_RECT* sc)
 {
-    const float f = scaled ? s_scale : 1.0f;
     vp->TopLeftX = r->vp[0] * f; vp->TopLeftY = r->vp[1] * f;
     vp->Width = r->vp[2] * f;    vp->Height = r->vp[3] * f;
     vp->MinDepth = 0.0f; vp->MaxDepth = 1.0f;
     if (vp->Width <= 0.0f || vp->Height <= 0.0f) { vp->TopLeftX = vp->TopLeftY = 0.0f; vp->Width = (float)tw; vp->Height = (float)th; }
     u32 x = r->sc[0], y = r->sc[1], w = r->sc[2], h = r->sc[3];
-    if (w && h && scaled) sc_rect(&x, &y, &w, &h);
+    if (w && h && f != 1.0f) {
+        const u32 x0 = (u32)((float)x * f + 0.5f), y0 = (u32)((float)y * f + 0.5f);
+        const u32 x1 = (u32)((float)(x + w) * f + 0.5f), y1 = (u32)((float)(y + h) * f + 0.5f);
+        x = x0; y = y0; w = x1 - x0; h = y1 - y0;
+    }
     if (w && h) { sc->left = (LONG)x; sc->top = (LONG)y; sc->right = (LONG)(x + w); sc->bottom = (LONG)(y + h); }
     else { sc->left = 0; sc->top = 0; sc->right = (LONG)tw; sc->bottom = (LONG)th; }
 }
@@ -3558,6 +3751,7 @@ static u32 s_ms_open[64]; static u32 s_ms_open_n;   /* twins with draws not yet 
 static int eng_ms_want(void)
 {
     const int m = rsx_aa_mode();
+    if (s_up_mode >= RSX_UPSCALE_TAA) return 1;   /* a temporal upscaler is the anti-aliasing */
     return m == 2 || m == 4 || m == 8 ? m : 1;
 }
 static int eng_ms_format_ok(DXGI_FORMAT f, u32 n)
@@ -3868,6 +4062,527 @@ static void eng_ms_apply(int want)
     fprintf(stderr, "[RSX d3d12] MSAA %s\n", s_ms_n > 1 ? (s_ms_n == 2 ? "x2" : s_ms_n == 4 ? "x4" : "x8") : "off");
 }
 
+/* ---- two sizes: the composite and the upscale ---------------------------------
+ * (see "two sizes" at the top) */
+
+static u32 eng_up_target(int i, u32 w, u32 h);   /* below */
+
+/* FSR 1.0's constants as ffx_fsr1.h's FsrEasuCon and FsrRcasCon make them:
+ * ec for EASU from iw x ih to uw x uh, rc for RCAS (RSX_FSR_SHARPNESS). */
+static void eng_fsr1_constants(u32 iwu, u32 ihu, u32 uw, u32 uh, float ec[16], float rc[16])
+{
+    static float sharp = -1.0f;   /* stops of less sharpening */
+    if (sharp < 0.0f) {
+        const char* e = getenv("RSX_FSR_SHARPNESS");
+        sharp = e && *e ? (float)atof(e) : 0.25f;
+        if (!(sharp >= 0.0f && sharp <= 2.0f)) sharp = 0.25f;
+    }
+    const float iw = (float)iwu, ih = (float)ihu;
+    const float e[16] = { iw / (float)uw, ih / (float)uh, 0.5f * iw / (float)uw - 0.5f, 0.5f * ih / (float)uh - 0.5f,
+                          1.0f / iw, 1.0f / ih, 1.0f / iw, -1.0f / ih,
+                          -1.0f / iw, 2.0f / ih, 1.0f / iw, 2.0f / ih,
+                          0.0f, 4.0f / ih, 0.0f, 0.0f };
+    memcpy(ec, e, sizeof e);
+    memset(rc, 0, 16 * sizeof(float));
+    rc[0] = (float)pow(2.0, -(double)sharp);
+}
+
+/* The depth target the scene is drawn against: the last one a draw that
+ * writes depth into a full-size colour target used. s_zdraws: such draws
+ * since that target was last cleared. A title may clear it before its
+ * composite (Unreal Engine 3 does, between its world and its foreground
+ * groups), so under a temporal upscaler the depth is copied to an R32_FLOAT
+ * target of the scene's size (s_up_z_obj) when it is about to be cleared and
+ * again, if more was drawn since, at the composite: the copy that the most
+ * draws went into is the scene's. s_zkept: that copy's draws; 0 none yet
+ * this frame. */
+static u32 s_scene_depth;
+static u32 s_zdraws, s_zkept;
+static u32 s_up_z_obj;
+static void eng_scene_depth_keep(void);   /* below */
+static void eng_scene_depth_note(const EngRecord* r, u32 depth)
+{
+    { static int lg = -1; static u32 n;   /* RSX_DEPTH_NOTE_LOG=1: each change of it */
+      if (lg < 0) lg = getenv("RSX_DEPTH_NOTE_LOG") ? 1 : 0;
+      if (lg && depth != s_scene_depth && n++ < 200) {
+          const EngObj* z = eng_owner(depth); const EngObj* c = eng_owner(r->rt[0]);
+          fprintf(stderr, "[depth-note] depth %u (%ux%u guest %ux%u) from a draw into %u (%ux%u guest %ux%u fmt %d) pipeline %u\n",
+                  depth, z ? z->w : 0, z ? z->h : 0, z ? z->gw : 0, z ? z->gh : 0, r->rt[0], c ? c->w : 0, c ? c->h : 0,
+                  c ? c->gw : 0, c ? c->gh : 0, c ? (int)c->fmt : 0, r->pipeline); } }
+    if (depth != s_scene_depth) s_zdraws = 0;
+    s_scene_depth = depth;
+    s_zdraws++;
+}
+
+/* Whether a display buffer's first draw of the frame with every channel
+ * enabled is the title's composite of its scene: unblended, without depth,
+ * and reading another colour target of the buffer's size. */
+static int eng_is_composite(const EngRecord* r, const EngObj* d0, const D3D12_GRAPHICS_PIPELINE_STATE_DESC* pd)
+{
+    if (pd->BlendState.RenderTarget[0].BlendEnable || pd->DepthStencilState.DepthEnable) return 0;
+    for (u32 u = 0; u < RSX_BE_MAX_TEXTURES; u++) {
+        const EngObj* o = eng_owner(r->tex[u]);
+        if (o && o != d0 && o->kind == OBJ_COLOR && o->gw == d0->gw && o->gh == d0->gh) return 1;
+    }
+    return 0;
+}
+
+/* ---- temporal -------------------------------------------------------------------
+ *
+ * From RSX_UPSCALE=taa on, the scene is drawn with a sub-pixel offset that
+ * changes every frame (g_rsx_jitter, added by the draw engine to the draws of
+ * the title's view), and the frame is made from many of them: this frame's
+ * scene, its depth, each pixel's motion, and the result so far. The title
+ * renders no motion, so eng_motion makes the camera's from the depth and the
+ * view-projection matrices of this frame and the last (rsx_view_frame).
+ *
+ * s_jit_px: the offset of the frame being drawn, in scene pixels (x right, y
+ * down: the picture is moved by that much). The sequence is Halton(2, 3), as
+ * long as FSR asks for: 8 x (frame / scene)^2. */
+u32 rsx_view_frame(float view_proj[16], float translation[3], float xf[8]);   /* rsx_draw_engine.c */
+extern float g_rsx_jitter[2];
+static float s_jit_px[2];
+static u32 s_jit_index;
+static u32 s_present_no;                       /* presents so far */
+static double s_view_last[16], s_xf_last[8];   /* the last upscaled frame's view */
+static u32 s_view_last_frame;                  /* and its present number + 1; 0 none */
+static u32 s_mv_obj;                           /* this frame's motion, R16G16_FLOAT, the scene's size */
+static u32 s_hist_obj[2]; static int s_hist_at; static u32 s_hist_frame;   /* eng_taa's results, RGBA16F */
+
+static float eng_halton(u32 i, u32 base)
+{
+    float f = 1.0f, r = 0.0f;
+    while (i) { f /= (float)base; r += f * (float)(i % base); i /= base; }
+    return r;
+}
+/* The next frame's offset: after each present. */
+static void eng_jitter_next(void)
+{
+    if (s_up_mode < RSX_UPSCALE_TAA || !s_split) {
+        s_jit_px[0] = s_jit_px[1] = 0.0f; g_rsx_jitter[0] = g_rsx_jitter[1] = 0.0f;
+        return;
+    }
+    const float ratio = s_out_scale / s_scale;
+    u32 phases = (u32)(8.0f * ratio * ratio + 0.5f);
+    if (phases < 8) phases = 8;
+    s_jit_index = (s_jit_index + 1u) % phases;
+    s_jit_px[0] = eng_halton(s_jit_index + 1u, 2) - 0.5f;
+    s_jit_px[1] = eng_halton(s_jit_index + 1u, 3) - 0.5f;
+    static int off = -1;   /* RSX_JITTER=0: the offsets left out (to tell their part in a fault) */
+    if (off < 0) { const char* e = getenv("RSX_JITTER"); off = e && e[0] == '0'; }
+    if (off) s_jit_px[0] = s_jit_px[1] = 0.0f;
+    const float rw = (float)sc_dim(s_width), rh = (float)sc_dim(s_height);
+    g_rsx_jitter[0] = 2.0f * s_jit_px[0] / rw;
+    g_rsx_jitter[1] = -2.0f * s_jit_px[1] / rh;
+}
+
+/* 4x4, row-major, column vectors (r = m * v). */
+static void m4_mul(const double a[16], const double b[16], double out[16])
+{
+    double r[16];
+    for (int i = 0; i < 4; i++)
+        for (int j = 0; j < 4; j++) {
+            double v = 0.0;
+            for (int k = 0; k < 4; k++) v += a[i * 4 + k] * b[k * 4 + j];
+            r[i * 4 + j] = v;
+        }
+    memcpy(out, r, sizeof r);
+}
+static int m4_inverse(const double m[16], double out[16])
+{
+    double a[4][8];
+    for (int i = 0; i < 4; i++)
+        for (int j = 0; j < 4; j++) { a[i][j] = m[i * 4 + j]; a[i][4 + j] = i == j ? 1.0 : 0.0; }
+    for (int c = 0; c < 4; c++) {
+        int piv = c;
+        for (int r = c + 1; r < 4; r++) if (fabs(a[r][c]) > fabs(a[piv][c])) piv = r;
+        if (fabs(a[piv][c]) < 1e-300) return 0;
+        if (piv != c) for (int j = 0; j < 8; j++) { const double t = a[c][j]; a[c][j] = a[piv][j]; a[piv][j] = t; }
+        const double d = 1.0 / a[c][c];
+        for (int j = 0; j < 8; j++) a[c][j] *= d;
+        for (int r = 0; r < 4; r++) {
+            if (r == c) continue;
+            const double f = a[r][c];
+            if (f != 0.0) for (int j = 0; j < 8; j++) a[r][j] -= f * a[c][j];
+        }
+    }
+    for (int i = 0; i < 4; i++) for (int j = 0; j < 4; j++) out[i * 4 + j] = a[i][4 + j];
+    return 1;
+}
+
+/* A target of the temporal passes: an object with no guest size (as the FXAA
+ * one), made or made again at w x h. */
+static u32 eng_temporal_target_ex(u32* slot, DXGI_FORMAT fmt, u32 w, u32 h, int uav)
+{
+    EngObj* o = eng_obj(*slot);
+    if (o && o->w == w && o->h == h && o->fmt == fmt && !o->has_rtv == !!uav) return *slot;
+    if (o) eng_obj_release(NULL, *slot);
+    *slot = 0;
+    D3D12_CLEAR_VALUE cv = {0}; cv.Format = fmt;
+    /* uav: one a vendor's library writes (unordered access), read after */
+    ID3D12Resource* t = uav ? make_texture(fmt, w, h, 1, 1, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                                           D3D12_RESOURCE_STATE_UNORDERED_ACCESS, NULL)
+                            : make_texture(fmt, w, h, 1, 1, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+                                           D3D12_RESOURCE_STATE_RENDER_TARGET, &cv);
+    const u32 handle = eng_obj_add(t, OBJ_COLOR, fmt, w, h, 1, 1,
+                                   uav ? D3D12_RESOURCE_STATE_UNORDERED_ACCESS : D3D12_RESOURCE_STATE_RENDER_TARGET);
+    if (!handle) return 0;
+    s_obj[handle - 1].gw = s_obj[handle - 1].gh = 0;
+    eng_write_srv(handle, t, fmt, 1, 1, D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING);
+    if (!uav) {
+        CALL(s_dev, CreateRenderTargetView, t, NULL, obj_rtv(handle));
+        s_obj[handle - 1].has_rtv = 1;
+    }
+    *slot = handle;
+    return handle;
+}
+static u32 eng_temporal_target(u32* slot, DXGI_FORMAT fmt, u32 w, u32 h)
+{
+    return eng_temporal_target_ex(slot, fmt, w, h, 0);
+}
+
+/* The scene's depth into its copy, if more draws went into it than into the
+     * copy kept so far this frame (see s_scene_depth). */
+static void eng_scene_depth_keep(void)
+{
+    if (s_up_mode < RSX_UPSCALE_TAA || !s_split || !s_depth_pso || s_zdraws <= s_zkept) return;
+    EngObj* z = eng_owner(s_scene_depth);
+    const u32 rw = sc_dim(s_width), rh = sc_dim(s_height);
+    if (!z || !z->has_dsv || z->w < rw || z->h < rh) return;
+    const u32 zc = eng_temporal_target(&s_up_z_obj, DXGI_FORMAT_R32_FLOAT, rw, rh);
+    EngObj* zo = eng_obj(zc);
+    if (!zo) return;
+    obj_transition(s_scene_depth, ENG_SHADER_READ);
+    res_transition(zo->res, &zo->state, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    bar_flush();
+    eng_fullscreen_pass(s_depth_pso, obj_rtv(zc), rw, rh, obj_srv(s_scene_depth));
+    s_zkept = s_zdraws;
+}
+
+/* What the upscalers are given about a frame, by eng_temporal_inputs. */
+typedef struct {
+    u32 color, depth, motion;      /* objects: the scene (the display buffer), its depth, its motion */
+    u32 rw, rh, ow, oh;            /* the scene's size and the frame's */
+    float jit[2];                  /* the frame's sub-pixel offset, scene pixels */
+    int reset;                     /* nothing earlier belongs to this picture */
+    float fov_y, z_near, z_far;    /* of the view, where the matrix tells (0 otherwise) */
+} EngTemporal;
+
+/* This frame's motion (s_mv_obj) from the scene's depth and the view of this
+ * frame and the last, and what else an upscaler needs. 0 if the frame has no
+ * view or no depth: there is nothing to accumulate with. */
+static int eng_temporal_inputs(u32 dh, EngTemporal* t)
+{
+    memset(t, 0, sizeof *t);
+    EngObj* d = eng_obj(dh);
+    float vpf[16], pre[3], xff[8];
+    if (!d || !s_motion_pso) return 0;
+    if (!rsx_view_frame(vpf, pre, xff)) return 0;
+    eng_scene_depth_keep();
+    EngObj* z = eng_obj(s_up_z_obj);
+    d = eng_obj(dh);
+    if (!s_zkept || !z || z->w != d->w || z->h != d->h) return 0;
+    t->color = dh; t->depth = s_up_z_obj;
+    t->rw = d->w; t->rh = d->h; t->ow = d->out_w; t->oh = d->out_h;
+    t->jit[0] = s_jit_px[0]; t->jit[1] = s_jit_px[1];
+    /* The title's matrix is clip = x*c0 + y*c1 + z*c2 + w*c3: its transpose
+     * as a column-vector matrix. */
+    double m[16], xf[8];
+    for (int i = 0; i < 4; i++) for (int j = 0; j < 4; j++) m[i * 4 + j] = (double)vpf[j * 4 + i];
+    /* ... of a position the title has moved by `pre` first: the matrix for
+     * the world as it is takes that in. */
+    for (int i = 0; i < 4; i++)
+        m[i * 4 + 3] += m[i * 4] * (double)pre[0] + m[i * 4 + 1] * (double)pre[1] + m[i * 4 + 2] * (double)pre[2];
+    for (int i = 0; i < 8; i++) xf[i] = (double)xff[i];
+    if (xf[0] == 0.0 || xf[1] == 0.0 || xf[2] == 0.0) return 0;
+    const int have_last = s_view_last_frame && s_view_last_frame == s_present_no;   /* the frame before this one */
+    t->reset = !have_last;
+    const double* ml = have_last ? s_view_last : m;
+    const double* xl = have_last ? s_xf_last : xf;
+    /* (u, v, depth, 1) -> this frame's host clip position, the sub-pixel
+     * offset taken out -> the title's clip space -> the world -> the last
+     * frame's clip space -> its host clip position. */
+    const double jx = (double)g_rsx_jitter[0], jy = (double)g_rsx_jitter[1];
+    const double uvd[16] = { 2.0, 0.0, 0.0, -1.0 - jx,
+                             0.0, -2.0, 0.0, 1.0 - jy,
+                             0.0, 0.0, 1.0, 0.0,
+                             0.0, 0.0, 0.0, 1.0 };
+    const double unxf[16] = { 1.0 / xf[0], 0.0, 0.0, -xf[4] / xf[0],
+                              0.0, 1.0 / xf[1], 0.0, -xf[5] / xf[1],
+                              0.0, 0.0, 1.0 / xf[2], -xf[6] / xf[2],
+                              0.0, 0.0, 0.0, 1.0 };
+    const double rexf[16] = { xl[0], 0.0, 0.0, xl[4],
+                              0.0, xl[1], 0.0, xl[5],
+                              0.0, 0.0, xl[2], xl[6],
+                              0.0, 0.0, 0.0, 1.0 };
+    double inv[16], a[16];
+    if (!m4_inverse(m, inv)) return 0;
+    m4_mul(unxf, uvd, a);
+    m4_mul(inv, a, a);
+    m4_mul(ml, a, a);
+    m4_mul(rexf, a, a);
+    { static int lg = -1; static u32 from;   /* RSX_TEMPORAL_LOG=<present>: 40 frames' numbers from that one */
+      if (lg < 0) { const char* e = getenv("RSX_TEMPORAL_LOG"); lg = e ? 40 : 0; from = e ? (u32)atoi(e) : 0; }
+      if (lg > 0 && s_present_no >= from && lg--)
+          fprintf(stderr, "[temporal] present %u: scene %ux%u -> %ux%u, offset %.3f %.3f, reset %d, view row w (%.4g %.4g %.4g %.4g), "
+                          "motion rows x (%.4g %.4g %.4g %.4g) y (%.4g %.4g %.4g %.4g) w (%.4g %.4g %.4g %.4g)\n",
+                  s_present_no, t->rw, t->rh, t->ow, t->oh, (double)t->jit[0], (double)t->jit[1], t->reset,
+                  m[12], m[13], m[14], m[15], a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[12], a[13], a[14], a[15]);
+      if (lg > 0 && s_present_no >= from) {
+          fprintf(stderr, "[temporal]   view now:");
+          for (int i = 0; i < 16; i++) fprintf(stderr, " %.9g", m[i]);
+          fprintf(stderr, "\n[temporal]   view last:");
+          for (int i = 0; i < 16; i++) fprintf(stderr, " %.9g", ml[i]);
+          fprintf(stderr, "\n[temporal]   translation %.9g %.9g %.9g\n", (double)pre[0], (double)pre[1], (double)pre[2]); } }
+    /* The view's own numbers, for the libraries that ask. A perspective
+     * matrix's rows for y and w are the view's up and forward axes, the
+     * first scaled by cot(fov / 2); the distance along the view of a point
+     * is its clip w over the length of the w row. Near and far: the centre
+     * of the screen at depth 0 and at depth 1, taken back to the world. */
+    {
+        const double ry = sqrt(m[4] * m[4] + m[5] * m[5] + m[6] * m[6]);
+        const double rw = sqrt(m[12] * m[12] + m[13] * m[13] + m[14] * m[14]);
+        if (ry > 0.0 && rw > 0.0) {
+            t->fov_y = (float)(2.0 * atan(rw / ry));
+            double un[16];
+            m4_mul(inv, unxf, un);
+            for (int e = 0; e < 2; e++) {
+                const double dz = e ? 1.0 : 0.0;
+                double pw[4];
+                for (int i = 0; i < 4; i++) pw[i] = un[i * 4 + 2] * dz + un[i * 4 + 3];
+                double dist = 0.0;
+                if (fabs(pw[3]) > 1e-30) {
+                    for (int i = 0; i < 3; i++) dist += m[12 + i] * pw[i] / pw[3];
+                    dist = (dist + m[15]) / rw;
+                }
+                if (e) t->z_far = dist > 0.0 && dist < 1e9 ? (float)dist : 1e9f;
+                else   t->z_near = dist > 0.0 ? (float)dist : 0.0f;
+            }
+        }
+    }
+    const u32 mv = eng_temporal_target(&s_mv_obj, DXGI_FORMAT_R16G16_FLOAT, t->rw, t->rh);
+    EngObj* mo = eng_obj(mv);
+    if (!mo) return 0;
+    t->motion = mv;
+    float k[32] = { 0 };
+    for (int j = 0; j < 4; j++) { k[j] = (float)a[j]; k[4 + j] = (float)a[4 + j]; k[8 + j] = (float)a[12 + j]; }
+    k[12] = s_jit_px[0] / (float)t->rw; k[13] = s_jit_px[1] / (float)t->rh;
+    k[16] = (float)t->rw; k[17] = (float)t->rh; k[18] = 1.0f / (float)t->rw; k[19] = 1.0f / (float)t->rh;
+    z = eng_obj(t->depth);
+    res_transition(z->res, &z->state, ENG_SHADER_READ);
+    res_transition(mo->res, &mo->state, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    bar_flush();
+    eng_helper_constants(k, 32);
+    eng_fullscreen_pass(s_motion_pso, obj_rtv(mv), t->rw, t->rh, obj_srv(t->depth));
+    res_transition(mo->res, &mo->state, ENG_SHADER_READ);
+    memcpy(s_view_last, m, sizeof s_view_last);
+    memcpy(s_xf_last, xf, sizeof s_xf_last);
+    s_view_last_frame = s_present_no + 1u;
+    return 1;
+}
+
+/* The engine's own accumulation (RSX_UPSCALE=taa): the frame from this
+ * frame's scene and the last result, then into the display buffer's
+ * full-size image. */
+static int eng_taa(u32 dh, const EngTemporal* t)
+{
+    EngObj* d = eng_obj(dh);
+    if (!d || !s_taa_pso || !s_taa_out_pso) return 0;
+    const int prev = s_hist_at, next = !s_hist_at;
+    const u32 hp = eng_temporal_target(&s_hist_obj[prev], DXGI_FORMAT_R16G16B16A16_FLOAT, t->ow, t->oh);
+    const u32 hn = eng_temporal_target(&s_hist_obj[next], DXGI_FORMAT_R16G16B16A16_FLOAT, t->ow, t->oh);
+    EngObj* op = eng_obj(hp); EngObj* on = eng_obj(hn); EngObj* mo = eng_obj(t->motion);
+    if (!op || !on || !mo) return 0;
+    const int reset = t->reset || !(s_hist_frame && s_hist_frame == s_present_no);
+    float k[32] = { 0 };
+    k[0] = (float)t->rw; k[1] = (float)t->rh; k[2] = 1.0f / (float)t->rw; k[3] = 1.0f / (float)t->rh;
+    k[4] = (float)t->ow; k[5] = (float)t->oh; k[6] = 1.0f / (float)t->ow; k[7] = 1.0f / (float)t->oh;
+    k[8] = t->jit[0]; k[9] = t->jit[1]; k[10] = reset ? 1.0f : 0.0f; k[11] = (float)t->ow / (float)t->rw;
+    res_transition(d->res, &d->state, ENG_SHADER_READ);
+    res_transition(op->res, &op->state, ENG_SHADER_READ);
+    res_transition(on->res, &on->state, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    { EngObj* zk = eng_obj(t->depth); if (zk) res_transition(zk->res, &zk->state, ENG_SHADER_READ); }
+    bar_flush();
+    eng_helper_constants(k, 32);
+    eng_helper_tex(1, obj_srv(hp));
+    eng_helper_tex(2, obj_srv(t->motion));
+    eng_helper_tex(3, obj_srv(t->depth));
+    eng_fullscreen_pass(s_taa_pso, obj_rtv(hn), t->ow, t->oh, obj_srv(dh));
+    res_transition(on->res, &on->state, ENG_SHADER_READ);
+    res_transition(d->out, &d->out_state, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    bar_flush();
+    static float sharp = -1.0f;   /* RSX_TAA_SHARPNESS: 0 none to 1 the most (default 0.5) */
+    if (sharp < 0.0f) {
+        const char* e = getenv("RSX_TAA_SHARPNESS");
+        sharp = e && *e ? (float)atof(e) : 0.5f;
+        if (!(sharp >= 0.0f && sharp <= 1.0f)) sharp = 0.5f;
+    }
+    float ko[32] = { 0 };
+    ko[0] = sharp;
+    eng_helper_constants(ko, 32);
+    eng_fullscreen_pass(s_taa_out_pso, obj_rtv_out(dh), t->ow, t->oh, obj_srv(hn));
+    s_hist_at = next;
+    s_hist_frame = s_present_no + 1u;
+    return 1;
+}
+
+/* A vendor's upscaler (rsx_upscalers.h; RSX_UPSCALE=fsr3, xess, dlss) on the
+ * frame: its library found and ready for these sizes, the scene handed over
+ * as it wants it -- linear light in RGBA16F, or the frame's own 8-bit
+ * colour -- with the copy of the depth, its result written by the
+ * library into a target of the frame's size, and that into the display
+ * buffer's full-size image (sharpened here when the library does not).
+ * RSX_UPSCALE_SHARPNESS: 0 none to 1 (default 0.3). 0 when the library is
+ * not there or refuses: the engine's own accumulation takes the frame. */
+static u32 s_up_in_obj, s_up_out_obj;
+static u32 s_up_frame;                 /* the present number + 1 of the library's last frame */
+static LARGE_INTEGER s_up_time;
+static int eng_vendor_upscale(u32 dh, const EngTemporal* t)
+{
+    EngObj* d = eng_obj(dh);
+    if (!d || !s_taa_out_pso) return 0;
+    /* a context of other sizes is destroyed in the open: nothing submitted may still use it */
+    if (rsx_up_needs_idle(s_up_mode, t->rw, t->rh, t->ow, t->oh)) fence_wait(s_fence_value);
+    u32 flags = 0;
+    if (!rsx_up_open(s_up_mode, s_dev, t->rw, t->rh, t->ow, t->oh, &flags)) return 0;
+    const int linear = (flags & RSX_UP_LINEAR) != 0;
+    if (linear && !s_up_in_pso) return 0;
+    const u32 zc = t->depth;   /* the scene's depth, already a plain R32_FLOAT copy */
+    const u32 oc = eng_temporal_target_ex(&s_up_out_obj, linear ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_R8G8B8A8_UNORM,
+                                          t->ow, t->oh, 1);
+    const u32 ic = linear ? eng_temporal_target(&s_up_in_obj, DXGI_FORMAT_R16G16B16A16_FLOAT, t->rw, t->rh) : dh;
+    EngObj* zo = eng_obj(zc); EngObj* oo = eng_obj(oc); EngObj* io = eng_obj(ic); EngObj* mo = eng_obj(t->motion);
+    d = eng_obj(dh);
+    if (!zo || !oo || !io || !mo || !d) return 0;
+    if (linear) {
+        res_transition(d->res, &d->state, ENG_SHADER_READ);
+        res_transition(io->res, &io->state, D3D12_RESOURCE_STATE_RENDER_TARGET);
+        bar_flush();
+        eng_fullscreen_pass(s_up_in_pso, obj_rtv(ic), t->rw, t->rh, obj_srv(dh));
+    }
+    res_transition(io->res, &io->state, ENG_SHADER_READ);
+    res_transition(zo->res, &zo->state, ENG_SHADER_READ);
+    res_transition(mo->res, &mo->state, ENG_SHADER_READ);
+    res_transition(oo->res, &oo->state, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    bar_flush();
+    static float sharp = -1.0f;
+    if (sharp < 0.0f) {
+        const char* e = getenv("RSX_UPSCALE_SHARPNESS");
+        sharp = e && *e ? (float)atof(e) : 0.3f;
+        if (!(sharp >= 0.0f && sharp <= 1.0f)) sharp = 0.3f;
+    }
+    LARGE_INTEGER now, freq;
+    QueryPerformanceCounter(&now); QueryPerformanceFrequency(&freq);
+    rsx_up_frame f;
+    memset(&f, 0, sizeof f);
+    f.list = s_list;
+    f.color = io->res; f.depth = zo->res; f.motion = mo->res; f.output = oo->res;
+    f.render_w = t->rw; f.render_h = t->rh; f.out_w = t->ow; f.out_h = t->oh;
+    f.jitter_x = t->jit[0]; f.jitter_y = t->jit[1];
+    f.frame_ms = s_up_time.QuadPart ? (float)((double)(now.QuadPart - s_up_time.QuadPart) * 1000.0 / (double)freq.QuadPart) : 16.7f;
+    if (f.frame_ms > 200.0f) f.frame_ms = 200.0f;
+    f.reset = t->reset || !(s_up_frame && s_up_frame == s_present_no);
+    f.fov_y = t->fov_y; f.z_near = t->z_near; f.z_far = t->z_far;
+    f.sharpness = sharp;
+    s_up_time = now;
+    const int ran = rsx_up_run(s_up_mode, &f);
+    /* The library left its own heaps, root signatures and pipeline on the
+     * list: the engine's again, and nothing assumed bound. */
+    {
+        ID3D12DescriptorHeap* heaps[2] = { s_srv_gpu, s_smp_gpu[s_slot] };
+        CALL(s_list, SetDescriptorHeaps, 2, heaps);
+        CALL(s_list, SetGraphicsRootSignature, s_cur_helper_rs ? s_helper_rootsig : s_rootsig);
+        s_cur_pso = NULL; s_cur_targets_valid = 0; s_srv_last_valid = 0;
+        s_cur_topo = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
+    }
+    if (!ran) return 0;
+    s_up_frame = s_present_no + 1u;
+    res_transition(oo->res, &oo->state, ENG_SHADER_READ);
+    res_transition(d->out, &d->out_state, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    bar_flush();
+    float ko[32] = { 0 };
+    ko[0] = (flags & RSX_UP_SHARPENS) ? 0.0f : sharp;
+    ko[1] = linear ? 1.0f : 0.0f;
+    eng_helper_constants(ko, 32);
+    eng_fullscreen_pass(s_taa_out_pso, obj_rtv_out(dh), t->ow, t->oh, obj_srv(oc));
+    { static int said = 0;
+      if (!said++) fprintf(stderr, "[rsx engine/d3d12] upscaling with %s, the scene at %ux%u, the frame at %ux%u\n",
+                           rsx_up_name(s_up_mode), t->rw, t->rh, t->ow, t->oh); }
+    return 1;
+}
+
+/* Whether the composite is drawn at the scene's size and an upscaler makes
+ * the frame from it (eng_upscale), rather than drawn straight into the
+ * full-size image, where its own filtered reads enlarge the scene. */
+static int eng_upscale_ready(const EngObj* d0)
+{
+    if (d0->fmt != DXGI_FORMAT_R8G8B8A8_UNORM || s_hdr_on) return 0;
+    if (s_up_mode == RSX_UPSCALE_FSR1)
+        return s_easu_pso && s_rcas_pso && (d0->out_w > d0->w || d0->out_h > d0->h);
+    if (s_up_mode >= RSX_UPSCALE_TAA) return 1;
+    return 0;
+}
+
+/* The frame (the display buffer's full-size image) from its scene-sized
+ * image, which the composite has just been drawn into. */
+static void eng_upscale(u32 dh)
+{
+    EngObj* d = eng_obj(dh);
+    if (!d || !d->out) return;
+    if (d->ms && d->ms_dirty) eng_ms_resolve(dh);
+    const u32 uw = d->out_w, uh = d->out_h;
+    if (s_up_mode >= RSX_UPSCALE_TAA) {
+        EngTemporal t;
+        if (eng_temporal_inputs(dh, &t)) {
+            if (s_motion_show_pso) {   /* RSX_TEMPORAL_SHOW=motion */
+                EngObj* mo = eng_obj(t.motion);
+                d = eng_obj(dh);
+                const float k[32] = { (float)t.rw, (float)t.rh };
+                res_transition(mo->res, &mo->state, ENG_SHADER_READ);
+                res_transition(d->out, &d->out_state, D3D12_RESOURCE_STATE_RENDER_TARGET);
+                bar_flush();
+                eng_helper_constants(k, 32);
+                eng_fullscreen_pass(s_motion_show_pso, obj_rtv_out(dh), t.ow, t.oh, obj_srv(t.motion));
+                return;
+            }
+            if (s_up_mode > RSX_UPSCALE_TAA && eng_vendor_upscale(dh, &t)) return;
+            if (eng_taa(dh, &t)) return;
+        }
+        d = eng_obj(dh);
+    }
+    if (s_up_mode == RSX_UPSCALE_FSR1 && s_easu_pso && s_rcas_pso) {
+        const u32 ua = eng_up_target(0, uw, uh);
+        EngObj* oa = eng_obj(ua);
+        if (oa && oa->res) {
+            float ec[16], rc[16];
+            eng_fsr1_constants(d->w, d->h, uw, uh, ec, rc);
+            res_transition(oa->res, &oa->state, D3D12_RESOURCE_STATE_RENDER_TARGET);
+            res_transition(d->res, &d->state, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+            bar_flush();
+            eng_helper_constants(ec, 16);
+            eng_fullscreen_pass(s_easu_pso, obj_rtv(ua), uw, uh, obj_srv(dh));
+            res_transition(oa->res, &oa->state, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+            res_transition(d->out, &d->out_state, D3D12_RESOURCE_STATE_RENDER_TARGET);
+            bar_flush();
+            eng_helper_constants(rc, 16);
+            eng_fullscreen_pass(s_rcas_pso, obj_rtv_out(dh), uw, uh, obj_srv(ua));
+            return;
+        }
+    }
+    /* nothing better: the filtered blit */
+    if (!s_present_pso) return;
+    res_transition(d->res, &d->state, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+    res_transition(d->out, &d->out_state, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    bar_flush();
+    eng_fullscreen_pass(s_present_pso, obj_rtv_out(dh), uw, uh, obj_srv(dh));
+}
+
+/* The filtered blit into a target of this format (RGBA8: the present's). */
+static ID3D12PipelineState* eng_blit_pso_for(DXGI_FORMAT f)
+{
+    return f == DXGI_FORMAT_R8G8B8A8_UNORM ? s_present_pso : NULL;
+}
+
 static void eng_encode_draw(const EngRecord* r)
 {
     /* Attachments: target A's size rules, as the Metal engine. */
@@ -3882,6 +4597,25 @@ static void eng_encode_draw(const EngRecord* r)
     }
     if (nrt != r->nrt) return;   /* the pipeline declares r->nrt attachments */
     u32 depth = r->depth;
+    /* Two sizes: which of a display buffer's images this draw is for (see
+     * "two sizes"). up_after: the composite, drawn into the scene-sized one;
+     * the upscaler makes the frame from it once it is drawn. */
+    int to_out = 0, up_after = 0;
+    u32 dh = 0;
+    EngObj* d0 = (s_split && nrt == 1) ? eng_owner(r->rt[0]) : NULL;
+    if (d0 && d0->disp && d0->kind == OBJ_COLOR && r->pipeline && r->pipeline <= s_pipe_count) {
+        dh = (u32)(d0 - s_obj) + 1;
+        if (!d0->out_draw) {
+            const D3D12_GRAPHICS_PIPELINE_STATE_DESC* pd = &s_pipe[r->pipeline - 1].desc;
+            if (pd->BlendState.RenderTarget[0].RenderTargetWriteMask != D3D12_COLOR_WRITE_ENABLE_ALL) d0->res_fresh = 1;
+            else if (eng_out_ready(dh)) {
+                if (eng_is_composite(r, d0, pd) && eng_upscale_ready(d0)) up_after = 1;
+                else { d0->out_draw = 1; d0->out_cur = 1; }
+            }
+        }
+        to_out = d0->out_draw;
+        if (to_out) { rtv[0] = obj_rtv_out(dh); tw = d0->out_w; th = d0->out_h; depth = 0; }
+    }
     EngObj* z = eng_owner(depth);
     if (z && !z->has_dsv) { z = NULL; depth = 0; }
     if (!nrt && !z) return;
@@ -3889,11 +4623,20 @@ static void eng_encode_draw(const EngRecord* r)
     if (!z) { depth = eng_fallback_depth(tw, th); z = eng_owner(depth); if (!z) return; }
     if (!nrt) { tw = z->w; th = z->h; }
     /* The pass's scale is its first colour target's, else its depth's. */
-    const int scaled = eng_obj_scaled(nrt ? r->rt[0] : depth);
+    const int scaled = to_out ? s_out_scale != 1.0f : eng_obj_scaled(nrt ? r->rt[0] : depth);
+    const float factor = to_out ? s_out_scale : scaled ? s_scale : 1.0f;
+    /* The scene's depth target: the one a draw that writes depth into a
+     * full-size target uses (a post-process pass keeps a depth target bound
+     * too, not always the scene's). */
+    if (!to_out && real_depth && nrt && r->pipeline && r->pipeline <= s_pipe_count &&
+        s_pipe[r->pipeline - 1].desc.DepthStencilState.DepthWriteMask == D3D12_DEPTH_WRITE_MASK_ALL) {
+        const EngObj* c0 = eng_owner(r->rt[0]);
+        if (c0 && c0->gw >= 960 && c0->gh >= 540) eng_scene_depth_note(r, depth);
+    }
 
     /* MSAA: a 3D pass (a real depth target) whose attachments are all
      * full-size targets draws into their multisampled twins. */
-    int ms = s_ms_n > 1 && real_depth && eng_ms_ok(z);
+    int ms = !to_out && s_ms_n > 1 && real_depth && eng_ms_ok(z);
     for (u32 k = 0; ms && k < nrt; k++) ms = eng_ms_ok(eng_owner(r->rt[k]));
     if (ms) {
         ms = eng_ms_make(depth);
@@ -3906,13 +4649,14 @@ static void eng_encode_draw(const EngRecord* r)
      * draw at the next 3D pass: a 4K resolve and a 4K draw for each of the
      * ~15 such passes Drakengard 3 interleaves with its 3D passes. */
     if (g_rsx_ms_twin < 0) { const char* e = getenv("RSX_MS_TWIN"); g_rsx_ms_twin = !(e && e[0] == '0'); }
-    if (!ms && g_rsx_ms_twin > 0 && s_ms_n > 1 && !real_depth && nrt && eng_ms_ok(z)) {
+    if (!ms && !to_out && g_rsx_ms_twin > 0 && s_ms_n > 1 && !real_depth && nrt && eng_ms_ok(z)) {
         ms = 1;
         for (u32 k = 0; ms && k < nrt; k++) { EngObj* o = eng_owner(r->rt[k]); ms = o && o->ms != NULL; }
         if (ms) ms = eng_ms_make(depth);
     }
     ID3D12PipelineState* pso = ms ? eng_pso_ms(r->pipeline, topo_class(r->topology))
-                                  : eng_pso_for(r->pipeline, topo_class(r->topology), !scaled);
+                             : to_out ? eng_pso_out(r->pipeline, topo_class(r->topology))
+                                      : eng_pso_for(r->pipeline, topo_class(r->topology), !scaled);
     if (!pso) return;
     /* A highlight-plane pipeline into one target while HDR is on: the plane
      * as its second target (bound below, after the guest's). */
@@ -3921,7 +4665,7 @@ static void eng_encode_draw(const EngRecord* r)
         s_pipe[r->pipeline - 1].hdr_plane) {
         EngObj* t0 = eng_owner(r->rt[0]);
         ID3D12PipelineState* ph = t0 ? eng_pso_plane(r->pipeline, topo_class(r->topology)) : NULL;
-        if (ph && eng_hdr_plane_ready((u32)(t0 - s_obj) + 1, t0->w, t0->h)) {
+        if (ph && eng_hdr_plane_ready((u32)(t0 - s_obj) + 1, tw, th)) {
             pso = ph; plane = 1;
             res_transition(s_plane, &s_plane_state, D3D12_RESOURCE_STATE_RENDER_TARGET);
         }
@@ -3935,6 +4679,9 @@ static void eng_encode_draw(const EngRecord* r)
         if (real_depth) z->ms_znewer = 1;   /* the fallback depth's twin holds nothing anyone reads back */
         for (u32 k = 0; k < nrt; k++) { EngObj* o = eng_obj(r->rt[k]); res_transition(o->ms, &o->ms_state, D3D12_RESOURCE_STATE_RENDER_TARGET); }
         res_transition(z->ms, &z->ms_state, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+    } else if (to_out) {
+        res_transition(d0->out, &d0->out_state, D3D12_RESOURCE_STATE_RENDER_TARGET);
+        obj_transition(depth, D3D12_RESOURCE_STATE_DEPTH_WRITE);
     } else {
         /* Drawn single-sampled into a target with a twin: the target must
          * have the twin's draws first, and the twin is stale after. */
@@ -3959,6 +4706,11 @@ static void eng_encode_draw(const EngRecord* r)
             if (z == o) hazard = 1;
         }
         if (!o || hazard) { srv[u] = obj_srv(0); continue; }
+        if (eng_reads_out(o)) {   /* a display buffer's frame, not its scene-sized image */
+            res_transition(o->out, &o->out_state, ENG_SHADER_READ);
+            srv[u] = obj_srv_out(h);
+            continue;
+        }
         if (o->ms && o->ms_dirty) eng_ms_resolve((u32)(o - s_obj) + 1);
         obj_transition(h, ENG_SHADER_READ);
         srv[u] = obj_srv(h);
@@ -4002,8 +4754,9 @@ static void eng_encode_draw(const EngRecord* r)
     if (rebind < 0) rebind = getenv("RSX_D3D12_REBIND") ? 1 : 0;
     if (!s_cur_targets_valid || rebind) b.valid = 0;
 
-    static int s_cur_ms;
-    int same_targets = s_cur_targets_valid && s_cur_nrt == nrt && s_cur_depth == depth && s_cur_ms == ms && !plane;
+    static int s_cur_ms, s_cur_out;
+    int same_targets = s_cur_targets_valid && s_cur_nrt == nrt && s_cur_depth == depth && s_cur_ms == ms && !plane &&
+                       s_cur_out == to_out;
     for (u32 k = 0; same_targets && k < nrt; k++) same_targets = s_cur_rt[k] == r->rt[k];
     if (plane) {
         /* the guest's target and the plane; the next draw binds its own again */
@@ -4012,7 +4765,7 @@ static void eng_encode_draw(const EngRecord* r)
         CALL(s_list, OMSetRenderTargets, 2, two, FALSE, &dsv);
         s_cur_targets_valid = 0;
     } else if (!same_targets) {
-        s_cur_ms = ms;
+        s_cur_ms = ms; s_cur_out = to_out;
         D3D12_CPU_DESCRIPTOR_HANDLE dsv = ms ? obj_dsv_ms(depth) : obj_dsv(depth);
         CALL(s_list, OMSetRenderTargets, nrt, nrt ? rtv : NULL, FALSE, &dsv);
         for (u32 k = 0; k < RSX_BE_MAX_COLOR_TARGETS; k++) s_cur_rt[k] = k < nrt ? r->rt[k] : 0;
@@ -4023,7 +4776,7 @@ static void eng_encode_draw(const EngRecord* r)
     if (topo != s_cur_topo) { CALL(s_list, IASetPrimitiveTopology, topo); s_cur_topo = topo; }
 
     D3D12_VIEWPORT vp; D3D12_RECT sc;
-    eng_vp_sc(r, scaled, tw, th, &vp, &sc);
+    eng_vp_sc(r, factor, tw, th, &vp, &sc);
     if (!b.valid || memcmp(&vp, &b.vp, sizeof vp)) { CALL(s_list, RSSetViewports, 1, &vp); b.vp = vp; }
     if (!b.valid || memcmp(&sc, &b.sc, sizeof sc)) { CALL(s_list, RSSetScissorRects, 1, &sc); b.sc = sc; }
     if (!b.valid || r->stencil_ref != b.sref) { CALL(s_list, OMSetStencilRef, r->stencil_ref); b.sref = r->stencil_ref; }
@@ -4059,6 +4812,10 @@ static void eng_encode_draw(const EngRecord* r)
         s_q_vis[s_q_used++] = (r->vis - 1) | (scaled ? ENG_Q_SCALED : 0u) | (lg << ENG_Q_MS_SHIFT);
     }
     if (ms) for (u32 k = 0; k < nrt; k++) eng_ms_touch(r->rt[k], &sc);
+    if (up_after) {
+        eng_upscale(dh);
+        d0->out_draw = 1; d0->out_cur = 1;
+    }
 }
 
 /* ---- incremental own-target snapshots --------------------------------------
@@ -4228,7 +4985,7 @@ static int eng_encode_copy_draw(const EngRecord* r, u32 T, u32 S)
     CALL(s_list, SetPipelineState, pso);
     CALL(s_list, IASetPrimitiveTopology, topo_d3d(r->topology));
     D3D12_VIEWPORT vp; D3D12_RECT sc;
-    eng_vp_sc(r, eng_obj_scaled(T), t->w, t->h, &vp, &sc);
+    eng_vp_sc(r, eng_obj_scaled(T) ? s_scale : 1.0f, t->w, t->h, &vp, &sc);
     CALL(s_list, RSSetViewports, 1, &vp);
     CALL(s_list, RSSetScissorRects, 1, &sc);
     D3D12_VERTEX_BUFFER_VIEW vbv = { vb_va, vleft, r->stride };
@@ -4259,7 +5016,8 @@ static int eng_encode_copy_draw(const EngRecord* r, u32 T, u32 S)
 static int src_ok_for_sync(u32 T, u32 S)
 {
     EngObj* t = eng_owner(T); EngObj* sn = eng_owner(S);
-    return t && sn && sn->has_rtv && t->w == sn->w && t->h == sn->h && t->fmt == sn->fmt;
+    /* (not a display buffer with a full-size image: its draws may be in that) */
+    return t && sn && sn->has_rtv && t->w == sn->w && t->h == sn->h && t->fmt == sn->fmt && !t->out;
 }
 
 static void eng_pass_mark(const EngRecord* r, u64* cur_key)
@@ -4339,6 +5097,17 @@ static void eng_encode_records(void)
                     fprintf(stderr, "[rsx engine/d3d12] own-target snapshot brought up to date by %u copy draw(s) instead of a full copy\n",
                             sy[k].n);
             }
+            else if (tobj && sobj && eng_reads_out(tobj)) {
+                /* A display buffer whose frame is its full-size image: the
+                 * snapshot (scene-sized) is that image, filtered down. */
+                ID3D12PipelineState* bp = sobj->has_rtv ? eng_blit_pso_for(sobj->fmt) : NULL;
+                if (bp) {
+                    res_transition(tobj->out, &tobj->out_state, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+                    res_transition(sobj->res, &sobj->state, D3D12_RESOURCE_STATE_RENDER_TARGET);
+                    bar_flush();
+                    eng_fullscreen_pass(bp, obj_rtv(S), sobj->w, sobj->h, obj_srv_out((u32)(tobj - s_obj) + 1));
+                }
+            }
             else {
                 EngObj* src = eng_owner(T); EngObj* dst = sobj;
                 if (src && dst) {
@@ -4388,6 +5157,7 @@ static void eng_encode_records(void)
         case ENG_REC_UPLOAD: {
             EngObj* o = eng_owner(r->depth);
             if (o && o->ms) { if (o->ms_dirty) eng_ms_resolve((u32)(o - s_obj) + 1); o->ms_stale = 1; }
+            if (o && o->out) o->out_cur = o->out_draw = 0;   /* the guest's own pixels are the image now */
             eng_encode_upload(r);
             break; }
         case ENG_REC_CLEAR_COLOR: {
@@ -4402,6 +5172,11 @@ static void eng_encode_records(void)
                 CALL(s_list, ClearRenderTargetView, obj_rtv_ms(oh), r->clear_rgba, 0, NULL);
                 o->ms_dirty = 0; o->ms_stale = 0;
             }
+            if (o->out) {   /* a display buffer: both of its images */
+                res_transition(o->out, &o->out_state, D3D12_RESOURCE_STATE_RENDER_TARGET);
+                bar_flush();
+                CALL(s_list, ClearRenderTargetView, obj_rtv_out((u32)(o - s_obj) + 1), r->clear_rgba, 0, NULL);
+            }
             break; }
         case ENG_REC_CLEAR_DS:
         case ENG_REC_CLEAR_DS_RECT: {
@@ -4411,6 +5186,13 @@ static void eng_encode_records(void)
             if (r->clear_flags & RSX_BE_CLEAR_DEPTH)   f |= D3D12_CLEAR_FLAG_DEPTH;
             if (r->clear_flags & RSX_BE_CLEAR_STENCIL) f |= D3D12_CLEAR_FLAG_STENCIL;
             if (!f) break;
+            /* the scene's depth, about to go: kept for the upscaler first */
+            if ((f & D3D12_CLEAR_FLAG_DEPTH) && r->depth == s_scene_depth && s_zdraws) {
+                eng_scene_depth_keep();
+                s_zdraws = 0;
+                z = eng_owner(r->depth);
+                if (!z) break;
+            }
             obj_transition(r->depth, D3D12_RESOURCE_STATE_DEPTH_WRITE);
             if (z->ms) res_transition(z->ms, &z->ms_state, D3D12_RESOURCE_STATE_DEPTH_WRITE);
             bar_flush();
@@ -4665,13 +5447,14 @@ static void eng_display_reload(void)
     const u32 ow = s_win_w, oh = s_win_h;
     const RECT om = s_mon_rect;
     const int ov = s_vsync;
-    const float os = s_scale;
+    const float os = s_scale, oos = s_out_scale;
+    const int osplit = s_split;
     const int ohdr = s_hdr_want;
     s_vsync = eng_read_vsync();
     eng_read_display();
     eng_read_scale();
     eng_read_hdr();
-    if (s_scale != os) eng_rescale();
+    if (s_scale != os || s_out_scale != oos || s_split != osplit) eng_rescale();
     /* HDR switched, or the display's changed (eng_hdr_poll): a new swap
      * chain; only the levels: from the next present. */
     const int hdr_new = s_hdr_want != ohdr || s_hdr_force;
@@ -4737,7 +5520,20 @@ static void eng_rescale(void)
         for (int c = 0; c < 3; c++) { RELEASE(p->pso[c]); p->failed[c] = 0; RELEASE(p->psoh[c]); p->failedh[c] = 0; }
         np++;
     }
+    for (u32 i = 0; i < s_pipe_count; i++) {   /* the builds for the frame's scale */
+        EngPipeline* p = &s_pipe[i];
+        RELEASE(p->ps2);
+        for (int c = 0; c < 3; c++) { RELEASE(p->pso2[c]); p->failed2[c] = 0; }
+    }
     ReleaseSRWLockExclusive(&s_pipe_lock);
+    /* The display buffers' full-size images: made again at their next use. */
+    for (u32 i = 0; i < s_obj_count; i++) {
+        EngObj* o = &s_obj[i];
+        if (!o->out) continue;
+        RELEASE(o->out);
+        o->out_cur = o->out_draw = 0; o->out_w = o->out_h = 0;
+        if (s_plane && s_plane_surface == i + 1) { RELEASE(s_plane); s_plane_w = s_plane_h = s_plane_surface = 0; }
+    }
     for (u32 i = 0; i < s_fallback_n; i++) eng_obj_release(NULL, s_fallback_depth[i]);
     s_fallback_n = 0;
     for (u32 i = 0; i < s_snap_pool_n; i++) RELEASE(s_snap_pool[i].res);
@@ -4786,8 +5582,12 @@ static void eng_rescale(void)
             }
         nt++;
     }
-    fprintf(stderr, "[RSX d3d12] internal resolution x%.2f (%ux%u): %u targets and %u programs rebuilt\n",
-            s_scale, sc_dim(s_width), sc_dim(s_height), nt, np);
+    if (s_split)
+        fprintf(stderr, "[RSX d3d12] internal resolution x%.2f (%ux%u), the scene at x%.2f (%ux%u): %u targets and %u programs rebuilt\n",
+                s_out_scale, out_dim(s_width), out_dim(s_height), s_scale, sc_dim(s_width), sc_dim(s_height), nt, np);
+    else
+        fprintf(stderr, "[RSX d3d12] internal resolution x%.2f (%ux%u): %u targets and %u programs rebuilt\n",
+                s_scale, sc_dim(s_width), sc_dim(s_height), nt, np);
 }
 
 /* Back in exclusive full screen after a focus loss. The GPU is drained first
@@ -4957,6 +5757,18 @@ static void eng_submit(u32 present_surface, int wait)
     u32 bbi = 0; int windowed = 0;
     if (present_surface) {
         EngObj* src = eng_owner(present_surface);
+        /* A display buffer whose frame is its full-size image ("two sizes"):
+         * that image, through an object of its own for the passes below. */
+        static EngObj out_img;
+        EngObj* const disp_obj = src;
+        D3D12_CPU_DESCRIPTOR_HANDLE src_srv = obj_srv(present_surface);
+        if (src && src->out && src->out_cur) {
+            memset(&out_img, 0, sizeof out_img);
+            out_img.res = src->out; out_img.state = src->out_state; out_img.kind = OBJ_COLOR; out_img.fmt = src->fmt;
+            out_img.w = src->out_w; out_img.h = src->out_h; out_img.gw = src->gw; out_img.gh = src->gh;
+            src_srv = obj_srv_out((u32)(src - s_obj) + 1);
+            src = &out_img;
+        }
         if (src && s_blit_pso) {
             ID3D12Resource* dst; D3D12_CPU_DESCRIPTOR_HANDLE rtv;
             D3D12_RESOURCE_STATES before;
@@ -4969,23 +5781,24 @@ static void eng_submit(u32 present_surface, int wait)
             }
             /* RSX_AA=fxaa: the frame through FXAA first, at its own size. */
             u32 shown = present_surface;
-            if (rsx_aa_mode() == 1 && s_fxaa_pso && !s_headless) {
+            if (rsx_aa_mode() == 1 && s_fxaa_pso && !s_headless && s_up_mode < RSX_UPSCALE_TAA) {
                 const u32 aa = eng_aa_target(src->w, src->h);
                 EngObj* ao = eng_obj(aa);
                 if (ao && ao->res) {
                     res_transition(ao->res, &ao->state, D3D12_RESOURCE_STATE_RENDER_TARGET);
                     res_transition(src->res, &src->state, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
                     bar_flush();
-                    eng_fullscreen_pass(s_fxaa_pso, obj_rtv(aa), src->w, src->h, obj_srv(present_surface));
+                    eng_fullscreen_pass(s_fxaa_pso, obj_rtv(aa), src->w, src->h, src_srv);
                     res_transition(ao->res, &ao->state, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-                    src = ao; shown = aa;
+                    if (src == &out_img) disp_obj->out_state = out_img.state;
+                    src = ao; shown = aa; src_srv = obj_srv(aa);
                 }
             }
             /* RSX_UPSCALE=fsr: a frame smaller than its place in the window is
              * enlarged to that size by FSR 1.0 -- EASU, then RCAS -- and the blit
              * below is one tap. */
             s_up_shown = 0;
-            if (!s_headless && !s_hdr_on && rsx_upscale_mode() == 1 && s_easu_pso && s_rcas_pso) {
+            if (!s_headless && !s_hdr_on && !s_split && rsx_upscale_mode() == RSX_UPSCALE_FSR1 && s_easu_pso && s_rcas_pso) {
                 float uvp[4]; int urect[4];
                 rsx_present_layout(src->w, src->h, s_win_w, s_win_h, uvp, urect);
                 const u32 uw = (u32)(uvp[2] + 0.5f), uh = (u32)(uvp[3] + 0.5f);
@@ -4993,32 +5806,20 @@ static void eng_submit(u32 present_surface, int wait)
                     const u32 ua = eng_up_target(0, uw, uh), ub = eng_up_target(1, uw, uh);
                     EngObj* oa = eng_obj(ua); EngObj* ob = eng_obj(ub);
                     if (oa && ob && oa->res && ob->res) {
-                        static float sharp = -1.0f;   /* RSX_FSR_SHARPNESS: stops of less sharpening */
-                        if (sharp < 0.0f) {
-                            const char* e = getenv("RSX_FSR_SHARPNESS");
-                            sharp = e && *e ? (float)atof(e) : 0.25f;
-                            if (!(sharp >= 0.0f && sharp <= 2.0f)) sharp = 0.25f;
-                        }
-                        /* the constants as ffx_fsr1.h's FsrEasuCon and FsrRcasCon make them */
-                        const float iw = (float)src->w, ih = (float)src->h;
-                        const float ec[16] = { iw / (float)uw, ih / (float)uh, 0.5f * iw / (float)uw - 0.5f, 0.5f * ih / (float)uh - 0.5f,
-                                               1.0f / iw, 1.0f / ih, 1.0f / iw, -1.0f / ih,
-                                               -1.0f / iw, 2.0f / ih, 1.0f / iw, 2.0f / ih,
-                                               0.0f, 4.0f / ih, 0.0f, 0.0f };
-                        float rc[16] = { 0 };
-                        rc[0] = (float)pow(2.0, -(double)sharp);
+                        float ec[16], rc[16];
+                        eng_fsr1_constants(src->w, src->h, uw, uh, ec, rc);
                         res_transition(oa->res, &oa->state, D3D12_RESOURCE_STATE_RENDER_TARGET);
                         res_transition(src->res, &src->state, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
                         bar_flush();
                         eng_helper_constants(ec, 16);
-                        eng_fullscreen_pass(s_easu_pso, obj_rtv(ua), uw, uh, obj_srv(shown));
+                        eng_fullscreen_pass(s_easu_pso, obj_rtv(ua), uw, uh, src_srv);
                         res_transition(oa->res, &oa->state, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
                         res_transition(ob->res, &ob->state, D3D12_RESOURCE_STATE_RENDER_TARGET);
                         bar_flush();
                         eng_helper_constants(rc, 16);
                         eng_fullscreen_pass(s_rcas_pso, obj_rtv(ub), uw, uh, obj_srv(ua));
                         res_transition(ob->res, &ob->state, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-                        src = ob; shown = ub; s_up_shown = ub;
+                        src = ob; shown = ub; s_up_shown = ub; src_srv = obj_srv(ub);
                     }
                 }
             }
@@ -5052,12 +5853,20 @@ static void eng_submit(u32 present_surface, int wait)
                 ppso = s_present_hdr_pso;
             }
             eng_fullscreen_pass_at(ppso, rtv, s_win_w, s_win_h,
-                                   obj_srv(shown), s_headless ? NULL : lvp, s_headless ? NULL : lrect);
+                                   src_srv, s_headless ? NULL : lvp, s_headless ? NULL : lrect);
+            if (src == &out_img) disp_obj->out_state = out_img.state;
+            (void)shown;
             if (windowed) eng_overlay_draw(rtv);
             if (windowed) res_transition(dst, &st, D3D12_RESOURCE_STATE_PRESENT);
             else s_offscreen_state = st;
             bar_flush();
         }
+        /* Presented: a display buffer, and its next frame starts with the
+         * scene-sized image again. */
+        if (disp_obj) { disp_obj->disp = 1; disp_obj->out_draw = 0; disp_obj->res_fresh = 0; }
+        s_present_no++;
+        s_zdraws = s_zkept = 0;
+        eng_jitter_next();
     }
 
     /* The submit record: what completion has to deliver. */
@@ -5156,6 +5965,14 @@ static void eng_readback_at(u32 surface, u32 x, u32 y, u32 w, u32 h, void* out, 
 {
     EngObj* o = eng_owner(surface);
     if (!o || !out || !out_pitch || !w || !h || !s_ready) return;
+    /* A display buffer whose frame is its full-size image: that image. */
+    EngObj out_img; EngObj* const real = o;
+    if (o->out && o->out_cur) {
+        memset(&out_img, 0, sizeof out_img);
+        out_img.res = o->out; out_img.state = o->out_state; out_img.fmt = o->fmt;
+        out_img.w = o->out_w; out_img.h = o->out_h; out_img.gw = o->gw; out_img.gh = o->gh;
+        o = &out_img;
+    }
     /* The caller's rectangle is in guest pixels; the texture may be larger.
      * Read the matching host rectangle and resample it (nearest) on the way
      * out, so the caller sees the surface at the size it asked for. */
@@ -5195,6 +6012,7 @@ static void eng_readback_at(u32 surface, u32 x, u32 y, u32 w, u32 h, void* out, 
     D3D12_BOX box = { x, y, 0, x + w, y + h, 1 };
     eng_check_copy(dst.PlacedFootprint.Offset, pitch, "readback");
     CALL(s_list, CopyTextureRegion, &dst, 0, 0, 0, &src, &box);
+    if (o == &out_img) real->out_state = out_img.state;
     CALL0(s_list, Close);
     ID3D12CommandList* lists[1] = { (ID3D12CommandList*)s_list };
     CALL(s_queue, ExecuteCommandLists, 1, lists);
@@ -5264,7 +6082,8 @@ static void eng_dump_frame(u32 surface)
     /* PS3RECOMP_FRAME_HOST=1: at the internal resolution, not the guest's. */
     static int host = -1;
     if (host < 0) host = env2("PS3RECOMP_FRAME_HOST", "PS3RECOMP_METAL_FRAME_HOST") ? 1 : 0;
-    const u32 w = (o->gw && !host) ? o->gw : o->w, h = (o->gh && !host) ? o->gh : o->h;
+    const int full = o->out && o->out_cur;   /* the frame is its full-size image */
+    const u32 w = (o->gw && !host) ? o->gw : full ? o->out_w : o->w, h = (o->gh && !host) ? o->gh : full ? o->out_h : o->h;
     if (!w || !h || w > 16384 || h > 16384) return;
     u8* rgba = (u8*)malloc((size_t)w * h * 4);
     u8* rgb = (u8*)malloc((size_t)w * h * 3);
@@ -5352,6 +6171,8 @@ static void eng_release_device(void)
     RELEASE(s_null_tex); RELEASE(s_blit_pso); RELEASE(s_depth_pso); RELEASE(s_depth_pack_pso);
     RELEASE(s_present_pso); RELEASE(s_fxaa_pso); RELEASE(s_present_hdr_pso); rsx_hdr_display_release();
     RELEASE(s_easu_pso); RELEASE(s_rcas_pso);
+    RELEASE(s_motion_pso); RELEASE(s_taa_pso); RELEASE(s_taa_out_pso); RELEASE(s_up_in_pso);
+    rsx_up_close();
     RELEASE(s_plane); RELEASE(s_plane_rtv); RELEASE(s_plane_srv); s_plane_w = s_plane_h = s_plane_surface = 0;
     RELEASE(s_overlay_hdr_pso); RELEASE(s_ovl); RELEASE(s_ovl_rtv); RELEASE(s_ovl_srv); s_ovl_w = s_ovl_h = 0;
     RELEASE(s_depth_ms_pso); RELEASE(s_depth_pack_ms_pso); RELEASE(s_zcopy_ms_pso);
@@ -5361,6 +6182,7 @@ static void eng_release_device(void)
     for (u32 i = 0; i < ENG_FRAMES; i++) { RELEASE(s_smp_gpu[i]); RELEASE(s_alloc[i]); s_alloc_fence[i] = 0; }
     RELEASE(s_srv_gpu); RELEASE(s_srv_cpu); RELEASE(s_rtv_cpu); RELEASE(s_dsv_cpu); RELEASE(s_smp_cpu);
     RELEASE(s_rtv_ms); RELEASE(s_dsv_ms); RELEASE(s_srv_ms);
+    RELEASE(s_rtv_out); RELEASE(s_srv_out);
     RELEASE(s_list);
     if (s_fence_event) { CloseHandle(s_fence_event); s_fence_event = NULL; }
     RELEASE(s_fence); s_fence_value = 0;

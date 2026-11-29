@@ -1,0 +1,67 @@
+/* The vendors' temporal upscalers behind one interface, for the Direct3D 12
+ * engine (rsx_upscalers_d3d12.cpp; RSX_UPSCALE=fsr3 | xess | dlss).
+ *
+ * Each library is found at run time beside the executable and used only if it
+ * is there and takes the device:
+ *   FSR   amd_fidelityfx_loader_dx12.dll + amd_fidelityfx_upscaler_dx12.dll
+ *         (AMD FidelityFX SDK; FSR 3.1 on any GPU, the newer version a driver
+ *         offers where there is one)
+ *   XeSS  libxess.dll (Intel; any GPU with Shader Model 6.4)
+ *   DLSS  nvngx_dlss.dll (NVIDIA RTX; only in a build configured with the
+ *         DLSS SDK, PS3RECOMP_DLSS_SDK)
+ * None of them is part of this repository. */
+#ifndef PS3RECOMP_RSX_UPSCALERS_H
+#define PS3RECOMP_RSX_UPSCALERS_H
+
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* A frame for the upscaler. The resources are ID3D12Resource*: colour, depth
+ * (R32_FLOAT, standard Z) and motion (R16G16_FLOAT, where the pixel was minus
+ * where it is, in UV, without sub-pixel offsets) at the scene's size and in
+ * a shader-resource state; output at the frame's size in the unordered-access
+ * state. The jitter is the sub-pixel offset the scene was drawn with, in
+ * scene pixels: the picture is moved right and down by it. */
+typedef struct rsx_up_frame {
+    void*    list;                 /* ID3D12GraphicsCommandList*, open */
+    void*    color;
+    void*    depth;
+    void*    motion;
+    void*    output;
+    uint32_t render_w, render_h, out_w, out_h;
+    float    jitter_x, jitter_y;
+    float    frame_ms;             /* since the last frame */
+    int      reset;                /* nothing earlier belongs to this picture */
+    float    fov_y, z_near, z_far; /* the view's vertical field of view (radians) and planes; 0 unknown */
+    float    sharpness;            /* 0 none to 1: for a library with a sharpening pass of its own */
+} rsx_up_frame;
+
+/* rsx_up_open's flags. */
+#define RSX_UP_LINEAR    1u   /* colour in and out is linear light in RGBA16F; else the frame's own 8-bit encoding */
+#define RSX_UP_SHARPENS  2u   /* it sharpens by itself (rsx_up_frame.sharpness) */
+
+/* The library for `mode` (RSX_UPSCALE_FSR3, _XESS, _DLSS) ready for these
+ * sizes on this device (ID3D12Device*): loaded and its context made, or made
+ * again when a size changed (the GPU must not be using the old one: the
+ * caller waits first when rsx_up_needs_idle says so). Returns 1 and the
+ * flags, or 0 with a line on stderr the first time. */
+int  rsx_up_open(int mode, void* device, uint32_t render_w, uint32_t render_h,
+                 uint32_t out_w, uint32_t out_h, uint32_t* flags);
+/* Whether rsx_up_open would have to destroy a context the GPU may be using. */
+int  rsx_up_needs_idle(int mode, uint32_t render_w, uint32_t render_h, uint32_t out_w, uint32_t out_h);
+/* The upscale, recorded into the frame's list. It leaves the list's
+ * descriptor heaps, root signatures and pipeline state changed. 1 if done. */
+int  rsx_up_run(int mode, const rsx_up_frame* f);
+/* Everything destroyed (the GPU idle). */
+void rsx_up_close(void);
+/* A name for the log and a settings page: "FSR 3.1.6", "XeSS 2.0.2", ... after
+ * a successful open, else the library's plain name. */
+const char* rsx_up_name(int mode);
+
+#ifdef __cplusplus
+}
+#endif
+#endif /* PS3RECOMP_RSX_UPSCALERS_H */

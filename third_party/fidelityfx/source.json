@@ -1,0 +1,49 @@
+{
+  "repository": "https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK",
+  "tag": "v2.4.0",
+  "commit": "7539ae8b6568ad29ed78a753404351daf3b5cca7",
+  "license": "MIT (these headers; see license.md, which also carries the terms of the SDK's binaries, none of which are here)",
+  "note": "The API headers only, at the SDK's own relative paths (they include each other by them). The libraries they describe -- amd_fidelityfx_loader_dx12.dll, amd_fidelityfx_upscaler_dx12.dll, amd_fidelityfx_framegeneration_dx12.dll, from the SDK's Kits/FidelityFX/signedbin -- are loaded at run time from beside the executable and are not part of this repository.",
+  "upstream_files": [
+    {
+      "path": "api/include/ffx_api.h",
+      "upstream_path": "Kits/FidelityFX/api/include/ffx_api.h",
+      "sha256": "30c3f76fcdaa74a8c553e9b2ed8538eb2b6458586127ffccd0bba2053e688f88"
+    },
+    {
+      "path": "api/include/ffx_api_types.h",
+      "upstream_path": "Kits/FidelityFX/api/include/ffx_api_types.h",
+      "sha256": "83b62646d1254b24fe0c9f18322a28af1152e3852ce223879002fd523677b92a"
+    },
+    {
+      "path": "api/include/dx12/ffx_api_dx12.h",
+      "upstream_path": "Kits/FidelityFX/api/include/dx12/ffx_api_dx12.h",
+      "sha256": "2082d6c2914e9c2fa9fae6247d35f64c643ccb703311c83c8dba9a35356bc711"
+    },
+    {
+      "path": "upscalers/include/ffx_upscale.h",
+      "upstream_path": "Kits/FidelityFX/upscalers/include/ffx_upscale.h",
+      "sha256": "98635f4faadbb051a6db5f8e5706da6c54de0278015a3cb230c5fc51f877e5a5"
+    },
+    {
+      "path": "framegeneration/include/ffx_framegeneration.h",
+      "upstream_path": "Kits/FidelityFX/framegeneration/include/ffx_framegeneration.h",
+      "sha256": "816aaa8f6d26abfec5f9a25ef80eb57495b73f4446122f7125c0f66d76aacad8"
+    },
+    {
+      "path": "framegeneration/include/ffx_framegeneration_api_types.h",
+      "upstream_path": "Kits/FidelityFX/framegeneration/include/ffx_framegeneration_api_types.h",
+      "sha256": "f1c60a03a538895fea26542fb721ca60a7a4c9e91a885fae3c81fb33c294fbba"
+    },
+    {
+      "path": "framegeneration/include/dx12/ffx_api_framegeneration_dx12.h",
+      "upstream_path": "Kits/FidelityFX/framegeneration/include/dx12/ffx_api_framegeneration_dx12.h",
+      "sha256": "7b6f6897e27c0bd49c16852e62e56a822071b9423cce0f5a070d022d97f8eac3"
+    },
+    {
+      "path": "license.md",
+      "upstream_path": "docs/license.md",
+      "sha256": "faeb8ef30681785235183e6393c920ad070955c2d2cae6c4b3a91b6a712767b7"
+    }
+  ]
+}

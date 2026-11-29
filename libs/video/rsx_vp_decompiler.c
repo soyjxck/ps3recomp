@@ -142,6 +142,25 @@ void rsx_vp_set_branch_base(u32 start_slot) { s_vp_branch_base = start_slot; }
 static u32 s_vp_branch_bits = 0;   /* SET_TRANSFORM_BRANCH_BITS, tested by BRB/CLB */
 void rsx_vp_set_branch_bits(u32 bits) { s_vp_branch_bits = bits; }
 
+int rsx_vp_reads_constants(const u8* ucode, u32 max_bytes, u32 first, u32 count)
+{
+    if (!ucode || !count) return 0;
+    for (u32 off = 0; off + 16 <= max_bytes; off += 16) {
+        const u32 d1 = rd_le(ucode + off + 4), d2 = rd_le(ucode + off + 8), d3 = rd_le(ucode + off + 12);
+        const u32 c = (d1 >> 12) & 0x3FF;
+        if (c >= first && c < first + count && !((d3 >> 1) & 1u)) {
+            /* the three source fields' register types: 3 is a constant */
+            const u32 s0 = ((d2 >> 23) & 0x1FF) | ((d1 & 0xFF) << 9);
+            const u32 s1 = (d2 >> 6) & 0x1FFFF;
+            const u32 s2 = ((d3 >> 21) & 0x7FF) | ((d2 & 0x3F) << 11);
+            const u32 vec_op = (d1 >> 22) & 0x1F, sca_op = (d1 >> 27) & 0x1F;
+            if ((vec_op || sca_op) && ((s0 & 3u) == 3u || (s1 & 3u) == 3u || (s2 & 3u) == 3u)) return 1;
+        }
+        if (d3 & 1u) break;   /* D3.end */
+    }
+    return 0;
+}
+
 int rsx_vp_uses_branch_bits(const u8* ucode, u32 max_bytes)
 {
     if (!ucode) return 0;

@@ -441,6 +441,52 @@ rsx_overlay_fn rsx_overlay_get(void** user);
  * returns. */
 int rsx_present_layout(u32 fw, u32 fh, u32 ww, u32 wh, float vp[4], int rect[4]);
 
+/* RSX_UPSCALE (rsx_upscale_mode): how a scene drawn smaller than the frame
+ * becomes the frame. FSR1 is spatial; from TAA on the upscaler is temporal:
+ * the scene is drawn with a sub-pixel offset that changes every frame, and
+ * the upscaler is given its depth and motion as well. */
+enum {
+    RSX_UPSCALE_OFF = 0,
+    RSX_UPSCALE_FSR1,     /* FidelityFX Super Resolution 1.0 (third_party/fsr1) */
+    RSX_UPSCALE_TAA,      /* the engine's own accumulation */
+    RSX_UPSCALE_FSR3,     /* FidelityFX Super Resolution 3 (the vendor's library, loaded at run time) */
+    RSX_UPSCALE_XESS,     /* Intel XeSS */
+    RSX_UPSCALE_DLSS      /* NVIDIA DLSS */
+};
+int   rsx_upscale_mode(void);
+/* The scene's size as a fraction of the frame's, each way (RSX_UPSCALE_QUALITY). */
+float rsx_render_fraction(void);
+
+/* What a temporal upscaler needs of the title's view, for the backend.
+ *
+ * rsx_view_constants_set: the port says where the title's vertex programs
+ * keep the view-projection matrix: `first`, the first of four consecutive
+ * vertex constants, read as clip = x*c[first] + y*c[first+1] + z*c[first+2]
+ * + w*c[first+3] of a position; and `translation`, the constant whose xyz
+ * the title adds to a world position before that (a world kept relative to
+ * the camera), or -1 when the matrix takes world positions as they are.
+ * Unreal Engine 3 on the PS3: 0 and 5. first = -1 (the default): unknown,
+ * and the temporal upscalers are not used. RSX_VIEW_CONSTANTS=<first>[,<translation>]
+ * sets them too. A draw is "of the view" when its vertex program reads the
+ * matrix's constants, it tests depth, and its target is the size of the
+ * frame.
+ *
+ * g_rsx_jitter: the sub-pixel offset of the frame being drawn, in clip space
+ * (x right, y up; a pixel of a w x h target is 2/w by 2/h), added to the
+ * position of every draw of the view. The backend sets it at each present;
+ * zero when no temporal upscaler is on.
+ *
+ * rsx_view_frame: the view of the frame recorded so far -- the matrix of its
+ * last draw of the view that writes depth, in the layout above, the
+ * translation (zero when there is none), and that draw's mapping from the
+ * title's clip space to the host's, without the sub-pixel offset:
+ * host.xyz = clip.xyz * xf[0..2] + clip.w * xf[4..6].
+ * Returns the number of such draws since the last present; 0 leaves the
+ * outputs alone. */
+void rsx_view_constants_set(int first, int translation);
+extern float g_rsx_jitter[2];
+u32  rsx_view_frame(float view_proj[16], float translation[3], float xf[8]);
+
 /* The draws of the last frame presented. */
 extern volatile unsigned g_rsx_frame_draws;
 
