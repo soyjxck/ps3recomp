@@ -36,6 +36,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <time.h>
 
 int sceSystemServiceHideSplashScreen(void);
 int sceSystemServiceLoadExec(const char* path, const char* const* argv);
@@ -54,7 +56,10 @@ void ps3_console_init(const char* title)
      * survives the run and can be fetched over FTP. */
     char path[256];
     snprintf(path, sizeof path, "%s%s.log", ps3_console_data_dir(), title && *title ? title : "ps3recomp");
-    if (freopen(path, "w", stdout)) setvbuf(stdout, NULL, _IOLBF, 0);
+    if (freopen(path, "w", stdout)) {
+        setvbuf(stdout, NULL, _IOLBF, 0);
+        chmod(path, 0666);   /* the FTP server is another process: it has to be let in */
+    }
     fprintf(stderr, "starts (standard error to the kernel log: %s; standard output: %s)\n",
             captured == 0 ? "yes" : "no", path);
     fflush(stderr);
@@ -72,6 +77,10 @@ void ps3_console_exit(int code)
 
 /* What the title's C runtime calls when main returns. */
 void catchReturnFromMain(int status) { ps3_console_exit(status); }
+
+/* exit() itself, which a title's link wraps (tools/ps5/link-title.sh): the
+ * console reports a process that exits as a crash. */
+void __wrap_exit(int code) { ps3_console_exit(code); }
 
 void ps3_console_first_frame(void)
 {
@@ -104,6 +113,81 @@ size_t ps3_console_thread_stack(size_t requested)
 }
 
 void ps3_console_thread_enter(void) { ps5_fp_ieee(); }
+
+/* The stacks themselves. The C library takes a stack it is asked to size from
+ * flexible memory, which a few dozen guest threads would use up: these are
+ * direct memory mapped above an inaccessible 64 KiB, so running off the end
+ * faults. A thread gives its stack back while it is still on it, so a stack
+ * returned is kept aside for two seconds before another thread may have it;
+ * none goes back to the system. */
+#define STACK_SLOTS    256
+#define STACK_GUARD    PS5_KERNEL_DIRECT_ALIGNMENT
+#define STACK_COOL_MS  2000u
+
+static struct { void* stack; size_t bytes; uint64_t freed_ms; int taken; } s_stacks[STACK_SLOTS];
+static volatile char s_stack_busy;
+
+static uint64_t stack_now_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    const uint64_t ms = (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
+    return ms ? ms : 1;
+}
+
+void* ps3_console_stack_alloc(size_t bytes)
+{
+    bytes = (bytes + PS5_KERNEL_DIRECT_ALIGNMENT - 1) & ~(PS5_KERNEL_DIRECT_ALIGNMENT - 1);
+    const uint64_t now = stack_now_ms();
+    int slot = -1;
+    while (__atomic_test_and_set(&s_stack_busy, __ATOMIC_ACQUIRE)) sched_yield();
+    for (int i = 0; i < STACK_SLOTS; i++) {
+        if (s_stacks[i].stack && !s_stacks[i].taken && s_stacks[i].bytes == bytes &&
+            now - s_stacks[i].freed_ms >= STACK_COOL_MS) {
+            s_stacks[i].taken = 1;
+            void* stack = s_stacks[i].stack;
+            __atomic_clear(&s_stack_busy, __ATOMIC_RELEASE);
+            return stack;
+        }
+        if (slot < 0 && !s_stacks[i].stack && !s_stacks[i].taken) slot = i;
+    }
+    if (slot >= 0) s_stacks[slot].taken = 1;   /* the slot is this call's while it maps */
+    __atomic_clear(&s_stack_busy, __ATOMIC_RELEASE);
+    if (slot < 0) return NULL;
+
+    void* base = NULL;
+    int64_t start = -1;
+    void* stack = NULL;
+    if (ps5_vrange_reserve(bytes + STACK_GUARD, NULL, 0, &base) == 0 && base) {
+        if (sceKernelAllocateDirectMemory(0, sceKernelGetDirectMemorySize(), bytes, PS5_KERNEL_DIRECT_ALIGNMENT,
+                                          PS5_KERNEL_DIRECT_TYPE_CPU, &start) == 0) {
+            void* mapped = (char*)base + STACK_GUARD;
+            if (sceKernelMapDirectMemory(&mapped, bytes, PS5_KERNEL_PROT_CPU_READ | PS5_KERNEL_PROT_CPU_WRITE,
+                                         PS5_KERNEL_MAP_FIXED, start, PS5_KERNEL_PAGE_SIZE) == 0 &&
+                mapped == (void*)((char*)base + STACK_GUARD))
+                stack = mapped;
+            else
+                sceKernelReleaseDirectMemory(start, bytes);
+        }
+        if (!stack) ps5_vrange_release(base, bytes + STACK_GUARD);
+    }
+    while (__atomic_test_and_set(&s_stack_busy, __ATOMIC_ACQUIRE)) sched_yield();
+    if (stack) { s_stacks[slot].stack = stack; s_stacks[slot].bytes = bytes; s_stacks[slot].freed_ms = 0; }
+    else s_stacks[slot].taken = 0;
+    __atomic_clear(&s_stack_busy, __ATOMIC_RELEASE);
+    if (!stack) fprintf(stderr, "[threads] no direct memory for a %zu MiB stack\n", bytes >> 20);
+    return stack;
+}
+
+void ps3_console_stack_free(void* stack, size_t bytes)
+{
+    (void)bytes;
+    const uint64_t now = stack_now_ms();
+    while (__atomic_test_and_set(&s_stack_busy, __ATOMIC_ACQUIRE)) sched_yield();
+    for (int i = 0; i < STACK_SLOTS; i++)
+        if (s_stacks[i].stack == stack) { s_stacks[i].freed_ms = now; s_stacks[i].taken = 0; break; }
+    __atomic_clear(&s_stack_busy, __ATOMIC_RELEASE);
+}
 
 /* ---- memory ----------------------------------------------------------------- */
 
@@ -185,11 +269,17 @@ void* ps3_console_vm_reserve(void* at, size_t bytes, size_t alignment)
         if (ps5_vrange_reserve_at(at, bytes) != 0) return NULL;
         base = at;
     } else {
-        /* A guest address space: aligned to 4 GiB, so a host pointer into it
-         * truncates to its guest address, and where the kernel has the room. */
-        const int arena = bytes >= VM_ARENA_BYTES;
-        if (arena && alignment < VM_ARENA_ALIGN) alignment = VM_ARENA_ALIGN;
-        if (ps5_vrange_reserve(bytes, arena ? (void*)VM_ARENA_HINT : NULL, alignment, &base) != 0 || !base)
+        /* A guest address space goes on a 4 GiB boundary, so a host pointer
+         * into it truncates to its guest address, and where the kernel has
+         * the room: asked for exactly, a boundary at a time from the hint,
+         * which leaves the alignment the kernel would accept out of it. */
+        if (bytes >= VM_ARENA_BYTES) {
+            for (unsigned step = 0; step < 64 && !base; step++) {
+                void* want = (void*)(VM_ARENA_HINT + (uintptr_t)step * VM_ARENA_ALIGN);
+                if (ps5_vrange_reserve_at(want, bytes) == 0) base = want;
+            }
+        }
+        if (!base && (ps5_vrange_reserve(bytes, NULL, alignment, &base) != 0 || !base))
             return NULL;
     }
     const uintptr_t g0 = (uintptr_t)base & ~(uintptr_t)(VM_GRANULE - 1);

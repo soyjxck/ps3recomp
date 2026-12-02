@@ -1,0 +1,118 @@
+# PlayStation 5 (homebrew)
+
+The runtime builds as part of a homebrew title for a jailbroken PlayStation 5:
+a folder with an `eboot.bin` that the console's home screen starts. This page
+is how that build is made and what it stands on. It is new, and what has and
+has not been run on a console is stated where it matters.
+
+## What it stands on
+
+Not Sony's SDK. Three open projects by Mihawk, and the payload SDK they build
+on:
+
+| Project | What it gives | Licence |
+| --- | --- | --- |
+| [ps5-payload-dev/sdk](https://github.com/ps5-payload-dev/sdk) | the compiler wrappers, C library and link stubs | GPL-3.0-or-later |
+| PS5_PayloadSDK (mihawk-99's fork) | the platform layer `libps5platform.a`: a heap and thread stacks in direct memory, the C library functions the console lacks, the kernel calls declared | GPL-3.0-or-later |
+| PS5_Mesa, PS5_Vulkan | Mesa's RADV Vulkan driver built for the console and linked into the title, the link recipe, the tool that converts and signs the executable, `libc.prx` | Mesa: MIT; PS5_Vulkan: GPL-3.0-or-later |
+
+The simplest way to have all of it built is PS5_VulkanTemplate's
+`ps5/tools/bootstrap.sh`, which clones the projects side by side and builds
+the driver once. A Linux host (WSL works) with clang 18 or later, lld, cmake,
+ninja, meson, glslang's tools and `libclang-rt-dev` is needed.
+
+**Licence of a built title.** A title links the platform layer and
+PS5_Vulkan's start-up code statically, so a title that is *distributed* is
+under GPL-3.0 as a whole and must come with its complete corresponding source.
+Building one for a console of your own is not distribution. A port whose
+executable contains recompiled game code has to settle this before it
+publishes a PS5 build.
+
+## How the runtime meets the console
+
+`runtime/platform/host_console.h` is the whole interface: what a console
+supplies, and the only way the shared code reaches it. A console differs from
+the desktop hosts in kind:
+
+- **Memory.** An anonymous mapping comes out of a small budget (448 MiB), and
+  the large pool (12 GiB of "direct memory") is physical memory a program maps
+  itself. So guest memory is reserved as address space and committed 64 KiB at
+  a time on first touch, as on Windows: `runtime/platform/console_vm.c` is the
+  Win32 `VirtualAlloc` family with reserving and committing as two real steps,
+  and a port's commit-on-fault handler works as it does on Windows.
+- **Threads.** A stack is found at once, not as it is touched. Every
+  `pthread_create` goes through `runtime/platform/console_threads.c` (the
+  build passes `console_threads.h` with `-include`), which cuts a
+  desktop-sized request down (`PS3_CONSOLE_STACK_MB`, default 32), has the
+  console place the stack in direct memory, and sets the floating-point state
+  (a thread starts with denormals flushed).
+- **Display.** No window: `rsx_vulkan_engine.c` has a third variant
+  (`PS3RECOMP_VULKAN_ENGINE_CONSOLE`) that takes the driver's entry point and
+  the surface from the console. On the PS5 that is `VK_KHR_display`, in a mode
+  of 3840x2160, 2560x1440 or 1920x1080 (`PS3_CONSOLE_MODE=<w>x<h>[@<hz>]`,
+  default 1920x1080@60).
+- **Pad and sound.** `cellPad` and `cellAudio` have a console back end each;
+  the PS5's are `scePad` and `sceAudioOut` (`runtime/platform/ps5/ps5_io.c`).
+- **The process.** It runs from `/app0/` (its own folder), logs to
+  `/app0/<name>.log` and the console's kernel log, and ends by asking the
+  shell to close it (`exit()` is wrapped at link time).
+
+`PS3RECOMP_CONSOLE=hosttest` builds the same console code paths on Linux
+(`runtime/platform/hosttest`: memory with a console's granularity, capped
+stacks, a headless Vulkan surface), which is where they can be debugged.
+
+## Building
+
+```sh
+export PS5_PAYLOAD_SDK=<PS5_VulkanTemplate>/.deps/native/ps5-payload-sdk
+export PS5_VULKAN_DIR=<PS5_Vulkan>
+export PS5_DEPS=<a folder for the console builds of zlib and glslang>
+
+tools/ps5/build-deps.sh          # zlib and glslang (with SPIRV-Tools), from pinned archives
+
+cmake -S . -B build-ps5 -G Ninja -DCMAKE_BUILD_TYPE=Release \
+      -DCMAKE_TOOLCHAIN_FILE=cmake/toolchains/ps5.cmake \
+      -DPS3RECOMP_VULKAN_INCLUDE_DIR=$PS5_VULKAN_DIR/.deps/native/radv-release/include
+cmake --build build-ps5 --target ps3recomp_runtime
+```
+
+A title is not linked by CMake: `tools/ps5/link-title.sh` takes objects and
+archives, links them with the driver through PS5_Vulkan's recipe, converts and
+signs the result, and writes the title folder (`eboot.bin`,
+`sce_module/libc.prx`, `sce_sys/param.json`, `sce_sys/icon0.png`). It leaves
+out a `libz.a` of its own: the driver archive already carries zlib.
+
+## The console self-test
+
+`tests/console_selftest/selftest.c` checks what the runtime needs of a console
+through the same doors the runtime uses, with nothing of a game involved:
+
+```sh
+tools/ps5/build-selftest.sh --runtime build-ps5 --out dist                  # dist/PPSA93101
+tools/ps5/build-selftest.sh --runtime build-ps5 --out dist --big-code 300   # dist/PPSA93102
+```
+
+The second pads the program's code out to 300 MiB with a function every MiB,
+to show that an executable the size of a recompiled game loads.
+
+Copy a title folder to `/data/homebrew/<TITLE_ID>/` on the console (FTP) and
+start it from the home screen. It draws a row of bars, one a test, in this
+order: files, float, arena, protect, volume, threads, speed, bigcode, sound,
+pad, display. Grey is not run yet, yellow running, green passed, red failed,
+blue skipped. A square moves along the bottom while frames are presented, the
+square above it lights (and the pad rumbles) while Cross is held, and a 440 Hz
+tone plays for two seconds during the sound test. OPTIONS ends it, as do 45
+seconds after the tests. The numbers are in `selftest.log` in the title's
+folder and in the kernel log.
+
+On Linux the same test runs under `PS3RECOMP_CONSOLE=hosttest`
+(`cmake --build <dir> --target console_selftest`, with `SELFTEST_NO_PAD=1`).
+
+## State
+
+- The runtime library and both self-test titles build (clang 19, payload SDK
+  fork 611893f, RADV at PS5 Mesa 1ba9874).
+- Under `hosttest` on Linux the self-test passes: the commit-on-fault arena
+  with four threads racing, protection and decommit, 64 threads with capped
+  stacks, the display path on a headless surface.
+- Nothing has been run on a console yet.

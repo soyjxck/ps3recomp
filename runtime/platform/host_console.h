@@ -99,6 +99,12 @@ int   ps3_console_cpu_count(void);
  * default). Where stacks are physical memory a desktop-sized request (a guest
  * thread asks for 256 MB and touches a fraction) has to be cut down. */
 size_t ps3_console_thread_stack(size_t requested);
+/* A stack of that many bytes where the console has the memory for one, or
+ * NULL to leave its placing to the C library. A stack is given back from the
+ * thread that is still running on it, as that thread ends: the console must
+ * not hand it out again at once. */
+void*  ps3_console_stack_alloc(size_t bytes);
+void   ps3_console_stack_free(void* stack, size_t bytes);
 /* First thing on every thread the runtime starts: the floating-point state
  * the lifted code expects (IEEE, no flush-to-zero). */
 void   ps3_console_thread_enter(void);

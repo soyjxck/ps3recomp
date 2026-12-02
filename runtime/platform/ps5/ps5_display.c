@@ -66,10 +66,13 @@ int ps3_console_vk_create_surface(void* instance_handle, uint64_t* surface_out)
     GET(vkEnumeratePhysicalDevices)
     GET(vkGetPhysicalDeviceDisplayPropertiesKHR)
     GET(vkGetDisplayModePropertiesKHR)
-    GET(vkGetPhysicalDeviceDisplayPlanePropertiesKHR)
-    GET(vkGetDisplayPlaneSupportedDisplaysKHR)
     GET(vkCreateDisplayPlaneSurfaceKHR)
 #undef GET
+    /* Which plane: asked where the driver answers, the first one where it does not. */
+    const PFN_vkGetPhysicalDeviceDisplayPlanePropertiesKHR vkGetPhysicalDeviceDisplayPlanePropertiesKHR =
+        (PFN_vkGetPhysicalDeviceDisplayPlanePropertiesKHR)vk_icdGetInstanceProcAddr(instance, "vkGetPhysicalDeviceDisplayPlanePropertiesKHR");
+    const PFN_vkGetDisplayPlaneSupportedDisplaysKHR vkGetDisplayPlaneSupportedDisplaysKHR =
+        (PFN_vkGetDisplayPlaneSupportedDisplaysKHR)vk_icdGetInstanceProcAddr(instance, "vkGetDisplayPlaneSupportedDisplaysKHR");
 
     VkPhysicalDevice phys = VK_NULL_HANDLE;
     uint32_t n = 1;
@@ -113,27 +116,30 @@ int ps3_console_vk_create_surface(void* instance_handle, uint64_t* surface_out)
 
     /* A plane that can show this display. */
     VkDisplayPlanePropertiesKHR planes[8];
-    uint32_t plane_count = 8, plane = 0;
-    r = vkGetPhysicalDeviceDisplayPlanePropertiesKHR(phys, &plane_count, planes);
-    if ((r != VK_SUCCESS && r != VK_INCOMPLETE) || plane_count == 0) {
-        fprintf(stderr, "[display] no display planes (%d)\n", (int)r);
-        return -1;
+    uint32_t plane_count = 0, plane = 0, stack_index = 0;
+    memset(planes, 0, sizeof planes);
+    if (vkGetPhysicalDeviceDisplayPlanePropertiesKHR) {
+        plane_count = 8;
+        r = vkGetPhysicalDeviceDisplayPlanePropertiesKHR(phys, &plane_count, planes);
+        if (r != VK_SUCCESS && r != VK_INCOMPLETE) plane_count = 0;
     }
-    for (uint32_t i = 0; i < plane_count; i++) {
+    for (uint32_t i = 0; vkGetDisplayPlaneSupportedDisplaysKHR && i < plane_count; i++) {
         VkDisplayKHR shown[4];
         uint32_t shown_count = 4;
         if (vkGetDisplayPlaneSupportedDisplaysKHR(phys, i, &shown_count, shown) < 0) continue;
         int ok = 0;
-        for (uint32_t k = 0; k < shown_count; k++) ok |= shown[k] == display.display;
+        for (uint32_t k = 0; k < shown_count && k < 4; k++) ok |= shown[k] == display.display;
         if (ok) { plane = i; break; }
     }
+    if (plane < plane_count) stack_index = planes[plane].currentStackIndex;
+    fprintf(stderr, "[display] %u planes; plane %u, stack index %u\n", plane_count, plane, stack_index);
 
     VkDisplaySurfaceCreateInfoKHR info;
     memset(&info, 0, sizeof info);
     info.sType = VK_STRUCTURE_TYPE_DISPLAY_SURFACE_CREATE_INFO_KHR;
     info.displayMode = modes[pick].displayMode;
     info.planeIndex = plane;
-    info.planeStackIndex = planes[plane].currentStackIndex;
+    info.planeStackIndex = stack_index;
     info.transform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
     info.globalAlpha = 1.0f;
     info.alphaMode = VK_DISPLAY_PLANE_ALPHA_OPAQUE_BIT_KHR;

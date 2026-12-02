@@ -24,11 +24,17 @@ option(PS3RECOMP_BUILD_TESTS "Build unit tests" OFF)
 # A games console as the host (runtime/platform/host_console.h): memory that is
 # reserved and committed by hand, one display instead of a window, the
 # console's own pad and sound. "ps5" is a homebrew title built with the PS5
-# payload SDK (cmake/toolchains/ps5.cmake sets it); empty is a desktop.
-set(PS3RECOMP_CONSOLE "" CACHE STRING "Build for a games console: ps5, or empty for a desktop")
-set_property(CACHE PS3RECOMP_CONSOLE PROPERTY STRINGS "" ps5)
-if(PS3RECOMP_CONSOLE AND NOT PS3RECOMP_CONSOLE STREQUAL "ps5")
-    message(FATAL_ERROR "Unknown PS3RECOMP_CONSOLE: ${PS3RECOMP_CONSOLE} (expected ps5)")
+# payload SDK (cmake/toolchains/ps5.cmake sets it); "hosttest" is a console's
+# rules on a Linux desktop (runtime/platform/hosttest: the same code paths
+# where there is a debugger, a headless surface for a display); empty is a
+# desktop.
+set(PS3RECOMP_CONSOLE "" CACHE STRING "Build for a games console: ps5, hosttest, or empty for a desktop")
+set_property(CACHE PS3RECOMP_CONSOLE PROPERTY STRINGS "" ps5 hosttest)
+if(PS3RECOMP_CONSOLE AND NOT PS3RECOMP_CONSOLE MATCHES "^(ps5|hosttest)$")
+    message(FATAL_ERROR "Unknown PS3RECOMP_CONSOLE: ${PS3RECOMP_CONSOLE} (expected ps5 or hosttest)")
+endif()
+if(PS3RECOMP_CONSOLE STREQUAL "hosttest" AND NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    message(FATAL_ERROR "PS3RECOMP_CONSOLE=hosttest is a Linux build")
 endif()
 
 # cellFiber switches host contexts with Windows fibers on Windows and the
@@ -228,6 +234,19 @@ if(PS3RECOMP_CONSOLE)
     # The console's own services (PAD_BACKEND_CONSOLE, AUDIO_BACKEND_CONSOLE):
     # no SDL2. PUBLIC: a port selects its console paths on it.
     target_compile_definitions(ps3recomp_runtime PUBLIC PS3RECOMP_HOST_CONSOLE=1)
+    # Every pthread_create, the runtime's and a port's, through the console's
+    # one (runtime/platform/console_threads.h says why).
+    target_compile_options(ps3recomp_runtime PUBLIC
+        "SHELL:-include ${CMAKE_CURRENT_SOURCE_DIR}/runtime/platform/console_threads.h")
+    if(PS3RECOMP_CONSOLE STREQUAL "hosttest")
+        # what selects runtime/platform/hosttest, which no compiler macro names
+        target_compile_definitions(ps3recomp_runtime PUBLIC PS3RECOMP_CONSOLE_HOSTTEST=1)
+        find_package(Threads REQUIRED)
+        target_link_libraries(ps3recomp_runtime PUBLIC Threads::Threads ${CMAKE_DL_LIBS} m)
+        if(NOT PS3RECOMP_VULKAN_INCLUDE_DIR)
+            find_path(PS3RECOMP_VULKAN_INCLUDE_DIR vulkan/vulkan.h)
+        endif()
+    endif()
     message(STATUS "  Console:      ${PS3RECOMP_CONSOLE} (pad, sound and memory through runtime/platform/${PS3RECOMP_CONSOLE})")
 elseif(NOT WIN32 OR PS3RECOMP_PAD_SDL2)
     find_package(SDL2 QUIET)
@@ -548,6 +567,18 @@ if(PS3RECOMP_CONSOLE)
     target_compile_definitions(ps3recomp_runtime PUBLIC PS3RECOMP_VULKAN_ENGINE_CONSOLE=1)
     message(STATUS "  Vulkan:       draw engine (rsx_vulkan_engine.c) on the console's display, "
                    "glslang ${glslang_VERSION}, headers in ${PS3RECOMP_VULKAN_INCLUDE_DIR}")
+endif()
+
+# The console self-test (tests/console_selftest): what the runtime needs of a
+# console, checked through the same doors the runtime uses. A program here
+# only where a console build links one the ordinary way; a PS5 title is linked
+# by its own recipe (tools/ps5/build-selftest.sh).
+if(PS3RECOMP_CONSOLE STREQUAL "hosttest")
+    add_executable(console_selftest tests/console_selftest/selftest.c)
+    target_include_directories(console_selftest PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/runtime/platform" "${PS3RECOMP_VULKAN_INCLUDE_DIR}")
+    target_link_libraries(console_selftest PRIVATE ps3recomp_runtime)
+    set_target_properties(console_selftest PROPERTIES LINKER_LANGUAGE CXX)
 endif()
 
 # ---------------------------------------------------------------------------
