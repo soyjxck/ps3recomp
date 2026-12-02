@@ -61,6 +61,21 @@ void ps4_boot_trace(const char* stage);
 __attribute__((noreturn)) void ps4_kit_exit(int status);
 extern uint64_t ps4_new_thread_cores;
 
+/* The frame a fault handler is given (win32_compat.c reads the registers and
+ * the faulting address out of it). On this console the machine context
+ * starts 0x40 bytes into the frame, not at 0x10 as FreeBSD's own header has
+ * it, and the address is FreeBSD's si_addr; the kit's libc overlay declares
+ * both so. A toolchain without the overlay must not build this. */
+#ifndef PS3RECOMP_PS4_HOST_TEST   /* the stand-in kernel test builds with Linux's headers */
+#include <signal.h>
+#include <stddef.h>
+#include <ucontext.h>
+_Static_assert(offsetof(ucontext_t, uc_mcontext) == 0x40,
+               "ucontext_t is not the PlayStation 4's: build with ps4-kit's libc overlay");
+_Static_assert(offsetof(ucontext_t, uc_mcontext.mc_rip) == 0x40 + 20 * 8, "mcontext_t is not FreeBSD's amd64 one");
+_Static_assert(offsetof(siginfo_t, si_addr) == 24, "siginfo_t is not FreeBSD's");
+#endif
+
 static long env_long(const char* name, long fallback)
 {
     const char* e = getenv(name);

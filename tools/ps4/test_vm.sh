@@ -15,7 +15,7 @@ out=${1:-${TMPDIR:-/tmp}/ps4_vm_test.$$}
 cc=${CC:-cc}
 p="$root/runtime/platform"
 "$cc" -std=gnu17 -O1 -g -Wall -Wextra -Wno-unused-parameter -fno-strict-aliasing \
-    -D__ORBIS__ -D_GNU_SOURCE -I"$root/include" -I"$p" \
+    -D__ORBIS__ -DPS3RECOMP_PS4_HOST_TEST -D_GNU_SOURCE -I"$root/include" -I"$p" \
     "$p/ps4/tests/ps4_vm_test.c" "$p/ps4/ps4_host.c" "$p/console_vm.c" "$p/win32_compat.c" "$p/vm_watch.c" \
     -o "$out" -lpthread -ldl -lm
 PS3_CONSOLE_LOG=klog PS3_CONSOLE_GUARD=0 "$out"
