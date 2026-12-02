@@ -398,8 +398,17 @@ int ps3_console_vm_commit(void* address, size_t bytes, int prot)
              * returns a thread could touch one of its units without a
              * fault: it finds zeros, and what it writes is there when the
              * unit is committed, as if it had written just after.) */
-            rc = ps4_mprotect((void*)lo, hi - lo, 0);
-            if (rc != 0) break;
+            if (ps4_mprotect((void*)lo, hi - lo, 0) != 0) {
+                /* Not known from a console: that the kernel lets direct
+                 * memory be closed altogether. If it does not, the granule
+                 * stays open: the title runs, and first touches of the
+                 * granule's other units go unseen (they read zeros, and the
+                 * unit is still committed properly when someone asks). Said
+                 * once, on the kernel's log: this may be a fault handler. */
+                static volatile char said;
+                if (!__atomic_test_and_set(&said, __ATOMIC_RELAXED))
+                    ps4_debug_out_text(0, "[ps4] direct memory cannot be made inaccessible: granules stay open\n");
+            }
         }
         /* The unit is zero already: new from the clearing above, or cleared
          * when it was last decommitted. Opening it is all there is to do. */

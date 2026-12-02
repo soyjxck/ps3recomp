@@ -145,8 +145,10 @@ with a desktop's.
   stand-in for the kernel's memory calls on Linux: an arena committed on first
   touch by eight threads at once, protection, decommit, release.
 - Not known until a console runs them: whether the system loads a 339 MB
-  program; every call into the system (memory, pad, sound, the presenter);
-  speed. No PC emulator is expected to stand in: the driver hands Sony's GNM
+  program; every call into the system (memory, pad, sound, the presenter),
+  among them whether direct memory can be made inaccessible page by page,
+  which the commit-on-first-touch of guest memory stands on (if it cannot,
+  the host leaves a granule open and says so once on the kernel log); speed. No PC emulator is expected to stand in: the driver hands Sony's GNM
   driver command buffers and shader code of its own making, which the
   emulators that exist translate only in the form Sony's own libraries write.
 - A base PlayStation 4's processor is several times slower a thread than the
