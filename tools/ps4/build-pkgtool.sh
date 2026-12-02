@@ -27,6 +27,18 @@
 #     for a whole 64 KiB sector. Newer .NET returns less at a time, and the
 #     rest of the buffer kept the previous sector. (The packages made here
 #     are not compressed; this is for reading others.)
+#  3. A package of more than 8,190 files and folders: the table that leads
+#     from a path's hash to its file (flat_path_table) then takes more than
+#     one 64 KiB block of the inner image. Every file there lies in one run
+#     of blocks and its inode names the first and -1 for the next, and so did
+#     this table's until the outer image's signing was written (LibOrbisPkg
+#     c8a97ff), since when its blocks are named one by one: the tool's own
+#     reader then refuses the image ("Unsigned PFS images probably shouldn't
+#     have noncontiguous blocks": nothing of such a package can be listed,
+#     extracted or compared), and past twelve blocks the table would run
+#     into the files after it. The table and its collision list are written
+#     like every other file again. Which form a console expects of a table
+#     this long is not known from anything but that history.
 # The verb, pkg_compare (tools/ps4/pkgtool/PkgCompare.cs): every file of a
 # package against the file on disk it was made from, read out of the package
 # and compared without extracting anything.
@@ -48,6 +60,15 @@ sed -i 's|e.DataSize = (uint)(pkgSize / 0x10000L) \* 4;|e.DataSize = (uint)(pkgS
 sed -i 's|^\( *\)ds.Read(output, 0, hdr.BlockSz);|\1for (int have = 0, got; have < hdr.BlockSz \&\& (got = ds.Read(output, have, hdr.BlockSz - have)) > 0; have += got) { }|' "$reader"
 grep -q '\* 4 + 0x1000;' "$builder" || { echo "the chunk hash table's sizing is not where it was: $builder" >&2; exit 1; }
 grep -q 'have += got' "$reader" || { echo "the sector read is not where it was: $reader" >&2; exit 1; }
+# (3: from the unsigned image's layout to the end of the file; the signed one's, above it, stays)
+pfs="$src/LibOrbisPkg/PFS/PFSBuilder.cs"
+unsigned='/var inodesPerBlock = hdr.BlockSize \/DinodeD32.SizeOf;/,$'
+for ino in fpt_ino cr_ino; do
+    sed -i "$unsigned s|for (int i = 1; i < $ino.Blocks \&\& i < 12; i++)|for (int i = 1; i < $ino.Blocks; i++)|" "$pfs"
+    sed -i "$unsigned s|$ino.SetDirectBlock(i, (int)hdr.Ndblock++);|{ if (i < 12) $ino.SetDirectBlock(i, -1); hdr.Ndblock++; }|" "$pfs"
+done
+[ "$(grep -c 'SetDirectBlock(i, -1); hdr.Ndblock++; }' "$pfs")" = 2 ] && [ "$(grep -c 'Blocks && i < 12; i++)' "$pfs")" = 1 ] ||
+    { echo "the inner image's path table layout is not where it was: $pfs" >&2; exit 1; }
 program="$src/PkgTool/Program.cs"
 cp "$(dirname "$0")/pkgtool/PkgCompare.cs" "$src/PkgTool.Core/PkgCompare.cs"
 sed -i 's|^\( *\)Verb.Run(Verbs, args, AppDomain.CurrentDomain.FriendlyName);|\1if (args.Length > 0 \&\& args[0] == "pkg_compare") Environment.Exit(PkgCompare.Run(args));\n\1Verb.Run(Verbs, args, AppDomain.CurrentDomain.FriendlyName);|' "$program"
