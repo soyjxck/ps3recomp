@@ -181,7 +181,6 @@ static size_t s_lazy_from;
 void ps4_kit_set_lazy_thread_stacks(size_t from, size_t initial) { (void)initial; s_lazy_from = from; }
 void ps4_kit_set_mmap_reserve_prot_none(int on) { (void)on; }
 void ps4_diag_set_signal_stack_size(size_t bytes) { (void)bytes; }
-int  ps4_kstate_init(const char* own_name) { (void)own_name; return -1; }
 void ps4_kit_start_starvation_guard(int a, int b, int c, int d) { (void)a; (void)b; (void)c; (void)d; }
 void ps4_kit_name_thread(const char* name) { (void)name; }
 void ps4_boot_trace(const char* stage) { (void)stage; }

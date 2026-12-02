@@ -622,6 +622,18 @@ if(PS3RECOMP_CONSOLE STREQUAL "hosttest")
         "${CMAKE_CURRENT_SOURCE_DIR}/runtime/platform" "${PS3RECOMP_VULKAN_INCLUDE_DIR}")
     target_link_libraries(console_selftest PRIVATE ps3recomp_runtime)
     set_target_properties(console_selftest PROPERTIES LINKER_LANGUAGE CXX)
+    # The replay tool as a console runs it (rsx_replay.c: arenas committed a
+    # page at a time, the Vulkan engine's console variant, its arguments from
+    # <PS3_CONSOLE_DATA_DIR>rsx_replay.args): the draw engine through the
+    # console paths, where its frames can be compared.
+    if(ZLIB_FOUND)
+        add_executable(rsx_replay runtime/host/rsx_replay.c runtime/host/host_stubs.c)
+        target_include_directories(rsx_replay PRIVATE
+            "${CMAKE_CURRENT_SOURCE_DIR}/libs/video" "${CMAKE_CURRENT_SOURCE_DIR}/include"
+            "${CMAKE_CURRENT_SOURCE_DIR}/runtime/platform")
+        target_link_libraries(rsx_replay PRIVATE ps3recomp_runtime)
+        set_target_properties(rsx_replay PROPERTIES LINKER_LANGUAGE CXX)
+    endif()
 endif()
 
 # Nintendo Switch homebrew: the headers newlib lacks, the assembly, the link

@@ -95,7 +95,15 @@ own folder, cannot be written to, which is why nothing is kept there.
   `/data/rsx_replay/title.rsxcap.gz --out /data/rsx_replay/out/title --every 30`.
 
 Settings a title reads from its environment cannot be given on a console; a
-port reads them from a file of its own.
+port reads them from a file of its own (and sets the few the PlayStation 4
+host itself reads before it calls `ps3_console_init`: `PS3_CONSOLE_LOG=klog`,
+`PS3_CONSOLE_GUARD=0`, `PS3_CONSOLE_LAZY_STACK_MB`,
+`PS3_CONSOLE_SIGNAL_STACK_KB`).
+
+On Linux, `PS3RECOMP_CONSOLE=hosttest` builds `rsx_replay` as a console runs
+it (target `rsx_replay`, arguments in `$PS3_CONSOLE_DATA_DIR/rsx_replay.args`):
+the draw engine through the console paths, where its frames can be compared
+with a desktop's.
 
 ## What is the PlayStation 4's own
 

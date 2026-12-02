@@ -54,7 +54,6 @@
 void ps4_kit_set_lazy_thread_stacks(size_t from, size_t initial);
 void ps4_kit_set_mmap_reserve_prot_none(int on);
 void ps4_diag_set_signal_stack_size(size_t bytes);
-int  ps4_kstate_init(const char* own_name);
 void ps4_kit_start_starvation_guard(int period_ms, int starve_ms, int boost_priority, int log_fd);
 void ps4_kit_name_thread(const char* name);
 void ps4_boot_trace(const char* stage);
@@ -145,10 +144,7 @@ void ps3_console_init(const char* title)
      * (700 is the default priority, lower numbers are stronger) until its
      * next look. PS3_CONSOLE_GUARD=0 leaves it out. */
     ps4_kit_name_thread("ps3-main");
-    if (env_long("PS3_CONSOLE_GUARD", 1)) {
-        if (ps4_kstate_init("ps3-main") == 0) ps4_kit_start_starvation_guard(20, 100, 600, 2);
-        else fprintf(stderr, "[ps4] no kernel view of the threads: the starvation guard is off\n");
-    }
+    if (env_long("PS3_CONSOLE_GUARD", 1)) ps4_kit_start_starvation_guard(20, 100, 600, 2);   /* its lines to stderr */
 
     fprintf(stderr, "[ps4] %s starts: data in %s, %d cores\n", name, s_data_dir, ps3_console_cpu_count());
     ps4_boot_trace("ps3_console_init done");
