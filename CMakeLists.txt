@@ -24,15 +24,16 @@ option(PS3RECOMP_BUILD_TESTS "Build unit tests" OFF)
 # A games console as the host (runtime/platform/host_console.h): memory that is
 # reserved and committed by hand, one display instead of a window, the
 # console's own pad and sound. "ps5" is a homebrew title built with the PS5
-# payload SDK (cmake/toolchains/ps5.cmake sets it); "switch" is Nintendo Switch
-# homebrew built with devkitPro (cmake/toolchains/switch.cmake); "hosttest" is
-# a console's rules on a Linux desktop (runtime/platform/hosttest: the same
-# code paths where there is a debugger, a headless surface for a display);
-# empty is a desktop.
-set(PS3RECOMP_CONSOLE "" CACHE STRING "Build for a games console: ps5, switch, hosttest, or empty for a desktop")
-set_property(CACHE PS3RECOMP_CONSOLE PROPERTY STRINGS "" ps5 switch hosttest)
-if(PS3RECOMP_CONSOLE AND NOT PS3RECOMP_CONSOLE MATCHES "^(ps5|switch|hosttest)$")
-    message(FATAL_ERROR "Unknown PS3RECOMP_CONSOLE: ${PS3RECOMP_CONSOLE} (expected ps5, switch or hosttest)")
+# payload SDK (cmake/toolchains/ps5.cmake sets it); "ps4" is one built with
+# ps4-kit on OpenOrbis (cmake/toolchains/ps4.cmake); "switch" is Nintendo
+# Switch homebrew built with devkitPro (cmake/toolchains/switch.cmake);
+# "hosttest" is a console's rules on a Linux desktop (runtime/platform/hosttest:
+# the same code paths where there is a debugger, a headless surface for a
+# display); empty is a desktop.
+set(PS3RECOMP_CONSOLE "" CACHE STRING "Build for a games console: ps5, ps4, switch, hosttest, or empty for a desktop")
+set_property(CACHE PS3RECOMP_CONSOLE PROPERTY STRINGS "" ps5 ps4 switch hosttest)
+if(PS3RECOMP_CONSOLE AND NOT PS3RECOMP_CONSOLE MATCHES "^(ps5|ps4|switch|hosttest)$")
+    message(FATAL_ERROR "Unknown PS3RECOMP_CONSOLE: ${PS3RECOMP_CONSOLE} (expected ps5, ps4, switch or hosttest)")
 endif()
 if(PS3RECOMP_CONSOLE STREQUAL "hosttest" AND NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
     message(FATAL_ERROR "PS3RECOMP_CONSOLE=hosttest is a Linux build")

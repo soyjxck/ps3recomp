@@ -30,6 +30,7 @@ typedef SOCKET http_socket_t;
 #include <unistd.h>
 #include <fcntl.h>
 #include <errno.h>
+#include <sys/time.h>   /* struct timeval: not implied by the socket headers of every C library */
 typedef int http_socket_t;
 #define HTTP_INVALID_SOCKET (-1)
 #define http_closesocket close

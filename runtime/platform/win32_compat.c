@@ -70,6 +70,11 @@
  * compile-time constant there, so this is only ever evaluated at run time. */
 #if defined(__linux__)
 #  define PS3_SUSPEND_SIGNAL (SIGRTMIN + 4)
+#elif defined(__ORBIS__)
+/* PlayStation 4: SIGUSR1 and SIGUSR2 are ps4-kit's (its thread dumps and its
+ * CPU report), and a handler installed here would take theirs away. SIGURG
+ * is ignored unless someone asks for it, and nobody else does. */
+#  define PS3_SUSPEND_SIGNAL SIGURG
 #elif !defined(__APPLE__)
 /* The BSDs and the consoles built on them: no real-time signals to spare. */
 #  define PS3_SUSPEND_SIGNAL SIGUSR2
