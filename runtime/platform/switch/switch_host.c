@@ -523,10 +523,35 @@ static int guest_space(void)
     return s_fault == 0 && vm_base && (uintptr_t)vm_base == s_big[0].base;
 }
 
+/* PS3_SWITCH_PRECOMMIT=<from>-<to>[,<from>-<to>...] (guest addresses, hex):
+ * ranges committed whole at the first demand, in the explicit mode. Host
+ * code reaches guest memory through pointers of its own all over the runtime
+ * and a port (the thread-local block, a save's buffers), and where no fault
+ * is handed back each such place would have to commit first; a title's main
+ * memory committed up front (00010000-10000000) takes most of them away. */
+static void precommit_once(void)
+{
+    static int done;
+    if (__atomic_exchange_n(&done, 1, __ATOMIC_ACQ_REL)) return;
+    const char* e = getenv("PS3_SWITCH_PRECOMMIT");
+    while (e && *e) {
+        char* end;
+        const unsigned long long a = strtoull(e, &end, 16);
+        if (*end != '-') break;
+        const unsigned long long b = strtoull(end + 1, &end, 16);
+        if (b > a && b <= s_big[0].size) {
+            const int ok = vm_commit_reserved(vm_base + a, b - a) != 0;
+            fprintf(stderr, "[switch] guest %08llX-%08llX committed up front%s\n", a, b, ok ? "" : ": FAILED");
+        }
+        e = (*end == ',') ? end + 1 : NULL;
+    }
+}
+
 /* Commit what is still reserved under guest [ea, ea+n). */
 static void demand_commit(uint32_t ea, uint32_t n)
 {
     if (!guest_space()) return;
+    precommit_once();
     const uint32_t last = (uint32_t)(s_big[0].size / SW_UNIT) - 1;
     uint32_t u0 = ea >> 16;
     uint32_t u1 = (uint32_t)(((uint64_t)ea + (n ? n : 1u) - 1) >> 16);
