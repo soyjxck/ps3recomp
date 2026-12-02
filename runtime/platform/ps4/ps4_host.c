@@ -85,10 +85,25 @@ static long env_long(const char* name, long fallback)
 
 static char s_data_dir[160] = "/data/ps3recomp/";
 
-/* /app0, the package's own folder, cannot be written to: what a title reads
- * and writes (its settings, the game's data, its saves and logs) is in a
- * folder of its name under /data, which FTP reaches. */
+/* /app0 is the installed package, mounted read-only: the title's own files
+ * and whatever was packed with them (a game's files). What a title writes
+ * (its settings, saves, caches and log) is in a folder of its name under
+ * /data, which FTP reaches and which a new package of the title leaves
+ * alone. */
+const char* ps3_console_content_dir(void) { return "/app0/"; }
 const char* ps3_console_data_dir(void) { return s_data_dir; }
+
+/* Can a file be made in this folder (given with its trailing slash)? */
+static int folder_takes_files(const char* dir)
+{
+    char path[200];
+    snprintf(path, sizeof path, "%s.ps3recomp-probe", dir);
+    FILE* f = fopen(path, "w");
+    if (!f) return 0;
+    fclose(f);
+    remove(path);
+    return 1;
+}
 
 void ps3_console_init(const char* title)
 {
@@ -102,6 +117,13 @@ void ps3_console_init(const char* title)
     { char dir[160];
       snprintf(dir, sizeof dir, "/data/%s", name);
       mkdir(dir, 0777); }
+    /* /data is what homebrew on a PlayStation 4 writes to. Where a title is
+     * not given it (a PlayStation 5 running the package as a PS4's may be
+     * such a place: not known), its download data is the folder the system
+     * itself mounts writable, when the package's param.sfo asks for one
+     * (DOWNLOAD_DATA_SIZE). Said in the log below. */
+    if (!folder_takes_files(s_data_dir) && folder_takes_files("/download0/"))
+        snprintf(s_data_dir, sizeof s_data_dir, "/download0/");
 
     /* Nothing reads a title's standard output, and its standard error is a
      * line in the kernel log among the system's: both into a file that
