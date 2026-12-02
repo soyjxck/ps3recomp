@@ -545,9 +545,17 @@ static FILE* fs_tmpfile(void)
  * Touch each page read-then-write so the fault happens here, in user mode,
  * where the handler can commit it. Read-then-write rather than a plain store so
  * nothing already in the buffer is disturbed. */
+#if defined(__SWITCH__)
+/* Where no fault commits guest memory (runtime/platform/switch/switch_vm.h),
+ * the buffer's pages are committed here, before anything touches them. */
+extern "C" void ps3_switch_vm_touch_range(uint32_t ea, uint64_t n);
+#endif
 static inline void fs_prefault(uint32_t buf, uint64_t len)
 {
     if (!vm_base || !len) return;
+#if defined(__SWITCH__)
+    ps3_switch_vm_touch_range(buf, len);
+#endif
     /* The kernel's write cannot fault a write-watched page open; open it. */
     vm_watch_touch(buf, len > 0xFFFFFFFFull ? 0xFFFFFFFFu : (uint32_t)len);
     volatile uint8_t* p = (volatile uint8_t*)(vm_base + buf);

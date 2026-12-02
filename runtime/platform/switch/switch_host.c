@@ -560,6 +560,17 @@ int ps3_switch_vm_demand(uint32_t ea, uint32_t n)
 
 void ps3_switch_vm_touch_slow(uint32_t ea) { demand_commit(ea, 1); }
 
+/* Host code about to read or write guest [ea, ea+n) through a pointer of its
+ * own (a file read into a guest buffer): the units under it are committed.
+ * The lifted code's page table hears of them at its next slow access. */
+void ps3_switch_vm_touch_range(uint32_t ea, uint64_t n)
+{
+    if (!n) return;
+    const uint64_t room = 0x100000000ull - ea;
+    if (n > room) n = room;
+    demand_commit(ea, n > 0xFFFFFFFFull ? 0xFFFFFFFFu : (uint32_t)n);
+}
+
 int ps3_switch_vm_page_ready(uint32_t page)
 {
     if (!guest_space()) return 1;      /* faults commit, or guest memory that is not a reservation: all there */
