@@ -55,14 +55,32 @@ void ps3_console_init(const char* title)
     }
 }
 
+static void ht_folder(char* dir, size_t cap, const char* name)
+{
+    snprintf(dir, cap, "%s", name);
+    const size_t n = strlen(dir);
+    if (n && n + 1 < cap && dir[n - 1] != '/') { dir[n] = '/'; dir[n + 1] = 0; }
+}
+
 const char* ps3_console_data_dir(void)
 {
     static char dir[1024];
     if (!dir[0]) {
         const char* e = getenv("PS3_CONSOLE_DATA_DIR");
-        snprintf(dir, sizeof dir, "%s", e && *e ? e : "./");
-        const size_t n = strlen(dir);
-        if (n && n + 1 < sizeof dir && dir[n - 1] != '/') { dir[n] = '/'; dir[n + 1] = 0; }
+        ht_folder(dir, sizeof dir, e && *e ? e : "./");
+    }
+    return dir;
+}
+
+/* PS3_CONSOLE_CONTENT_DIR: a content folder of its own, as a console that
+ * runs a title from a package or an image has (a test makes it read-only).
+ * Unset, the one folder is both. */
+const char* ps3_console_content_dir(void)
+{
+    static char dir[1024];
+    if (!dir[0]) {
+        const char* e = getenv("PS3_CONSOLE_CONTENT_DIR");
+        ht_folder(dir, sizeof dir, e && *e ? e : ps3_console_data_dir());
     }
     return dir;
 }

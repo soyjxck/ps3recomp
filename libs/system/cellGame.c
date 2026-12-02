@@ -100,11 +100,31 @@ static u32  s_game_type = CELL_GAME_GAMETYPE_DISC;
 static int  s_check_is_disc = 1;
 static char s_check_dir[64] = "";
 
+/* Where a folder this module names under the content root really is. A port
+ * may serve part of that tree from another place through its path hook
+ * (ps3_vfs_title_hook, runtime/syscalls/sys_fs.c) -- a console keeps what a
+ * title writes apart from the files it was shipped with, which it cannot
+ * write -- and the folders checked and made here have to be the ones the
+ * title's file calls then reach. The port hands the same hook to this module
+ * (cellGame_set_host_path_hook); without one a path is used as it is. */
+static void (*s_host_path_hook)(char* path, size_t cap);
+
+void cellGame_set_host_path_hook(void (*hook)(char* path, size_t cap))
+{
+    s_host_path_hook = hook;
+}
+
+static void host_located(char* out, size_t cap, const char* path)
+{
+    strncpy(out, path, cap - 1);
+    out[cap - 1] = '\0';
+    if (s_host_path_hook) s_host_path_hook(out, cap);
+}
+
 static void ensure_dirs(const char* path)
 {
     char tmp[CELL_GAME_PATH_MAX];
-    strncpy(tmp, path, sizeof(tmp) - 1);
-    tmp[sizeof(tmp) - 1] = '\0';
+    host_located(tmp, sizeof tmp, path);
 
     for (char* p = tmp + 1; *p; p++) {
         if (*p == '/' || *p == '\\') {
@@ -117,8 +137,10 @@ static void ensure_dirs(const char* path)
     HOST_MKDIR(tmp);
 }
 
-static int dir_exists(const char* path)
+static int dir_exists(const char* asked)
 {
+    char path[CELL_GAME_PATH_MAX];
+    host_located(path, sizeof path, asked);
     HOST_STAT_T st;
     if (HOST_STAT(path, &st) != 0)
         return 0;

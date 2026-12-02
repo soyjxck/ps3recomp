@@ -3,7 +3,7 @@
 #
 #   tools/ps5/link-title.sh --out DIR --title-id PPSA93100 --name "Title" \
 #       [--version 01.000.000] [--icon icon0.png] [--flexible-mb 448..1024] [--hfr] \
-#       [--work DIR] -- OBJECT_OR_ARCHIVE...
+#       [--download-mb 256] [--work DIR] -- OBJECT_OR_ARCHIVE...
 #
 # The console does not run what a linker writes. A title is linked as a
 # position-independent ELF together with the whole Vulkan driver (RADV, built
@@ -38,7 +38,7 @@ set -euo pipefail
 
 usage() { sed -n '3,8p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//' >&2; exit 2; }
 
-out= title_id= name= version=01.000.000 icon= flexible_mb= hfr=0 work=
+out= title_id= name= version=01.000.000 icon= flexible_mb= hfr=0 work= download_mb=256
 while [[ $# -gt 0 ]]; do
     case $1 in
         --out) out=$2; shift 2 ;;
@@ -47,6 +47,9 @@ while [[ $# -gt 0 ]]; do
         --version) version=$2; shift 2 ;;
         --icon) icon=$2; shift 2 ;;
         --flexible-mb) flexible_mb=$2; shift 2 ;;
+        # the room /download0 is given: what a title writes when its content
+        # is read-only (an image, a package) has to fit in it
+        --download-mb) download_mb=$2; shift 2 ;;
         --hfr) hfr=1; shift ;;
         --work) work=$2; shift 2 ;;
         --) shift; break ;;
@@ -57,6 +60,7 @@ inputs=("$@")
 [[ -n $out && -n $name && ${#inputs[@]} -gt 0 ]] || usage
 [[ $title_id =~ ^PPSA[0-9]{5}$ ]] || { echo "--title-id is PPSA and five digits" >&2; exit 2; }
 [[ $version =~ ^[0-9]{2}\.[0-9]{3}\.[0-9]{3}$ ]] || { echo "--version is NN.NNN.NNN" >&2; exit 2; }
+[[ $download_mb =~ ^[1-9][0-9]{0,4}$ ]] || { echo "--download-mb is a number of MiB, 1 or more" >&2; exit 2; }
 
 sdk=${PS5_PAYLOAD_SDK:?set PS5_PAYLOAD_SDK to the PS5 payload SDK}
 vulkan=${PS5_VULKAN_DIR:?set PS5_VULKAN_DIR to a PS5_Vulkan checkout}
@@ -174,9 +178,9 @@ cp "$work/llvm-pie.elf" "$out/$title_id.elf"
 cp "$vulkan/runtime/libc.prx" "$app/sce_module/libc.prx"
 
 # The identity, and an icon (a plain one when the title brings none).
-python3 -I - "$app/sce_sys" "$title_id" "$name" "$version" "$hfr" "${flexible_mb:-0}" "${icon:-}" << 'PY'
+python3 -I - "$app/sce_sys" "$title_id" "$name" "$version" "$hfr" "${flexible_mb:-0}" "${icon:-}" "$download_mb" << 'PY'
 import json, re, struct, sys, zlib
-sce_sys, title_id, name, version, hfr, flexible_mb, icon = sys.argv[1:8]
+sce_sys, title_id, name, version, hfr, flexible_mb, icon, download_mb = sys.argv[1:9]
 label = (re.sub(r'[^A-Z0-9]', '', name.upper()) + '0' * 16)[:16]
 param = {
     "ageLevel": {"default": 0},
@@ -190,7 +194,9 @@ param = {
     "contentBadgeType": 1,
     "contentId": "UP9000-%s_00-%s" % (title_id, label),
     "contentVersion": version,
-    "downloadDataSize": 256,
+    # positive, or the title has no /download0 (its data folder when the
+    # content cannot be written)
+    "downloadDataSize": int(download_mb),
     "gameIntent": {"permittedIntents": [{"intentType": "launchActivity"}]},
     "localizedParameters": {"defaultLanguage": "en-US", "en-US": {"titleName": name}},
     "masterVersion": "01.00",

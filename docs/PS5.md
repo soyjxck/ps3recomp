@@ -58,11 +58,29 @@ the desktop hosts in kind:
   default 1920x1080@60).
 - **Pad and sound.** `cellPad` and `cellAudio` have a console back end each;
   the PS5's are `scePad` and `sceAudioOut` (`runtime/platform/ps5/ps5_io.c`).
-- **The process.** It runs from `/app0/` (its own folder), logs to
-  `/app0/<name>.log` (standard output) and the console's kernel log (standard
-  error; a port whose own messages are on standard error sends that to the
-  file too, `ps3_console_log_stderr`), and ends by asking the shell to close
-  it (`exit()` is wrapped at link time).
+- **The process.** It runs from `/app0/`, logs to `<name>.log` in its data
+  folder (standard output) and the console's kernel log (standard error; a
+  port whose own messages are on standard error sends that to the file too,
+  `ps3_console_log_stderr`), and ends by asking the shell to close it
+  (`exit()` is wrapped at link time). The log of the run before is kept as
+  `<name>.before.log`.
+- **Two folders.** A title has a content folder it only reads
+  (`ps3_console_content_dir`: `/app0/`, its own files and whatever was put
+  beside them) and a data folder for all it writes
+  (`ps3_console_data_dir`). They are the same folder for a title run from a
+  folder under `/data/homebrew`, which the loader mounts writable. They are
+  two when `/app0` cannot be written -- a loader mounts an image read-only,
+  an installed package is read-only -- or when the content holds a file
+  named `content.image` (whatever packs an image writes it): the data
+  folder is then `/download0/`, the console's own place for a title's data,
+  which exists when `param.json` has a `downloadDataSize`
+  (`tools/ps5/link-title.sh --download-mb`, 256 by default) and is kept
+  when the title is replaced by a newer build. Outside the title it is a
+  file of the console's (`/user/download/<TITLE_ID>/download0.dat`), and a
+  folder only while the title runs
+  (`/mnt/sandbox/<TITLE_ID>_000/download0/`): that is when its log and
+  saves can be fetched. None of this has been run on a console; where
+  `/download0` lives is as other projects' documents say.
 - **Thread-locals** are emulated by the console's compiler: an access is a
   call, and each variable is an allocation of its own on each thread, so
   nothing may assume a distance between two (`ps3_indirect_call` did).

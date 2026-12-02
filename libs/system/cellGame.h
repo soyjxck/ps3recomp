@@ -144,6 +144,12 @@ void cellGame_set_title(const char* title);
 /* Set the content info path root */
 void cellGame_set_content_path(const char* path);
 
+/* A port that serves part of the content tree from another place through its
+ * path hook (ps3_vfs_title_hook) hands the hook to this module too: the
+ * game-data folders checked and made here are then the ones the title's file
+ * calls reach. Unset, host paths are used as they are. */
+void cellGame_set_host_path_hook(void (*hook)(char* path, size_t cap));
+
 /* ---------------------------------------------------------------------------
  * Functions
  * -----------------------------------------------------------------------*/

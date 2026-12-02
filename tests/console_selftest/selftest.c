@@ -161,12 +161,19 @@ static int test_files(void)
         remove(path);
     }
     free(data); free(back);
-    /* the title's folder can be listed (a console's C library may lack this) */
+    /* the title's folders can be listed (a console's C library may lack this):
+     * the data folder, written above, and the content folder, which may be
+     * another one and read-only */
     int entries = 0;
     DIR* d = opendir(ps3_console_data_dir());
     if (d) { while (readdir(d)) entries++; closedir(d); }
-    say("[files] %s lists %d entries%s", ps3_console_data_dir(), entries, d ? "" : " (opendir failed)");
-    return finish(T_FILES, ok && d != NULL && libc_names_ok());
+    say("[files] data %s lists %d entries%s", ps3_console_data_dir(), entries, d ? "" : " (opendir failed)");
+    int shipped = 0;
+    DIR* c = opendir(ps3_console_content_dir());
+    if (c) { while (readdir(c)) shipped++; closedir(c); }
+    say("[files] content %s lists %d entries%s%s", ps3_console_content_dir(), shipped, c ? "" : " (opendir failed)",
+        strcmp(ps3_console_content_dir(), ps3_console_data_dir()) ? "" : " (the same folder)");
+    return finish(T_FILES, ok && d != NULL && c != NULL && libc_names_ok());
 }
 
 /* ---- floating point ------------------------------------------------------------ */

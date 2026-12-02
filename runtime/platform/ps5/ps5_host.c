@@ -48,6 +48,7 @@
 #include <ps5platform/shm.h>
 
 #include <errno.h>
+#include <fcntl.h>
 #include <sched.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -62,7 +63,9 @@ int sceKernelUsleep(uint32_t microseconds);
 
 /* ---- the process ------------------------------------------------------------ */
 
-static int s_log_open;   /* standard output is the log file in the title's folder */
+static int s_log_open;   /* standard output is the log file in the title's data folder */
+static const char* s_data_dir;   /* ps3_console_data_dir, below */
+static const char* s_data_why;
 
 void ps3_console_init(const char* title)
 {
@@ -76,15 +79,22 @@ void ps3_console_init(const char* title)
     const int captured = ps5_klog_capture_stderr(prefix);
     /* Standard output has no reader either; a file in the title's folder
      * survives the run and can be fetched over FTP. */
-    char path[256];
+    char path[256], before[256];
     snprintf(path, sizeof path, "%s%s.log", ps3_console_data_dir(), title && *title ? title : "ps3recomp");
+    /* The run before this one keeps its log under another name: where the data
+     * folder is the console's own (/download0), it can be fetched only while
+     * the title runs, so the log of a run that crashed is read during the next. */
+    snprintf(before, sizeof before, "%s%s.before.log", ps3_console_data_dir(), title && *title ? title : "ps3recomp");
+    (void)rename(path, before);
     if (freopen(path, "w", stdout)) {
         setvbuf(stdout, NULL, _IOLBF, 0);
         chmod(path, 0666);   /* the FTP server is another process: it has to be let in */
         s_log_open = 1;
     }
-    fprintf(stderr, "starts (standard error to the kernel log: %s; standard output: %s)\n",
-            captured == 0 ? "yes" : "no", path);
+    fprintf(stderr, "starts (standard error to the kernel log: %s; standard output: %s%s)\n",
+            captured == 0 ? "yes" : "no", path, s_log_open ? "" : ", which could not be opened");
+    fprintf(stderr, "content %s, data %s: %s\n", ps3_console_content_dir(), ps3_console_data_dir(),
+            s_data_why ? s_data_why : "");
     fflush(stderr);
 }
 
@@ -101,7 +111,50 @@ void ps3_console_log_stderr(void)
     stderr = stdout;
 }
 
-const char* ps3_console_data_dir(void) { return "/app0/"; }
+/* The title's two folders (host_console.h). The content is /app0/: the
+ * title's folder under /data/homebrew as the loader mounts it, or an image of
+ * that folder, or an installed package. What the title writes goes
+ *   - into that same folder when it can be written and does not say it is an
+ *     image: a title run from a folder, whose log and saves are then where
+ *     the title was copied to;
+ *   - to /download0/, the console's own place for a title's data, when /app0
+ *     cannot be written (a loader mounts an image read-only unless told
+ *     otherwise; a package is read-only) or when the content holds a file
+ *     named content.image, which whatever made the image puts there: an image
+ *     mounted writable is replaced whole by the next build, and saves kept in
+ *     it would go with it. /download0 is there when the title's param.json
+ *     has a downloadDataSize (tools/ps5/link-title.sh writes one).
+ * Decided once, before the log is opened; ps3_console_init says which. */
+static int ps5_folder_takes_a_file(const char* folder)
+{
+    char path[96];
+    snprintf(path, sizeof path, "%s.ps3recomp-write-probe", folder);
+    const int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+    if (fd < 0) return 0;
+    close(fd);
+    unlink(path);
+    return 1;
+}
+
+const char* ps3_console_content_dir(void) { return "/app0/"; }
+
+const char* ps3_console_data_dir(void)
+{
+    if (!s_data_dir) {
+        struct stat st;   /* (access() is refused to a title for every path: stat) */
+        if (stat("/app0/content.image", &st) == 0) {
+            s_data_dir = "/download0/";
+            s_data_why = "the content is an image (content.image)";
+        } else if (ps5_folder_takes_a_file("/app0/")) {
+            s_data_dir = "/app0/";
+            s_data_why = "the title's folder can be written";
+        } else {
+            s_data_dir = "/download0/";
+            s_data_why = "the title's folder cannot be written";
+        }
+    }
+    return s_data_dir;
+}
 
 void ps3_console_exit(int code)
 {

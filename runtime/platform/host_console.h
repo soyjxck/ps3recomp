@@ -49,9 +49,24 @@ extern "C" {
  * thread, whatever the console wants said before a frame is shown. */
 void ps3_console_init(const char* title);
 
-/* The folder the title's own files are in, with a trailing slash ("/app0/"):
- * its settings, its game data, what it writes. There is no working directory
- * to fall back on. */
+/* A title's two folders, each with a trailing slash. There is no working
+ * directory to fall back on.
+ *
+ *   content   what the title was shipped with and what was put beside it
+ *             before it ran: its own files, a game's files. Read only: it
+ *             may be a package or a mounted image, and a port never writes
+ *             under it.
+ *   data      what the title writes: its settings, its log, saves, caches.
+ *             Always writable, and what a new build of the title leaves
+ *             alone.
+ *
+ * They are the same folder where a console gives a title one writable
+ * folder for everything (a PlayStation 5 title run from a folder: "/app0/"
+ * for both), and two where the content cannot be written (a PlayStation 5
+ * title in a mounted image: "/app0/" and "/download0/"; a PlayStation 4
+ * package: "/app0/" and a folder under "/data/"). A port asks for both and
+ * never assumes which case it is in. */
+const char* ps3_console_content_dir(void);
 const char* ps3_console_data_dir(void);
 
 /* Ends the title the way the console wants it ended. Does not return. */
