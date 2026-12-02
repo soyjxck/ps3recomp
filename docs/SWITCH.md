@@ -1,0 +1,139 @@
+# Nintendo Switch (homebrew)
+
+The runtime builds as part of a homebrew title for a Switch that runs
+unsigned code: an NSO with its NPDM, packed as a `.nsp`. This page is how that
+build is made and what it stands on. It is new, and what has and has not been
+run is stated where it matters: so far everything has been run in an emulator
+and nothing on a console.
+
+## What it stands on
+
+Not Nintendo's SDK.
+
+| Project | What it gives | Licence |
+| --- | --- | --- |
+| [devkitPro](https://devkitpro.org): devkitA64, libnx, newlib | the compiler, the C and C++ libraries, the system calls and services, the CMake toolchain and the packer (`nx_create_exefs`) | GCC's libraries: GPL-3.0 with the runtime library exception; libnx: ISC; newlib: BSD-style |
+| `switch-zlib` (devkitPro's package) | zlib | zlib |
+| glslang 15.1.0 with SPIRV-Tools | guest shaders are translated to SPIR-V at run time | glslang: BSD-3-Clause with MIT and Apache-2.0 parts; SPIRV-Tools: Apache-2.0 |
+| Vulkan-Headers | what the draw engine is compiled against (`vulkan_vi.h` is the console's surface extension) | Apache-2.0 OR MIT |
+| a build of Mesa's NVK for the Switch | the Vulkan driver: a static `libvulkan.a` linked into the title, which talks to the console's own GPU services | Mesa: MIT. The Switch back end depends on whose build it is: read its notices |
+
+The driver is not built by this tree: a title is linked with whichever build
+of it `PS3RECOMP_SWITCH_VULKAN_LIB` names. The one the tests below ran with
+is the `nvk-switch` release of Mesa 25.0.7 (Vulkan 1.3), whose `NOTICE.md`
+lists Mesa and its Switch back end as MIT. Its own copy of the headers lacks
+the `vk_video` folder `vulkan_core.h` includes, so the title is compiled
+against the Vulkan-Headers that `tools/switch/build-deps.sh` fetches. Newer
+community builds of the driver exist; check the licence of the
+Switch-specific files of the one you take before distributing a title that
+contains it.
+
+## How the runtime meets the console
+
+`runtime/platform/host_console.h` is the interface (see `docs/PS5.md` for the
+shared layer); `runtime/platform/switch/` is the Switch behind it.
+
+- **Memory.** A process has about 3.2 GB. Nothing is backed lazily: the heap
+  (malloc, every thread's stack, the driver's memory) is taken whole at start
+  -- a title says how much (`HEAP_MB`) -- and the rest is what the kernel maps
+  on request into the alias region, 64 GB of address space. That is this
+  host's reserve and commit (`svcMapPhysicalMemory`), in 64 KiB units. It
+  needs an installed title whose NPDM grants the call and a system resource
+  size (`npdm.json.in`); a program started through the Homebrew Menu's loader
+  has neither, and gets no guest memory.
+- **Faults.** On a console a data abort is handed back to the program
+  (`switch_fault.S`) and is delivered as a signal, so a port's
+  commit-on-fault handler would work as elsewhere. An emulator ends the
+  program instead. Until the fault path has been run on hardware the default
+  is therefore **explicit commits** (`switch_vm.h`): the runtime commits a
+  page wherever it hands memory to the guest, and the lifted code's slow
+  accessors commit a page on a first touch. `PS3_SWITCH_FAULTS=1` selects the
+  fault path. With explicit commits the texture write watch is off, and the
+  lifted code's inline span accessors are not used.
+- **Threads.** A stack is heap memory, committed whole; there are no detached
+  threads and at most 96 threads. `switch_thread.c` wraps `pthread_create`
+  and its relatives at link time: a desktop-sized stack request is cut down
+  (`PS3_SWITCH_STACK_KB`, default 512; `PS3_SWITCH_STACK_MAX_KB`, default
+  8192) and a detached thread is joined once it has ended.
+- **Display.** `VK_NN_vi_surface` on the default window, 1280x720 unless
+  `PS3_CONSOLE_MODE=<w>x<h>` says otherwise.
+- **Pad and sound.** libnx's `pad` (B is Cross, A Circle, Y Square, X
+  Triangle) and `audout` (`switch_io.c`).
+- **The process.** It runs from `sdmc:/switch/<name>/`, logs to `<name>.log`
+  there and to the kernel's debug output, and reads `<name>.env` (a
+  `KEY=VALUE` a line) as its environment, since a title is started with none.
+
+## Building
+
+On Linux (WSL works) with devkitPro's `switch-dev` group and `switch-zlib`:
+
+```sh
+export DEVKITPRO=/opt/devkitpro
+export SWITCH_DEPS=<a folder for the console builds of the headers and glslang>
+
+tools/switch/build-deps.sh       # Vulkan-Headers and glslang (with SPIRV-Tools), from pinned archives
+
+cmake -S . -B build-switch -G Ninja -DCMAKE_BUILD_TYPE=Release \
+      -DCMAKE_TOOLCHAIN_FILE=cmake/toolchains/switch.cmake \
+      -DPS3RECOMP_SWITCH_VULKAN_LIB=<the driver>/lib/libvulkan.a \
+      -DPS3RECOMP_VULKAN_INCLUDE_DIR=$SWITCH_DEPS/include
+cmake --build build-switch --target ps3recomp_runtime
+```
+
+`-DPS3RECOMP_CONSOLE_VULKAN=OFF` builds the runtime without the draw engine
+(no driver and no glslang needed): the null backend, for the tests that draw
+nothing. `PS3RECOMP_SWITCH_VULKAN_DEPS` names the libraries the driver wants
+beside it (`z` by default; a current Mesa also wants expat and zstd).
+
+Anything else built for the console has to keep the toolchain's own compiler
+flags: `-mtp=soft` among them, without which thread-local storage is read
+through a register libnx does not set (passing `CMAKE_CXX_FLAGS` to a
+dependency's build replaces them, and the first use of a `thread_local` then
+faults).
+
+A title is an executable target passed to `ps3_switch_program()`
+(`runtime/platform/switch/CMakeLists.txt`), which adds the heap size, writes
+the NPDM and packs `<target>.nsp`. An emulator loads the `.nsp` as it is. A
+console wants it installed as a title or laid out as an Atmosphere override,
+because of the memory calls above; that step has not been done here.
+
+## The test titles
+
+Each keeps its files in `sdmc:/switch/<name>/` and ends its log with
+`[switch] exit <status>`.
+
+| Target | Name | What it is |
+| --- | --- | --- |
+| `ps3recomp_boot_smoke_nsp` | `boot_smoke` | the boot smoke test: loads `smoke.elf` (the build leaves it in `smoke/`; copy it to the title's folder), runs lifted code, a guest thread, three frames on the null backend |
+| `console_selftest_nsp` | `selftest` | `tests/console_selftest`: files, float, memory, threads, sound, pad, display. `selftest.env` carries its switches; `SELFTEST_NO_FAULTS=1` where faults are not handed back |
+| `rsx_replay_nsp` | `rsx_replay` | the frame replay: a capture through the draw engine and the driver, frames written as PPM. `rsx_replay.cfg` gives the environment and the arguments, a line each: `KEY=VALUE` or `arg <text>`. `RSX_REPLAY_SHOW=1` puts the frames on the display as well; `PS3RECOMP_SPIRV_CACHE=<folder>` keeps the translated shaders for the next run |
+| `console_vkprobe_nsp` | `vkprobe` | `tests/console_vkprobe`: the image copies and shader reads the draw engine depends on, each a check with a known answer; the exit status is the number that failed |
+
+## State
+
+- The runtime library (with and without the draw engine) and the four titles
+  build with devkitA64 (GCC 16.1), libnx 4.12 and glslang 15.1.0.
+- Nothing has been run on a console. Everything below was run in the Ryujinx
+  emulator (1.3.351), with explicit commits, and says as much about the
+  emulator as about the port:
+  - the boot smoke test passes, and so does the self-test with
+    `SELFTEST_NO_FAULTS=1`: files, float, memory, 64 threads, sound, pad, and
+    the display through the driver (Vulkan 1.3, 1280x720);
+  - the replay draws captures of a game through the draw engine: geometry,
+    textures, text and blending are right, and frames reach the display
+    through the engine's swap chain. Everything that reads a depth buffer in
+    a shader is missing (shadows, soft particles), so the frames do not match
+    the desktop references;
+  - the probe says why, and passes 8 of its 26 checks there: a texel fetch
+    (`Load`) reads zero from any image where a sampler reads it right, the
+    depth aspect of a depth-stencil image is a texture format the emulator
+    does not know, and the shifts and masks of the depth pack helper become
+    an instruction (a byte permute) it does not implement. Reading back a
+    whole image the GPU wrote returns a quarter of each row; as four stripes
+    it is right, which `RSX_VK_READBACK_STRIPES=4` asks of the engine.
+- So the first things to run on a console are the self-test without
+  `SELFTEST_NO_FAULTS` and with `PS3_SWITCH_FAULTS=1` (are faults handed
+  back?), and the probe (which of those checks fail on the real GPU with
+  this driver?).
+- Not done: installing a title on a console, thread priorities and core
+  affinity (every thread runs at the default), rumble.

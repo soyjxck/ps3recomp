@@ -191,3 +191,18 @@ if(PS3RECOMP_CONSOLE_VULKAN AND ZLIB_FOUND)
         HEAP_MB 1536 MAIN_STACK 0x2000000)
     message(STATUS "  Switch:       rsx_replay_nsp")
 endif()
+
+# The driver probe (tests/console_vkprobe): the copies and shader reads the
+# draw engine depends on, each a check with a known answer. Its exit status
+# is the number that failed.
+if(PS3RECOMP_CONSOLE_VULKAN)
+    add_executable(console_vkprobe EXCLUDE_FROM_ALL "${_root}/tests/console_vkprobe/vkprobe.c")
+    target_include_directories(console_vkprobe PRIVATE
+        "${_root}/runtime/platform" "${_root}/libs/video" "${_root}/include" "${PS3RECOMP_VULKAN_INCLUDE_DIR}")
+    target_link_libraries(console_vkprobe PRIVATE ps3recomp_runtime)
+    set_target_properties(console_vkprobe PROPERTIES LINKER_LANGUAGE CXX)
+    ps3_switch_program(console_vkprobe NAME vkprobe TITLE_ID 0x0100D0D300040000
+        MAIN_SOURCE "${_root}/tests/console_vkprobe/vkprobe.c"
+        HEAP_MB 768 MAIN_STACK 0x800000)
+    message(STATUS "  Switch:       console_vkprobe_nsp")
+endif()
