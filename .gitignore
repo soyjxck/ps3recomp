@@ -13,6 +13,7 @@ Makefile
 !CMakeLists.txt
 !cmake/PS3RecompSPU.cmake
 !cmake/toolchains/*.cmake
+!tools/ps4/title/*.cmake
 
 # Compiled objects and libraries
 *.o
