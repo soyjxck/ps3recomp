@@ -1324,6 +1324,9 @@ static int eng_load_vulkan(void)
     s_vk_dll = LoadLibraryA("vulkan-1.dll");
     if (!s_vk_dll) { fprintf(stderr, "[RSX vulkan] vulkan-1.dll not found (no Vulkan driver)\n"); return -1; }
     vkGetInstanceProcAddr = (PFN_vkGetInstanceProcAddr)(void*)GetProcAddress(s_vk_dll, "vkGetInstanceProcAddr");
+#elif defined(PS3RECOMP_VULKAN_ENGINE_CONSOLE)
+    vkGetInstanceProcAddr = (PFN_vkGetInstanceProcAddr)ps3_console_vk_loader();
+    if (!vkGetInstanceProcAddr) { fprintf(stderr, "[RSX vulkan] the console has no Vulkan driver\n"); return -1; }
 #else
     s_vk_dll = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_LOCAL);
     if (!s_vk_dll) s_vk_dll = dlopen("libvulkan.so", RTLD_NOW | RTLD_LOCAL);
@@ -1370,7 +1373,7 @@ static int eng_swapchain_create(void)
     if (caps.currentExtent.width == 0xFFFFFFFFu) {
         /* The surface leaves the size to the swap chain (Wayland): the window's, in pixels. */
         int w = (int)s_win_w, h = (int)s_win_h;
-#ifndef _WIN32
+#if !defined(_WIN32) && !defined(PS3RECOMP_VULKAN_ENGINE_CONSOLE)
         if (s_hwnd) SDL_Vulkan_GetDrawableSize(s_hwnd, &w, &h);
 #endif
         if (w < (int)caps.minImageExtent.width) w = (int)caps.minImageExtent.width;
@@ -1503,6 +1506,13 @@ static int eng_init_device(void)
     const char* exts[8]; u32 next = 0;
 #ifdef _WIN32
     if (!s_headless) { exts[next++] = VK_KHR_SURFACE_EXTENSION_NAME; exts[next++] = VK_KHR_WIN32_SURFACE_EXTENSION_NAME; }
+#elif defined(PS3RECOMP_VULKAN_ENGINE_CONSOLE)
+    /* the surface extensions of the console's display */
+    if (!s_headless) {
+        const int n = ps3_console_vk_instance_extensions(exts, 6);
+        if (n < 0 || n > 6) { fprintf(stderr, "[RSX vulkan] the console's surface extensions: %d\n", n); return -1; }
+        next = (u32)n;
+    }
 #else
     /* the surface extensions SDL needs for this window (X11 or Wayland) */
     if (!s_headless) {
@@ -1563,6 +1573,11 @@ static int eng_init_device(void)
         VkWin32SurfaceCreateInfoKHR si = { VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR };
         si.hinstance = GetModuleHandle(NULL); si.hwnd = s_hwnd;
         VKCHECK(vkCreateWin32SurfaceKHR(s_inst, &si, NULL, &s_surface), "vkCreateWin32SurfaceKHR");
+#elif defined(PS3RECOMP_VULKAN_ENGINE_CONSOLE)
+        { uint64_t surface = 0;
+          const int rc = ps3_console_vk_create_surface((void*)s_inst, &surface);
+          if (rc != 0 || !surface) { fprintf(stderr, "[RSX vulkan] the console's display surface: %d\n", rc); return -1; }
+          s_surface = (VkSurfaceKHR)surface; }
 #else
         if (!SDL_Vulkan_CreateSurface(s_hwnd, s_inst, &s_surface)) {
             fprintf(stderr, "[RSX vulkan] SDL_Vulkan_CreateSurface: %s\n", SDL_GetError());
@@ -1870,6 +1885,8 @@ static void eng_release_device(void)
     rsx_hdr_display_release();
 #ifdef _WIN32
     if (s_hwnd) { DestroyWindow(s_hwnd); s_hwnd = NULL; }
+#elif defined(PS3RECOMP_VULKAN_ENGINE_CONSOLE)
+    s_hwnd = NULL;
 #else
     if (s_hwnd) { SDL_DestroyWindow(s_hwnd); s_hwnd = NULL; }
 #endif
@@ -1910,6 +1927,9 @@ int rsx_vulkan_engine_init(u32 width, u32 height, const char* title)
       const int have_ws = ws && *ws && sscanf(ws, "%ux%u", &ww, &wh) == 2 && ww >= 320 && wh >= 240 && ww <= 16384 && wh <= 16384;
       if (s_display == DISP_WINDOWED) { if (have_ws) { s_win_w = ww; s_win_h = wh; } }
       else eng_screen_size(&s_win_w, &s_win_h); }
+#ifdef PS3RECOMP_VULKAN_ENGINE_CONSOLE
+    s_display = DISP_BORDERLESS; eng_screen_size(&s_win_w, &s_win_h);   /* one display, in its mode */
+#endif
 
     rsx_draw_engine_set_backend(&s_engine_backend);
     rsx_draw_engine_set_default(1);
@@ -2067,12 +2087,17 @@ static void eng_display_reload(void)
       s_win_w = s_width; s_win_h = s_height;
       if (s_display == DISP_WINDOWED) { if (have_ws) { s_win_w = ww; s_win_h = wh; } }
       else eng_screen_size(&s_win_w, &s_win_h); }
+#ifdef PS3RECOMP_VULKAN_ENGINE_CONSOLE
+    s_display = DISP_BORDERLESS; eng_screen_size(&s_win_w, &s_win_h);
+#endif
     if (s_scale != os) eng_rescale();
     if ((u32)eng_ms_want() != s_ms_n) eng_ms_apply(eng_ms_want());
     if (s_display == od && s_win_w == ow && s_win_h == oh && s_vsync == ov && !hdr_new) return;
     vkDeviceWaitIdle(s_dev);
     if (s_display != od || s_win_w != ow || s_win_h != oh) {
-#ifndef _WIN32
+#if defined(PS3RECOMP_VULKAN_ENGINE_CONSOLE)
+        /* nothing to move or resize */
+#elif !defined(_WIN32)
         if (s_display == DISP_WINDOWED) {
             SDL_SetWindowFullscreen(s_hwnd, 0);
             SDL_SetWindowResizable(s_hwnd, SDL_TRUE);
@@ -2135,6 +2160,10 @@ int rsx_vulkan_engine_pump_messages(void)
         TranslateMessage(&msg);
         DispatchMessageA(&msg);
     }
+#elif defined(PS3RECOMP_VULKAN_ENGINE_CONSOLE)
+    { static int shown;
+      if (!shown) { shown = 1; ps3_console_first_frame(); } }
+    if (ps3_console_pump()) s_window_closed = 1;
 #else
     SDL_Event e;
     while (SDL_PollEvent(&e)) eng_sdl_event(&e);

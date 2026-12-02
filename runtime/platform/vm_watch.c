@@ -149,6 +149,26 @@ void vm_watch_stats(uint64_t* faults, uint64_t* pages_protected)
 #include <sys/mman.h>
 #include <time.h>
 #include <unistd.h>
+#include "host_console.h"
+
+/* A page's protection and the page size. On a console the guest's memory is
+ * the shim's (console_vm.c): VirtualProtect keeps its record of each page in
+ * step, which the arena's commit-on-fault handler reads. */
+#ifdef PS3RECOMP_HOST_CONSOLE
+#include "win32_compat.h"
+static int wp_set(uint8_t* a, size_t n, int writable)
+{
+    DWORD old;
+    return VirtualProtect(a, n, writable ? PAGE_READWRITE : PAGE_READONLY, &old) ? 0 : -1;
+}
+static long wp_page_size(void) { return (long)ps3_console_page_size(); }
+#else
+static int wp_set(uint8_t* a, size_t n, int writable)
+{
+    return mprotect(a, n, writable ? PROT_READ | PROT_WRITE : PROT_READ);
+}
+static long wp_page_size(void) { return sysconf(_SC_PAGESIZE); }
+#endif
 
 /* The same watch on the host's own pages: 4 KiB on x86-64, 16 KiB on Apple
  * silicon -- coarser there, so a texture sharing a page with data written
@@ -181,7 +201,7 @@ static uint32_t wp_now_ms(void)
 void vm_watch_init(uint8_t* base, uint64_t size)
 {
     if (!base || !size) return;
-    const long pg = sysconf(_SC_PAGESIZE);
+    const long pg = wp_page_size();
     unsigned sh = 0;
     while (sh < 30 && (1L << sh) < pg) sh++;
     if ((1L << sh) != pg || ((uintptr_t)base & (uintptr_t)(pg - 1))) return;   /* base must be page aligned */
@@ -201,10 +221,15 @@ static int wp_protect_run(uint32_t p0, uint32_t p1)   /* pages [p0, p1] */
 {
     const uint64_t off = (uint64_t)p0 << s_shift, n = (uint64_t)(p1 - p0 + 1) << s_shift;
     if (off + n > s_size) return 0;                    /* past what is mapped */
+#ifdef PS3RECOMP_HOST_CONSOLE
+    /* Committed on first touch there, as on Windows: a reserved page cannot
+     * be protected, so commit the run first (only the run: see above). */
+    if (!vm_commit_reserved(s_base + off, n)) return 0;
+#endif
     /* Marked before the protection takes effect: a write that faults the
      * instant it does must find the page marked. */
     for (uint32_t p = p0; p <= p1; p++) s_prot[p] = 1;
-    if (mprotect(s_base + off, (size_t)n, PROT_READ) != 0) {
+    if (wp_set(s_base + off, (size_t)n, 0) != 0) {
         for (uint32_t p = p0; p <= p1; p++) s_prot[p] = 0;
         return 0;
     }
@@ -240,7 +265,7 @@ uint64_t vm_watch_arm(uint32_t ea, uint32_t len, uint32_t* unwatched)
 
 static void wp_open(uint32_t p, uint32_t now)
 {
-    mprotect(s_base + ((uint64_t)p << s_shift), (size_t)1 << s_shift, PROT_READ | PROT_WRITE);
+    wp_set(s_base + ((uint64_t)p << s_shift), (size_t)1 << s_shift, 1);
     s_quar[p] = now;          /* before the flag drops: a racing fault sees a written page */
     s_prot[p] = 0;
     __atomic_add_fetch(&s_gen[p], 1u, __ATOMIC_RELEASE);
@@ -274,7 +299,7 @@ int vm_watch_fault(uintptr_t addr, int is_write)
      * open) and let the store re-run. A page the watch never touched is not
      * ours -- a real fault, for whoever comes next. */
     if (s_quar[p]) {
-        mprotect(s_base + ((uint64_t)p << s_shift), (size_t)1 << s_shift, PROT_READ | PROT_WRITE);
+        wp_set(s_base + ((uint64_t)p << s_shift), (size_t)1 << s_shift, 1);
         return 1;
     }
     return 0;
@@ -286,7 +311,28 @@ void vm_watch_stats(uint64_t* faults, uint64_t* pages_protected)
     if (pages_protected) *pages_protected = s_protected;
 }
 
+#ifdef PS3RECOMP_HOST_CONSOLE
+/* As on Windows: commit what is still reserved, and only that (a commit over
+ * a committed page would reset a protection the watch set). */
+int vm_commit_reserved(void* p, uint64_t n)
+{
+    uint8_t* a = (uint8_t*)p;
+    uint8_t* const end = a + n;
+    while (a < end) {
+        MEMORY_BASIC_INFORMATION mi;
+        if (!VirtualQuery(a, &mi, sizeof mi)) return 0;
+        uint8_t* r_end = (uint8_t*)mi.BaseAddress + mi.RegionSize;
+        if (r_end > end) r_end = end;
+        if (mi.State == MEM_FREE) return 0;
+        if (mi.State == MEM_RESERVE &&
+            !VirtualAlloc(a, (SIZE_T)(r_end - a), MEM_COMMIT, PAGE_READWRITE)) return 0;
+        a = r_end;
+    }
+    return 1;
+}
+#else
 /* POSIX guest memory is mapped read-write up front; nothing to commit. */
 int vm_commit_reserved(void* p, uint64_t n) { (void)p; (void)n; return 1; }
+#endif
 
 #endif

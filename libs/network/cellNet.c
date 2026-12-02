@@ -16,6 +16,8 @@
 #include <ws2tcpip.h>
 #pragma comment(lib, "ws2_32.lib")
 #else
+#include <sys/socket.h>   /* not implied by <netdb.h> on the BSDs */
+#include <netinet/in.h>
 #include <netdb.h>
 #include <arpa/inet.h>
 #endif

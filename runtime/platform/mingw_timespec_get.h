@@ -35,5 +35,14 @@ static inline int ps3_timespec_get(struct timespec* ts, int base)
     return base;
 }
 #define timespec_get ps3_timespec_get
+#elif !defined(_WIN32) && !defined(TIME_UTC)
+/* A C library with no C11 timespec_get at all (a console's): the realtime
+ * clock is the one it reads. */
+#define TIME_UTC 1
+static inline int ps3_timespec_get(struct timespec* ts, int base)
+{
+    return clock_gettime(CLOCK_REALTIME, ts) == 0 ? base : 0;
+}
+#define timespec_get ps3_timespec_get
 #endif
 #endif

@@ -61,7 +61,7 @@
  * part, whole), RSX_SNAPSHOT_CHANNEL_STATS=1 (copies and reuses a submit),
  * RSX_SNAPSHOT_FIND=<folder> (the particle pipelines, their programs' text).
  */
-#if (defined(_WIN32) || defined(__linux__)) && defined(PS3RECOMP_HAVE_VULKAN)
+#if (defined(_WIN32) || defined(__linux__) || defined(PS3RECOMP_VULKAN_ENGINE_CONSOLE)) && defined(PS3RECOMP_HAVE_VULKAN)
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -75,6 +75,21 @@
 #define VK_USE_PLATFORM_WIN32_KHR
 #include <vulkan/vulkan.h>
 #include <io.h>
+#elif defined(PS3RECOMP_VULKAN_ENGINE_CONSOLE)
+/* A games console (runtime/platform/host_console.h): no window but one
+ * display in a mode, a driver that is linked in or loaded by the platform,
+ * no keyboard and no mouse. The platform makes the surface; the rest of the
+ * engine is the same. */
+#include "win32_compat.h"
+#include "host_console.h"
+#define VK_NO_PROTOTYPES
+#include <vulkan/vulkan.h>
+#include <strings.h>
+#include <unistd.h>
+#define _stricmp strcasecmp
+#define _access access
+#define _strdup strdup
+#define _aligned_free free
 #else
 /* Linux: the window is SDL2's (SDL_Vulkan_CreateSurface picks X11 or
  * Wayland), libvulkan.so.1 is opened at run time as vulkan-1.dll is on
@@ -97,6 +112,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include "../../runtime/platform/mingw_timespec_get.h"   /* timespec_get where the C library has none */
 
 #include "rsx_draw_engine.h"
 #include "rsx_vp_decompiler.h"   /* the point-size blocks of a vertex program's text */
@@ -335,6 +351,8 @@ static EngDisplayMode s_display = DISP_WINDOWED;
 static int s_active, s_headless, s_ready, s_vsync = 1;
 #ifdef _WIN32
 static HWND s_hwnd; static int s_window_closed;
+#elif defined(PS3RECOMP_VULKAN_ENGINE_CONSOLE)
+static void* s_hwnd; static int s_window_closed;         /* no window: non-null once the display is taken */
 #else
 static SDL_Window* s_hwnd; static int s_window_closed;   /* the SDL window off Windows; the name kept */
 #endif
@@ -1207,6 +1225,27 @@ static void eng_screen_size(u32* w, u32* h)
     *w = (u32)(s_mon_rect.right - s_mon_rect.left);
     *h = (u32)(s_mon_rect.bottom - s_mon_rect.top);
 }
+#elif defined(PS3RECOMP_VULKAN_ENGINE_CONSOLE)   /* a console: the display, no window */
+
+static void eng_screen_size(u32* w, u32* h)
+{
+    uint32_t dw = 0, dh = 0;
+    ps3_console_display_size(&dw, &dh);
+    *w = dw ? dw : 1920; *h = dh ? dh : 1080;
+}
+
+static void* eng_create_window(u32 width, u32 height, const char* title)
+{
+    (void)width; (void)height; (void)title;
+    return (void*)(uintptr_t)1;
+}
+
+/* rsx_vulkan_engine.h: no keyboard and no mouse (rsx_host_mouse.c has the
+ * mouse's stand-ins); the title always has the display. */
+int rsx_vulkan_engine_key_down(unsigned scancode) { (void)scancode; return 0; }
+int rsx_vulkan_engine_mouse_button_down(unsigned button) { (void)button; return 0; }
+int rsx_vulkan_engine_window_focused(void) { return 1; }
+
 #else   /* Linux: an SDL2 window */
 
 /* What the window was sent, for the port's keyboard and mouse

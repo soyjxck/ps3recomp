@@ -37,15 +37,26 @@ extern uint32_t sys_event_queue_create_direct(uint64_t key, int32_t size);
  * Backend selection
  * -----------------------------------------------------------------------*/
 
+#include "../../runtime/platform/host_console.h"
+
+/* A console plays through its own sound service (AUDIO_BACKEND_CONSOLE, the
+ * functions of host_console.h) unless its build asks for SDL2. */
 #if defined(PS3RECOMP_AUDIO_USE_SDL2)
   #define AUDIO_BACKEND_SDL2    1
   #define AUDIO_BACKEND_WASAPI  0
+  #define AUDIO_BACKEND_CONSOLE 0
+#elif defined(PS3RECOMP_HOST_CONSOLE)
+  #define AUDIO_BACKEND_SDL2    0
+  #define AUDIO_BACKEND_WASAPI  0
+  #define AUDIO_BACKEND_CONSOLE 1
 #elif defined(_WIN32)
   #define AUDIO_BACKEND_SDL2    0
   #define AUDIO_BACKEND_WASAPI  1
+  #define AUDIO_BACKEND_CONSOLE 0
 #else
   #define AUDIO_BACKEND_SDL2    1
   #define AUDIO_BACKEND_WASAPI  0
+  #define AUDIO_BACKEND_CONSOLE 0
 #endif
 
 #if AUDIO_BACKEND_WASAPI
@@ -254,6 +265,45 @@ static u32 audio_backend_queued_samples(void)
 }
 
 #endif /* AUDIO_BACKEND_SDL2 */
+
+#if AUDIO_BACKEND_CONSOLE
+
+/* The console's output takes the samples and plays them from a thread of its
+ * own (host_console.h); what is counted here is what it has not played yet. */
+static int s_console_audio;
+
+static int audio_backend_init(void)
+{
+    s_console_audio = ps3_console_audio_open() == 0;
+    if (!s_console_audio) printf("[cellAudio] the console's audio output did not open\n");
+    return s_console_audio ? 0 : -1;
+}
+
+static void audio_backend_shutdown(void)
+{
+    if (s_console_audio) { ps3_console_audio_close(); s_console_audio = 0; }
+}
+
+static void audio_backend_submit(const float* stereo_samples, u32 num_samples)
+{
+    if (s_console_audio) ps3_console_audio_submit(stereo_samples, num_samples);
+}
+
+/* Keep about four blocks ahead of the device, as with SDL. */
+static int audio_backend_room(void)
+{
+    if (!s_console_audio) return -1;
+    return ps3_console_audio_queued() < CELL_AUDIO_BLOCK_SAMPLES * 4 ? CELL_AUDIO_BLOCK_SAMPLES : 0;
+}
+
+static void audio_backend_wait(void) { usleep(1000); }
+
+static u32 audio_backend_queued_samples(void)
+{
+    return s_console_audio ? ps3_console_audio_queued() : 0;
+}
+
+#endif /* AUDIO_BACKEND_CONSOLE */
 
 #if AUDIO_BACKEND_WASAPI
 
@@ -886,7 +936,7 @@ static void* audio_mix_thread_func(void* arg)
             }
             if (dec.action == AUDIO_PACE_ACTION_SKIP) continue;   /* the queue is at HI */
             if (has_device && queued_blocks == 0 && blocks > (unsigned long long)target) dry++;
-        } else if (s_sdl_audio_dev) {
+        } else if (audio_backend_room() >= 0) {   /* a device is open */
             const u32 queued = audio_backend_queued_samples();
             if (queued >= (u32)target * CELL_AUDIO_BLOCK_SAMPLES) { usleep(1000); continue; }
             if (queued == 0 && blocks > (unsigned long long)target) dry++;

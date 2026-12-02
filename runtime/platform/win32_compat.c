@@ -35,6 +35,7 @@
 #endif
 
 #include "win32_compat.h"
+#include "host_console.h"
 #include "../memory/vm_watch_hooks.h"
 
 #include <dlfcn.h>
@@ -57,6 +58,11 @@
 #else
 #  include <semaphore.h>
 #  include <ucontext.h>
+#  if defined(__PROSPERO__)
+/* Refuses an SDK whose ucontext_t is not laid out as the console's kernel
+ * fills it: a handler would read its registers from the wrong place. */
+#    include <ps5platform/context.h>
+#  endif
 #endif
 
 /* The signal that parks a thread for SuspendThread on Linux. SIGRTMIN and the
@@ -64,6 +70,9 @@
  * compile-time constant there, so this is only ever evaluated at run time. */
 #if defined(__linux__)
 #  define PS3_SUSPEND_SIGNAL (SIGRTMIN + 4)
+#elif !defined(__APPLE__)
+/* The BSDs and the consoles built on them: no real-time signals to spare. */
+#  define PS3_SUSPEND_SIGNAL SIGUSR2
 #endif
 
 /* ---------------------------------------------------------------------------
@@ -504,6 +513,9 @@ static void* thread_trampoline(void* p)
 
     if (prio != THREAD_PRIORITY_NORMAL) apply_priority(pthread_self(), t->tid, prio, 1);
     if (aff) apply_affinity(pthread_self(), aff);
+#ifdef PS3RECOMP_HOST_CONSOLE
+    ps3_console_thread_enter();   /* the floating-point state lifted code expects */
+#endif
 
     DWORD rc = t->fn ? t->fn(t->arg) : (DWORD)t->fn_crt(t->arg);
     t_current_thread = NULL;
@@ -561,7 +573,12 @@ static size_t host_stack_overhead(void)
 
 size_t ps3_host_thread_stack_size(size_t usable)
 {
+#ifdef PS3RECOMP_HOST_CONSOLE
+    /* A console's stacks are memory it has to find at once: it decides. */
+    return ps3_console_thread_stack(usable);
+#else
     return usable ? usable + host_stack_overhead() : 0;
+#endif
 }
 
 static HANDLE create_thread(SIZE_T stack, PS3_THREAD_FN fn, unsigned (*fn_crt)(void*),
@@ -784,6 +801,20 @@ static void ctx_from_uc(CONTEXT* c, const ucontext_t* uc)
     c->Sp   = uc->uc_mcontext.sp;
     c->Pc   = uc->uc_mcontext.pc;
     c->Cpsr = (DWORD)uc->uc_mcontext.pstate;
+#elif defined(__FreeBSD__) && defined(__x86_64__)
+    /* FreeBSD's machine context, and the consoles built on it (whose SDKs
+     * place it where their kernels do: see the include at the top). */
+    const mcontext_t* m = &uc->uc_mcontext;
+    c->Rax = (ULONGLONG)m->mc_rax; c->Rbx = (ULONGLONG)m->mc_rbx;
+    c->Rcx = (ULONGLONG)m->mc_rcx; c->Rdx = (ULONGLONG)m->mc_rdx;
+    c->Rsi = (ULONGLONG)m->mc_rsi; c->Rdi = (ULONGLONG)m->mc_rdi;
+    c->R8  = (ULONGLONG)m->mc_r8;  c->R9  = (ULONGLONG)m->mc_r9;
+    c->R10 = (ULONGLONG)m->mc_r10; c->R11 = (ULONGLONG)m->mc_r11;
+    c->R12 = (ULONGLONG)m->mc_r12; c->R13 = (ULONGLONG)m->mc_r13;
+    c->R14 = (ULONGLONG)m->mc_r14; c->R15 = (ULONGLONG)m->mc_r15;
+    c->Rip = (ULONGLONG)m->mc_rip; c->Rsp = (ULONGLONG)m->mc_rsp;
+    c->Rbp = (ULONGLONG)m->mc_rbp;
+    c->EFlags = (DWORD)m->mc_rflags;
 #else
     (void)uc;
     c->ContextFlags = 0;
@@ -818,6 +849,19 @@ static void ctx_to_uc(ucontext_t* uc, const CONTEXT* c, int all)
     uc->uc_mcontext.regs[29] = c->Fp;
     uc->uc_mcontext.regs[30] = c->Lr;
     uc->uc_mcontext.pstate   = c->Cpsr;
+#elif defined(__FreeBSD__) && defined(__x86_64__)
+    mcontext_t* m = &uc->uc_mcontext;
+    m->mc_rip = (__typeof__(m->mc_rip))c->Rip; m->mc_rsp = (__typeof__(m->mc_rsp))c->Rsp;
+    if (!all) return;
+    m->mc_rax = (__typeof__(m->mc_rax))c->Rax; m->mc_rbx = (__typeof__(m->mc_rbx))c->Rbx;
+    m->mc_rcx = (__typeof__(m->mc_rcx))c->Rcx; m->mc_rdx = (__typeof__(m->mc_rdx))c->Rdx;
+    m->mc_rsi = (__typeof__(m->mc_rsi))c->Rsi; m->mc_rdi = (__typeof__(m->mc_rdi))c->Rdi;
+    m->mc_r8  = (__typeof__(m->mc_r8))c->R8;   m->mc_r9  = (__typeof__(m->mc_r9))c->R9;
+    m->mc_r10 = (__typeof__(m->mc_r10))c->R10; m->mc_r11 = (__typeof__(m->mc_r11))c->R11;
+    m->mc_r12 = (__typeof__(m->mc_r12))c->R12; m->mc_r13 = (__typeof__(m->mc_r13))c->R13;
+    m->mc_r14 = (__typeof__(m->mc_r14))c->R14; m->mc_r15 = (__typeof__(m->mc_r15))c->R15;
+    m->mc_rbp = (__typeof__(m->mc_rbp))c->Rbp;
+    m->mc_rflags = (__typeof__(m->mc_rflags))c->EFlags;
 #else
     (void)uc; (void)c; (void)all;
 #endif
@@ -1451,6 +1495,7 @@ void WakeByAddressSingle(PVOID address) { WakeByAddressAll(address); }   /* see 
 /* ---------------------------------------------------------------------------
  * Virtual memory
  * -----------------------------------------------------------------------*/
+#ifndef PS3RECOMP_HOST_CONSOLE   /* a console's are in console_vm.c: reserving and committing are two things there */
 #define VA_REGIONS 512
 static struct { void* base; size_t size; DWORD protect; } s_regions[VA_REGIONS];
 
@@ -1738,6 +1783,7 @@ BOOL IsBadCodePtr(LPCVOID p)
     if (!p) return TRUE;
     return range_has_access((uintptr_t)p, 1, PS3_PAGE_READABLE) ? FALSE : TRUE;
 }
+#endif /* !PS3RECOMP_HOST_CONSOLE */
 
 /* ---------------------------------------------------------------------------
  * Vectored exception handlers over sigaction
@@ -1877,6 +1923,8 @@ static int fault_is_write(const ucontext_t* uc)
     return (uc->uc_mcontext->__es.__err & 2u) != 0;
 #elif defined(__linux__) && defined(__x86_64__)
     return ((unsigned long long)uc->uc_mcontext.gregs[REG_ERR] & 2ull) != 0;
+#elif defined(__FreeBSD__) && defined(__x86_64__)
+    return ((unsigned long long)uc->uc_mcontext.mc_err & 2ull) != 0;
 #else
     (void)uc;
     return 0;

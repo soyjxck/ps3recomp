@@ -42,6 +42,22 @@ static void spu_workload_report_miss(const char* path, uint64_t fp, uint32_t siz
 
 #include "../platform/mingw_timespec_get.h"   /* timespec_get on msvcrt MinGW (after windows.h) */
 
+#if !defined(_WIN32) && !defined(__APPLE__)
+/* The calling thread's attributes, for its stack bounds: glibc's spelling,
+ * and the BSDs' (FreeBSD and the consoles built on it). */
+#if defined(__FreeBSD__)
+#include <pthread_np.h>
+static int spu_thread_attr(pthread_attr_t* a)
+{
+    if (pthread_attr_init(a) != 0) return -1;
+    if (pthread_attr_get_np(pthread_self(), a) != 0) { pthread_attr_destroy(a); return -1; }
+    return 0;
+}
+#else
+static int spu_thread_attr(pthread_attr_t* a) { return pthread_getattr_np(pthread_self(), a); }
+#endif
+#endif
+
 /* Set by the MFC DMA engine (spu_dma.h) when the cri task (image 22) issues a
  * real video-payload GET (>256B from a non-context EA) = it actually decoded,
  * as opposed to the 64-byte context handshake DMAs. The dispatcher's
@@ -1419,7 +1435,7 @@ static void* spu_async_thread(void* p)
       lo = hi - pthread_get_stacksize_np(self);
 #else
       pthread_attr_t a; void* base; size_t size;
-      if (pthread_getattr_np(pthread_self(), &a) == 0) {
+      if (spu_thread_attr(&a) == 0) {
           if (pthread_attr_getstack(&a, &base, &size) == 0) {
               lo = (uintptr_t)base; hi = lo + size;
           }
@@ -1564,7 +1580,7 @@ static void spu_forget_own_stack(void)
     lo = hi - pthread_get_stacksize_np(self);
 #else
     pthread_attr_t a; void* base; size_t size;
-    if (pthread_getattr_np(pthread_self(), &a) == 0) {
+    if (spu_thread_attr(&a) == 0) {
         if (pthread_attr_getstack(&a, &base, &size) == 0) { lo = (uintptr_t)base; hi = lo + size; }
         pthread_attr_destroy(&a);
     }

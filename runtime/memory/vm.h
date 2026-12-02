@@ -142,6 +142,10 @@ static inline uint32_t vm_host_page_size(void)
  * -----------------------------------------------------------------------*/
 extern uint8_t* vm_base;
 
+#if !defined(_WIN32) && !defined(MAP_NORESERVE)
+#define MAP_NORESERVE 0   /* the BSDs: an anonymous mapping reserves nothing to begin with */
+#endif
+
 #ifndef _WIN32
 /* mprotect over the host pages covering [addr, addr+size). */
 static inline int vm__mprotect_pages(uint32_t addr, uint32_t size, int prot)

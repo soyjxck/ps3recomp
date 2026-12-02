@@ -21,6 +21,16 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 # ---------------------------------------------------------------------------
 option(PS3RECOMP_BUILD_TESTS "Build unit tests" OFF)
 
+# A games console as the host (runtime/platform/host_console.h): memory that is
+# reserved and committed by hand, one display instead of a window, the
+# console's own pad and sound. "ps5" is a homebrew title built with the PS5
+# payload SDK (cmake/toolchains/ps5.cmake sets it); empty is a desktop.
+set(PS3RECOMP_CONSOLE "" CACHE STRING "Build for a games console: ps5, or empty for a desktop")
+set_property(CACHE PS3RECOMP_CONSOLE PROPERTY STRINGS "" ps5)
+if(PS3RECOMP_CONSOLE AND NOT PS3RECOMP_CONSOLE STREQUAL "ps5")
+    message(FATAL_ERROR "Unknown PS3RECOMP_CONSOLE: ${PS3RECOMP_CONSOLE} (expected ps5)")
+endif()
+
 # cellFiber switches host contexts with Windows fibers on Windows and the
 # ucontext routines everywhere else. Apple arm64 has a third, opt-in option: a
 # hand-written register switch that skips swapcontext's signal-mask work, and
@@ -214,7 +224,12 @@ option(PS3RECOMP_PAD_SDL2 "Windows: read controllers through SDL2 instead of XIn
 if(WIN32 AND PS3RECOMP_PAD_SDL2)
     target_compile_definitions(ps3recomp_runtime PRIVATE PS3RECOMP_PAD_USE_SDL2)
 endif()
-if(NOT WIN32 OR PS3RECOMP_PAD_SDL2)
+if(PS3RECOMP_CONSOLE)
+    # The console's own services (PAD_BACKEND_CONSOLE, AUDIO_BACKEND_CONSOLE):
+    # no SDL2. PUBLIC: a port selects its console paths on it.
+    target_compile_definitions(ps3recomp_runtime PUBLIC PS3RECOMP_HOST_CONSOLE=1)
+    message(STATUS "  Console:      ${PS3RECOMP_CONSOLE} (pad, sound and memory through runtime/platform/${PS3RECOMP_CONSOLE})")
+elseif(NOT WIN32 OR PS3RECOMP_PAD_SDL2)
     find_package(SDL2 QUIET)
     if(SDL2_FOUND)
         if(TARGET SDL2::SDL2)
@@ -251,7 +266,7 @@ if(NOT WIN32 OR PS3RECOMP_PAD_SDL2)
     endif()
 endif()
 
-if(NOT WIN32)
+if(NOT WIN32 AND NOT PS3RECOMP_CONSOLE)   # a console title's link recipe brings its threads
     find_package(Threads REQUIRED)
     target_link_libraries(ps3recomp_runtime PRIVATE Threads::Threads)
 endif()
@@ -497,6 +512,42 @@ if(PS3RECOMP_RSX_VULKAN)
     else()
         message(STATUS "  Vulkan:       glslang not found; guest programs unavailable")
     endif()
+endif()
+
+# The draw engine over Vulkan on a console (rsx_vulkan_engine.c with
+# PS3RECOMP_VULKAN_ENGINE_CONSOLE): the driver is the console's, linked into
+# the title or loaded by the platform, and the platform makes the surface
+# (runtime/platform/<console>/). Guest shaders are translated on the console
+# as everywhere else, so glslang built for it is required: pass its prefix in
+# CMAKE_FIND_ROOT_PATH (or glslang_DIR), and the directory of the Vulkan
+# headers the driver was built with in PS3RECOMP_VULKAN_INCLUDE_DIR.
+if(PS3RECOMP_CONSOLE)
+    if(NOT PS3RECOMP_VULKAN_INCLUDE_DIR OR NOT EXISTS "${PS3RECOMP_VULKAN_INCLUDE_DIR}/vulkan/vulkan.h")
+        message(FATAL_ERROR "PS3RECOMP_VULKAN_INCLUDE_DIR must name the directory holding "
+            "vulkan/vulkan.h of the console's Vulkan driver")
+    endif()
+    if(NOT (glslang_FOUND AND TARGET glslang::glslang AND TARGET glslang::SPIRV))
+        message(FATAL_ERROR "glslang built for the console was not found (the Vulkan engine "
+            "translates guest shaders with it): add its prefix to CMAKE_FIND_ROOT_PATH")
+    endif()
+    set_source_files_properties(
+        "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/rsx_shader_spirv.cpp"
+        PROPERTIES COMPILE_DEFINITIONS PS3RECOMP_HAVE_GLSLANG_SPIRV=1)
+    target_link_libraries(ps3recomp_runtime PRIVATE glslang::glslang glslang::SPIRV)
+    if(TARGET glslang::glslang-default-resource-limits)
+        target_link_libraries(ps3recomp_runtime PRIVATE glslang::glslang-default-resource-limits)
+    endif()
+    set(PS3RECOMP_SPIRV_TRANSLATION ON)
+    file(GLOB _console_video "runtime/platform/${PS3RECOMP_CONSOLE}/*_display.c")
+    foreach(_src IN LISTS _console_video ITEMS "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/rsx_vulkan_engine.c")
+        set_property(SOURCE "${_src}" APPEND PROPERTY COMPILE_DEFINITIONS PS3RECOMP_HAVE_VULKAN=1)
+        set_property(SOURCE "${_src}" APPEND PROPERTY INCLUDE_DIRECTORIES
+            "${CMAKE_CURRENT_SOURCE_DIR}/runtime/platform" "${PS3RECOMP_VULKAN_INCLUDE_DIR}")
+    endforeach()
+    # PUBLIC: a port selects its renderer on it
+    target_compile_definitions(ps3recomp_runtime PUBLIC PS3RECOMP_VULKAN_ENGINE_CONSOLE=1)
+    message(STATUS "  Vulkan:       draw engine (rsx_vulkan_engine.c) on the console's display, "
+                   "glslang ${glslang_VERSION}, headers in ${PS3RECOMP_VULKAN_INCLUDE_DIR}")
 endif()
 
 # ---------------------------------------------------------------------------
@@ -852,7 +903,8 @@ endif()
 # run. Builds on any POSIX host: it picks Metal on Apple and the null backend's
 # headless software path everywhere else, so Linux -- which has no real backend
 # yet -- can still run the whole guest command stream end to end in CI.
-if(UNIX)
+# Not for a console: a program there is linked and packaged by its own recipe.
+if(UNIX AND NOT PS3RECOMP_CONSOLE)
     add_executable(ps3recomp_host
         runtime/host/host_posix.c
         runtime/host/host_stubs.c
@@ -1109,7 +1161,7 @@ endif()
 #
 # The HLE NID table is generated exactly as a port generates it, so the smoke
 # title's firmware imports resolve through the same bridge a game's do.
-if(UNIX)
+if(UNIX AND NOT PS3RECOMP_CONSOLE)
     find_package(Python3 COMPONENTS Interpreter QUIET)
     if(NOT Python3_Interpreter_FOUND)
         message(STATUS "  Boot smoke:   no python3; ps3recomp_boot_smoke not built")

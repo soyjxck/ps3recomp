@@ -41,15 +41,26 @@ static double pad_clock(unsigned long long t0_ms)
  * Backend selection
  * -----------------------------------------------------------------------*/
 
+#include "../../runtime/platform/host_console.h"
+
+/* A console reads its own pad service (PAD_BACKEND_CONSOLE, the functions of
+ * host_console.h) unless its build asks for SDL2. */
 #if defined(PS3RECOMP_PAD_USE_SDL2)
   #define PAD_BACKEND_SDL2  1
   #define PAD_BACKEND_XINPUT 0
+  #define PAD_BACKEND_CONSOLE 0
+#elif defined(PS3RECOMP_HOST_CONSOLE)
+  #define PAD_BACKEND_SDL2  0
+  #define PAD_BACKEND_XINPUT 0
+  #define PAD_BACKEND_CONSOLE 1
 #elif defined(_WIN32)
   #define PAD_BACKEND_SDL2  0
   #define PAD_BACKEND_XINPUT 1
+  #define PAD_BACKEND_CONSOLE 0
 #else
   #define PAD_BACKEND_SDL2  1
   #define PAD_BACKEND_XINPUT 0
+  #define PAD_BACKEND_CONSOLE 0
 #endif
 
 #if PAD_BACKEND_XINPUT
@@ -303,7 +314,10 @@ static int pad_key_down(int key)
 #define PADKEY_TAB SDL_SCANCODE_TAB
 #endif
 
-#if !PAD_KEYBOARD_METAL
+#if PAD_BACKEND_CONSOLE
+/* A console has no keyboard to fall back on. */
+static void pad_poll_keyboard(void) { }
+#elif !PAD_KEYBOARD_METAL
 static void pad_poll_keyboard(void)
 {
     static int off = -1;
@@ -351,6 +365,58 @@ static void pad_poll_keyboard(void)
           fflush(stdout); } }
 }
 #endif /* !PAD_KEYBOARD_METAL */
+
+/* ---------------------------------------------------------------------------
+ * Console backend: the console's own pad service (host_console.h)
+ * -----------------------------------------------------------------------*/
+
+#if PAD_BACKEND_CONSOLE
+
+static void pad_poll_console(void)
+{
+    for (int i = 0; i < PAD_MAX_HOST_PORTS; i++) {
+        PadHostState* hs = &s_host_state[i];
+        ps3_console_pad pad;
+        memset(&pad, 0, sizeof pad);
+        if (!ps3_console_pad_read(i, &pad) || !pad.connected) {
+            pad_host_release(hs);
+            s_host_kind[i] = CELL_PAD_HOST_NONE;
+            continue;
+        }
+        const u16 btns = pad.buttons;
+        hs->connected  = 1;
+        hs->buttons    = btns;
+        hs->analog_lx  = pad.lx; hs->analog_ly = pad.ly;
+        hs->analog_rx  = pad.rx; hs->analog_ry = pad.ry;
+        hs->trigger_l2 = pad.l2; hs->trigger_r2 = pad.r2;
+        /* Pressure: the console's buttons are digital, so 0 or 255 */
+        hs->press_up       = (btns & CELL_PAD_CTRL_UP)       ? 255 : 0;
+        hs->press_down     = (btns & CELL_PAD_CTRL_DOWN)     ? 255 : 0;
+        hs->press_left     = (btns & CELL_PAD_CTRL_LEFT)     ? 255 : 0;
+        hs->press_right    = (btns & CELL_PAD_CTRL_RIGHT)    ? 255 : 0;
+        hs->press_triangle = (btns & CELL_PAD_CTRL_TRIANGLE) ? 255 : 0;
+        hs->press_circle   = (btns & CELL_PAD_CTRL_CIRCLE)   ? 255 : 0;
+        hs->press_cross    = (btns & CELL_PAD_CTRL_CROSS)    ? 255 : 0;
+        hs->press_square   = (btns & CELL_PAD_CTRL_SQUARE)   ? 255 : 0;
+        hs->press_l1       = (btns & CELL_PAD_CTRL_L1)       ? 255 : 0;
+        hs->press_r1       = (btns & CELL_PAD_CTRL_R1)       ? 255 : 0;
+        s_host_kind[i] = pad.kind;
+    }
+}
+
+static void pad_init_backend(void)
+{
+    for (int i = 0; i < PAD_MAX_HOST_PORTS; i++) pad_host_release(&s_host_state[i]);
+    memset(s_rumble, 0, sizeof s_rumble);
+}
+
+static void pad_shutdown_backend(void)
+{
+    for (int i = 0; i < PAD_MAX_HOST_PORTS; i++) ps3_console_pad_rumble(i, 0, 0);
+    memset(s_rumble, 0, sizeof s_rumble);
+}
+
+#endif /* PAD_BACKEND_CONSOLE */
 
 /* ---------------------------------------------------------------------------
  * XInput backend
@@ -1134,6 +1200,8 @@ static void pad_poll_sweep(void)
     pad_poll_xinput();
 #elif PAD_BACKEND_SDL2
     pad_poll_sdl2();
+#elif PAD_BACKEND_CONSOLE
+    pad_poll_console();
 #endif
     if (s_host_input_fn) {
         pad_poll_host_input();
@@ -1878,6 +1946,14 @@ s32 cellPadSetActDirect(u32 port_no, CellPadActParam* param)
         vib.wRightMotorSpeed = (WORD)hi;
         if (p_xi_set_state) p_xi_set_state((DWORD)port_no, &vib);
     }
+#endif
+
+#if PAD_BACKEND_CONSOLE
+    /* The console keeps the motors at what they were last set to, as XInput does. */
+    s_rumble[port_no].lo = lo;
+    s_rumble[port_no].hi = hi;
+    if (s_host_state[port_no].connected)
+        ps3_console_pad_rumble((int)port_no, hi != 0, (u8)(lo >> 8));
 #endif
 
 #if PAD_BACKEND_SDL2

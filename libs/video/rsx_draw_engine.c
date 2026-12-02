@@ -20,6 +20,7 @@
 #include "rsx_vertex_formats.h"
 #include <math.h>
 #include <time.h>
+#include "../../runtime/platform/mingw_timespec_get.h"   /* timespec_get where the C library has none */
 #include "rsx_vp_decompiler.h"
 
 #include <stdio.h>
