@@ -30,6 +30,9 @@
  * reachable definition. */
 #include "../ppu_tls.h"
 #include "../../platform/win32_compat.h"      /* Sleep, GetTickCount64, threads on POSIX */
+#if defined(__SWITCH__)
+#include <sys/mman.h>                          /* the guest window */
+#endif
 #include "../../platform/win32_backtrace.h"   /* RtlCaptureStackBackTrace / GetModuleHandleA on POSIX */
 /* The lifted ppu_recomp.h already defines `struct ppu_context` (identical to
  * runtime/ppu/ppu_context.h by design -- "keep the two in sync"). A syscall
@@ -1145,6 +1148,13 @@ int main(int argc, char** argv)
     AddVectoredExceptionHandler(1, vm_commit_veh);
     vm_base = (uint8_t*)VirtualAlloc(NULL, VM_SIZE, MEM_RESERVE, PAGE_READWRITE);
     ppu_vm_size = 0;   /* full 32-bit space backed -> OOB guard unnecessary */
+#elif defined(__SWITCH__)
+    /* No 3.5 GB of heap there: a window of address space, committed where it
+     * is used (runtime/platform/switch/switch_vm.h). */
+    vm_base = (uint8_t*)mmap(NULL, 0xE0000000u, PROT_READ | PROT_WRITE,
+                             MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    if (vm_base == (uint8_t*)MAP_FAILED) vm_base = NULL;
+    ppu_vm_size = 0xE0000000u;
 #else
     vm_base = (uint8_t*)calloc(1, 0xE0000000u);
     ppu_vm_size = 0xE0000000u;

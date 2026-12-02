@@ -48,6 +48,19 @@ extern uint8_t* vm_base;
  * the vm_read and vm_write accessors below (or an explicit swap) -- the cast
  * alone does not fix endianness.
  */
+#if defined(__SWITCH__)
+/* Where no fault commits guest memory, the host code that is first to touch
+ * a page commits it: runtime/platform/switch/switch_vm.h. */
+#include "../platform/switch/switch_vm.h"
+static inline void* vm_translate(uint32_t addr)
+{
+    ps3_switch_vm_touch(addr);
+    return (void*)(vm_base + addr);
+}
+#ifndef GUEST_PTR
+#define GUEST_PTR(p, T) ((T)((p) ? vm_translate((uint32_t)(uintptr_t)(p)) : (void*)0))
+#endif
+#else
 #ifndef GUEST_PTR
 #define GUEST_PTR(p, T) ((T)((p) ? (void*)(vm_base + (uint32_t)(uintptr_t)(p)) : (void*)0))
 #endif
@@ -56,6 +69,7 @@ static inline void* vm_translate(uint32_t addr)
 {
     return (void*)(vm_base + addr);
 }
+#endif
 
 static inline uint8_t* vm_ptr8(uint32_t addr)  { return (uint8_t*)vm_translate(addr); }
 static inline uint16_t* vm_ptr16(uint32_t addr) { return (uint16_t*)vm_translate(addr); }

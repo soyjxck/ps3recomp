@@ -24,18 +24,23 @@ option(PS3RECOMP_BUILD_TESTS "Build unit tests" OFF)
 # A games console as the host (runtime/platform/host_console.h): memory that is
 # reserved and committed by hand, one display instead of a window, the
 # console's own pad and sound. "ps5" is a homebrew title built with the PS5
-# payload SDK (cmake/toolchains/ps5.cmake sets it); "hosttest" is a console's
-# rules on a Linux desktop (runtime/platform/hosttest: the same code paths
-# where there is a debugger, a headless surface for a display); empty is a
-# desktop.
-set(PS3RECOMP_CONSOLE "" CACHE STRING "Build for a games console: ps5, hosttest, or empty for a desktop")
-set_property(CACHE PS3RECOMP_CONSOLE PROPERTY STRINGS "" ps5 hosttest)
-if(PS3RECOMP_CONSOLE AND NOT PS3RECOMP_CONSOLE MATCHES "^(ps5|hosttest)$")
-    message(FATAL_ERROR "Unknown PS3RECOMP_CONSOLE: ${PS3RECOMP_CONSOLE} (expected ps5 or hosttest)")
+# payload SDK (cmake/toolchains/ps5.cmake sets it); "switch" is Nintendo Switch
+# homebrew built with devkitPro (cmake/toolchains/switch.cmake); "hosttest" is
+# a console's rules on a Linux desktop (runtime/platform/hosttest: the same
+# code paths where there is a debugger, a headless surface for a display);
+# empty is a desktop.
+set(PS3RECOMP_CONSOLE "" CACHE STRING "Build for a games console: ps5, switch, hosttest, or empty for a desktop")
+set_property(CACHE PS3RECOMP_CONSOLE PROPERTY STRINGS "" ps5 switch hosttest)
+if(PS3RECOMP_CONSOLE AND NOT PS3RECOMP_CONSOLE MATCHES "^(ps5|switch|hosttest)$")
+    message(FATAL_ERROR "Unknown PS3RECOMP_CONSOLE: ${PS3RECOMP_CONSOLE} (expected ps5, switch or hosttest)")
 endif()
 if(PS3RECOMP_CONSOLE STREQUAL "hosttest" AND NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
     message(FATAL_ERROR "PS3RECOMP_CONSOLE=hosttest is a Linux build")
 endif()
+# The draw engine on the console's display wants the driver's headers and
+# glslang built for the console. OFF builds the runtime without it (the
+# engine's entry points then say so): the headless tests of a new console.
+option(PS3RECOMP_CONSOLE_VULKAN "A console build has the Vulkan draw engine" ON)
 
 # cellFiber switches host contexts with Windows fibers on Windows and the
 # ucontext routines everywhere else. AArch64 has a third option: a
@@ -555,7 +560,7 @@ endif()
 # as everywhere else, so glslang built for it is required: pass its prefix in
 # CMAKE_FIND_ROOT_PATH (or glslang_DIR), and the directory of the Vulkan
 # headers the driver was built with in PS3RECOMP_VULKAN_INCLUDE_DIR.
-if(PS3RECOMP_CONSOLE)
+if(PS3RECOMP_CONSOLE AND PS3RECOMP_CONSOLE_VULKAN)
     if(NOT PS3RECOMP_VULKAN_INCLUDE_DIR OR NOT EXISTS "${PS3RECOMP_VULKAN_INCLUDE_DIR}/vulkan/vulkan.h")
         message(FATAL_ERROR "PS3RECOMP_VULKAN_INCLUDE_DIR must name the directory holding "
             "vulkan/vulkan.h of the console's Vulkan driver")
@@ -594,6 +599,13 @@ if(PS3RECOMP_CONSOLE STREQUAL "hosttest")
         "${CMAKE_CURRENT_SOURCE_DIR}/runtime/platform" "${PS3RECOMP_VULKAN_INCLUDE_DIR}")
     target_link_libraries(console_selftest PRIVATE ps3recomp_runtime)
     set_target_properties(console_selftest PROPERTIES LINKER_LANGUAGE CXX)
+endif()
+
+# Nintendo Switch homebrew: the headers newlib lacks, the assembly, the link
+# options and the test titles are runtime/platform/switch's own.
+if(PS3RECOMP_CONSOLE STREQUAL "switch")
+    enable_language(ASM)   # here: the runtime's target is this directory's
+    add_subdirectory(runtime/platform/switch)
 endif()
 
 # ---------------------------------------------------------------------------

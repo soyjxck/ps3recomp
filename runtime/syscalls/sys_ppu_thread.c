@@ -125,6 +125,11 @@ static uint32_t stack_take(uint32_t size)
         if (s_stack_pool[i].size != size) continue;
         const uint32_t addr = s_stack_pool[i].addr;
         s_stack_pool[i] = s_stack_pool[--s_stack_pool_n];
+#if defined(__SWITCH__)
+        /* its last thread may never have touched it, and no fault commits it
+         * there (runtime/platform/switch/switch_vm.h) */
+        vm_commit_reserved(vm_to_host(addr), size);
+#endif
         memset(vm_to_host(addr), 0, size);   /* as a new one is */
         return addr;
     }

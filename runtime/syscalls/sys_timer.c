@@ -602,7 +602,11 @@ int64_t sys_time_get_timezone(ppu_context* ctx)
         if (standard_epoch == (time_t)-1) return (int32_t)CELL_EAGAIN;
         daylight_minutes = (int32_t)(difftime(standard_epoch, now) / 60);
     }
+#if defined(__SWITCH__)   /* newlib's struct tm has no tm_gmtoff */
+    standard_minutes = (int32_t)(difftime(timegm(&local), now) / 60) - daylight_minutes;
+#else
     standard_minutes = (int32_t)(local.tm_gmtoff / 60) - daylight_minutes;
+#endif
 #endif
     write_be32(zone_addr, (uint32_t)standard_minutes);
     write_be32(dst_addr, (uint32_t)daylight_minutes);

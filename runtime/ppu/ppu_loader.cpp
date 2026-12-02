@@ -1506,6 +1506,10 @@ static uint32_t g_tls_vaddr = 0, g_tls_filesz = 0, g_tls_memsz = 0;
  * memory and stays on the fast path (spu_raw_is_reg excludes it). */
 #include "../spu/spu_raw.h"
 
+#if defined(__SWITCH__)
+#include "../platform/switch/switch_vm.h"
+extern "C" void ppu_vm_slow_any_update(void);
+#endif
 static int vm_oob_report(uint32_t a, uint32_t n)
 {
     {
@@ -1554,6 +1558,13 @@ static int vm_oob_report(uint32_t a, uint32_t n)
  * compare; POSIX keeps the real range check. */
 static inline int vm_oob(uint32_t a, uint32_t n)
 {
+#if defined(__SWITCH__)
+    /* Guest pages are committed here when no fault can do it (see
+     * runtime/platform/switch/switch_vm.h): a page not committed yet has no
+     * bit in g_ppu_vm_page, so its first load or store arrives in a function
+     * that calls this. Committed now, its bits are set for the next one. */
+    if (__builtin_expect(ps3_switch_vm_demand(a, n) != 0, 0)) ppu_vm_slow_any_update();
+#endif
     if (__builtin_expect(ppu_vm_size == 0, 1)) return 0;
     if (__builtin_expect((uint64_t)a + n <= ppu_vm_size, 1)) return 0;
     return vm_oob_report(a, n);
@@ -1612,6 +1623,9 @@ extern "C" void ppu_vm_slow_any_update(void)
         if (ppu_vm_size && (((uint64_t)p + 1) << 16) >= ppu_vm_size) f = 0;
         if (p == gcm_page) f &= (unsigned char)~1u;  /* the ref register's loads */
         if (p == gcm_page && put_kick) f &= (unsigned char)~2u;   /* and put's stores */
+#if defined(__SWITCH__)
+        if (f && !ps3_switch_vm_page_ready(p)) f = 0;   /* not committed yet: vm_oob does it */
+#endif
         ppu_vm_page_update(p, (unsigned char)(PPU_VM_PAGE_RD | PPU_VM_PAGE_WR), f);
     }
 }
@@ -4143,6 +4157,13 @@ extern "C" uint32_t ppu_load_elf(const char* path)
                     i, (unsigned long long)p_vaddr, (unsigned long long)p_memsz, ppu_vm_size);
             continue;
         }
+#if defined(__SWITCH__)
+        /* The image's pages, and the thread-local images' window ppu_run and
+         * the thread starts copy into: host code is their first writer, and
+         * no fault commits them there (runtime/platform/switch/switch_vm.h). */
+        vm_commit_reserved(vm_base + (uint32_t)p_vaddr, p_memsz > p_filesz ? p_memsz : p_filesz);
+        vm_commit_reserved(vm_base + VM_PPU_TLS_BASE, VM_PPU_TLS_SIZE);
+#endif
         memcpy(vm_base + (uint32_t)p_vaddr, file + p_offset, (size_t)p_filesz);
         if (p_memsz > p_filesz)
             memset(vm_base + (uint32_t)p_vaddr + (uint32_t)p_filesz, 0, (size_t)(p_memsz - p_filesz));

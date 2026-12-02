@@ -802,7 +802,7 @@ static void ctx_from_uc(CONTEXT* c, const ucontext_t* uc)
     c->Rip = (ULONGLONG)g[REG_RIP]; c->Rsp = (ULONGLONG)g[REG_RSP];
     c->Rbp = (ULONGLONG)g[REG_RBP];
     c->EFlags = (DWORD)g[REG_EFL];
-#elif defined(__linux__) && defined(__aarch64__)
+#elif (defined(__linux__) || defined(__SWITCH__)) && defined(__aarch64__)   /* the Switch's frame has Linux's shape */
     for (int i = 0; i < 29; i++) c->X[i] = uc->uc_mcontext.regs[i];
     c->Fp   = uc->uc_mcontext.regs[29];
     c->Lr   = uc->uc_mcontext.regs[30];
@@ -849,7 +849,7 @@ static void ctx_to_uc(ucontext_t* uc, const CONTEXT* c, int all)
     g[REG_R14] = (greg_t)c->R14; g[REG_R15] = (greg_t)c->R15;
     g[REG_RBP] = (greg_t)c->Rbp;
     g[REG_EFL] = (greg_t)c->EFlags;
-#elif defined(__linux__) && defined(__aarch64__)
+#elif (defined(__linux__) || defined(__SWITCH__)) && defined(__aarch64__)   /* the Switch's frame has Linux's shape */
     uc->uc_mcontext.pc = c->Pc;
     uc->uc_mcontext.sp = c->Sp;
     if (!all) return;
@@ -1832,7 +1832,7 @@ static unsigned long long fault_esr(const ucontext_t* uc)
     if (!uc) return 0;
 #if defined(__APPLE__)
     return (unsigned long long)uc->uc_mcontext->__es.__esr;
-#elif defined(__linux__)
+#elif defined(__linux__) || defined(__SWITCH__)
     /* The ESR arrives as one record in the chain of extension blocks the
      * kernel appends to the signal frame, terminated by a zero magic. */
     struct ps3_a64_hdr { uint32_t magic; uint32_t size; };
