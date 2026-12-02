@@ -3,13 +3,16 @@
 #
 #   tools/ps4/title/package.sh --eboot FILE --title-id ABCD00001 --name "Title" --out DIR
 #       [--version 00.01] [--label NAME] [--icon icon0.png] [--work DIR] [--add DIR]...
+#       [--keep-title DIR]
 #
 # The package is ps4-kit's (scripts/make-pkg.sh: param.sfo with the plain
 # homebrew identity its RADV runs under, the two modules every title carries
 # from OpenOrbis' samples, create-gp4, PkgTool). What is added here is the
 # check: eboot.bin is read back out of the finished package and compared with
 # the one that went in. --add copies a folder's contents into the package
-# beside eboot.bin. The package's path is the last line printed.
+# beside eboot.bin. --keep-title leaves the package's files as a folder as
+# well (the title without anything else, for a tool that packs it together
+# with other files). The package's path is the last line printed.
 #
 # Installed on a console with GoldHEN's package installer; nothing here
 # touches a console.
@@ -17,7 +20,7 @@ set -euo pipefail
 
 here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 source "$here/../env.sh"
-eboot= title_id= name= out= version=00.01 label= icon= work=
+eboot= title_id= name= out= version=00.01 label= icon= work= keep=
 adds=()
 while [[ $# -gt 0 ]]; do
     case $1 in
@@ -30,10 +33,11 @@ while [[ $# -gt 0 ]]; do
         --icon) icon=$2; shift 2 ;;
         --work) work=$2; shift 2 ;;
         --add) adds+=("$2"); shift 2 ;;
-        *) sed -n '3,5p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//' >&2; exit 2 ;;
+        --keep-title) keep=$2; shift 2 ;;
+        *) sed -n '3,6p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//' >&2; exit 2 ;;
     esac
 done
-[[ -n $eboot && -n $title_id && -n $name && -n $out ]] || { sed -n '3,5p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+[[ -n $eboot && -n $title_id && -n $name && -n $out ]] || { sed -n '3,6p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//' >&2; exit 2; }
 [[ -f $eboot ]] || { echo "missing: $eboot" >&2; exit 2; }
 label=${label:-$title_id}
 icon=${icon:-$PS4_KIT/samples/kit-test/sce_sys/icon0.png}
@@ -62,6 +66,12 @@ if [[ $went_in != "$came_out" ]]; then
 fi
 size=$(stat -c %s "$pkg")
 eboot_size=$(stat -c %s "$stage/eboot.bin")
+if [[ -n $keep ]]; then
+    rm -rf "$keep"
+    mkdir -p "$(dirname "$keep")"
+    mv "$stage" "$keep"
+    find "$keep" -maxdepth 1 -name '*.gp4' -delete
+fi
 rm -rf "$work"
 echo "$title_id: eboot.bin $eboot_size bytes, read back unchanged; package $size bytes"
 echo "$pkg"
