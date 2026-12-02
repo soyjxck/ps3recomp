@@ -125,6 +125,38 @@ signs the result, and writes the title folder (`eboot.bin`,
 `sce_module/libc.prx`, `sce_sys/param.json`, `sce_sys/icon0.png`). It leaves
 out a `libz.a` of its own: the driver archive already carries zlib.
 
+## A title as one file
+
+A title folder is one way to put a title on a console. The loader that
+mounts such folders (ShadowMountPlus) also mounts a single file holding the
+folder as a file system: `.ffpkg` is a UFS2 image (the form that loader
+recommends), `.exfat` an exFAT image, `.ffpfs`/`.ffpfsc` a PFS image, plain
+or compressed. It looks for them in `/data/homebrew/` and in a `homebrew`
+folder on USB and extended drives, expects `sce_sys/param.json` at the
+image's root, and mounts an image read-only unless its settings say
+otherwise. The PS5_Vulkan project builds `.ffpkg` images of its own titles
+with UFS2Tool and has started them on consoles (its `docs/FFPKG.md`).
+
+For the runtime an image is a content folder that cannot be written
+("Two folders", above): whatever packs one puts a file named
+`content.image` at its root, the host then keeps the title's data in
+`/download0` whether or not the image was mounted writable, and the title
+must have been linked with enough room there (`--download-mb`). A port
+that reads a game from its content folder packs the game into the image
+with the title; Drakengard 3's `dod3_console_package` does that
+(`docs/CONSOLES.md` there), driving UFS2Tool and reading the image back
+with a UFS2 reader of its own.
+
+A jailbroken console can also install a title from a package file where its
+kernel patches support that (a "debug fPKG"; other projects' documents give
+firmware up to 11.60, and 12.00 to 13.60 as a beta at the end of November
+2026). Open tools that build such packages exist (LibProsperoPkg and
+programs around it, GPL-3.0); none is used here and none was run. An
+installed package is a read-only `/app0` like an image, so nothing in the
+runtime would differ.
+
+Not run on a console: no image made here has been mounted there.
+
 ## The console self-test
 
 `tests/console_selftest/selftest.c` checks what the runtime needs of a console
