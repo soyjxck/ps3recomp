@@ -22,8 +22,23 @@
  * which would be tens of thousands of mappings: so direct memory is taken in
  * slabs and mapped a 2 MiB granule at a time, each granule inaccessible until
  * its units are committed.
+ *
+ * Memory is never accessible at a guest address before it is zero. A unit is
+ * committed by the first thread that faults on it while others run, and a
+ * second thread that touches another page of a unit that is open takes no
+ * fault: were the unit opened and then cleared, that thread would read what
+ * the kernel left there, or have a store it just made cleared away. So what
+ * the kernel hands out is cleared through a view of the host's own, at an
+ * address no thread knows, before it is mapped where the guest sees it; a
+ * commit only opens memory that is zero already; and a decommit closes the
+ * units first and clears them through that view again (direct memory can be
+ * mapped at any number of addresses), ready for the commit after it.
+ *
+ * runtime/platform/ps5/tests/ps5_vm_test.c runs this file's memory code on a
+ * Linux machine against a stand-in for the console's kernel that hands out
+ * dirty memory (tools/ps5/test_vm.sh), which is the one place it has run.
  */
-#if defined(__PROSPERO__)
+#if defined(__PROSPERO__) || defined(PS3RECOMP_PS5_HOST_TEST)
 
 #include "../host_console.h"
 
@@ -52,9 +67,9 @@ void ps3_console_init(const char* title)
     static char prefix[64];
     snprintf(prefix, sizeof prefix, "[%s] ", title && *title ? title : "ps3recomp");
     ps5_fp_ieee();
-    /* What the title makes (its saves, its settings, its caches) is fetched
-     * and replaced over FTP, by another process: no permission is held back. */
-    umask(0);
+    /* (No umask(0) here, for the files a title makes and an FTP server then
+     * replaces: no module a title loads exports umask, and the import would
+     * be null. The log below is opened up by name instead.) */
     /* Nothing reads a title's standard error: into the kernel log with it. */
     const int captured = ps5_klog_capture_stderr(prefix);
     /* Standard output has no reader either; a file in the title's folder
@@ -216,6 +231,7 @@ void ps3_console_stack_free(void* stack, size_t bytes)
 #define VM_GRANULE  ((size_t)2 << 20)     /* mapped at once */
 #define VM_SLAB     ((size_t)64 << 20)    /* direct memory is taken this much at a time */
 #define VM_RANGES   600
+#define VM_RW       (PS5_KERNEL_PROT_CPU_READ | PS5_KERNEL_PROT_CPU_WRITE)
 
 /* Where a reservation as large as a guest address space goes: the kernel
  * gives 16 GiB at this hint, away from the view area the small ones use. */
@@ -270,6 +286,43 @@ static int64_t vm_direct_take(size_t bytes)
     const int64_t at = s_slab_at;
     s_slab_at += (int64_t)bytes; s_slab_left -= bytes;
     return at;
+}
+
+/* The host's own view of direct memory: a granule of address space that is
+ * reserved and stays so, into which memory is mapped to be cleared where no
+ * thread of the title can see it. NULL until it is first needed, and again
+ * if the kernel would not have the range back. */
+static void* s_scratch;
+
+/* Zeros in `bytes` (at most a granule) of direct memory at `start`, whether
+ * or not it is also mapped at a guest address. Call with the lock held;
+ * system calls only (a commit runs in a fault handler). 0 on success. */
+static int vm_direct_clear(int64_t start, size_t bytes)
+{
+    if (bytes == 0 || bytes > VM_GRANULE) return -1;
+    if (!s_scratch) {
+        void* base = NULL;
+        if (ps5_vrange_reserve(VM_GRANULE, NULL, VM_GRANULE, &base) != 0 || !base) return -1;
+        s_scratch = base;
+    }
+    void* view = s_scratch;
+    if (sceKernelMapDirectMemory(&view, bytes, VM_RW, PS5_KERNEL_MAP_FIXED, start, VM_PAGE) != 0) return -1;
+    if (view != s_scratch) {                      /* not where it was asked for: not ours to write through */
+        sceKernelMunmap(view, bytes);
+        return -1;
+    }
+    memset(view, 0, bytes);
+    /* The view goes and the memory stays the title's. The range is taken
+     * back so that nothing else is put there. If the kernel will not unmap
+     * the view or have the range back, another range is reserved the next
+     * time (what is left of this one stays as it is, unused: a view of
+     * memory at an address nothing knows). The memory is clear either way. */
+    if (sceKernelMunmap(view, bytes) != 0) { s_scratch = NULL; return 0; }
+    void* again = s_scratch;
+    const int32_t taken = sceKernelReserveVirtualRange(&again, bytes, PS5_KERNEL_MAP_FIXED, VM_PAGE);
+    if (taken == 0 && again != s_scratch) sceKernelMunmap(again, bytes);
+    if (taken != 0 || again != s_scratch) s_scratch = NULL;
+    return 0;
 }
 
 /* The part of granule `gi` that lies in the range. */
@@ -366,24 +419,27 @@ int ps3_console_vm_commit(void* address, size_t bytes, int prot)
             vm_granule_span(r, gi, &lo, &hi);
             const int64_t start = vm_direct_take(hi - lo);
             if (start < 0) { rc = -1; break; }
+            /* Cleared before the guest's side of it exists: what the kernel
+             * gave is not clear. (A failure from here on leaves the bytes
+             * with the slab: it is the end of the pool.) */
+            if (vm_direct_clear(start, hi - lo) != 0) { rc = -1; break; }
             void* mapped = (void*)lo;
-            rc = sceKernelMapDirectMemory(&mapped, hi - lo, PS5_KERNEL_PROT_CPU_READ | PS5_KERNEL_PROT_CPU_WRITE,
-                                          PS5_KERNEL_MAP_FIXED, start, VM_PAGE);
+            rc = sceKernelMapDirectMemory(&mapped, hi - lo, VM_RW, PS5_KERNEL_MAP_FIXED, start, VM_PAGE);
             if (rc == 0 && mapped != (void*)lo) { sceKernelMunmap(mapped, hi - lo); rc = -1; }
-            if (rc != 0) break;   /* the slab keeps the bytes: a failure here is the end of the pool */
+            if (rc != 0) break;
             r->direct[gi] = start;
-            /* nothing of the granule is committed yet */
+            /* Nothing of the granule is committed yet. (Between the map and
+             * this, a thread that touches one of its units takes no fault:
+             * it finds zeros, and what it writes is there when the unit is
+             * committed, as if it had written just after.) */
             rc = sceKernelMprotect((void*)lo, hi - lo, 0);
             if (rc != 0) break;
         }
-        /* The unit is opened and cleared: what the kernel gave is not, and
-         * neither is a unit that was committed before. */
+        /* The unit is zero already: from the clearing above, or from its
+         * last decommit. Opening it is all there is to do, in one change of
+         * protection: no thread finds it open and not yet clear. */
         const int kprot = vm_kprot(prot);
-        rc = sceKernelMprotect((void*)u, VM_UNIT, PS5_KERNEL_PROT_CPU_READ | PS5_KERNEL_PROT_CPU_WRITE);
-        if (rc != 0) break;
-        memset((void*)u, 0, VM_UNIT);
-        if (kprot != (PS5_KERNEL_PROT_CPU_READ | PS5_KERNEL_PROT_CPU_WRITE))
-            rc = sceKernelMprotect((void*)u, VM_UNIT, kprot);
+        if (kprot != 0) rc = sceKernelMprotect((void*)u, VM_UNIT, kprot);
     }
     vm_unlock();
     return rc == 0 ? 0 : -1;
@@ -396,11 +452,28 @@ int ps3_console_vm_decommit(void* address, size_t bytes)
     vm_lock();
     vm_range* r = vm_find(a0);
     if (!r || a0 + bytes > r->base + r->size) { vm_unlock(); return -1; }
-    /* The granule stays mapped: the units are closed, and cleared when they
-     * are next committed. */
-    const int rc = sceKernelMprotect((void*)a0, bytes, 0);
+    /* The granules stay mapped. The units are closed first: from here a
+     * touch of them faults, and waits for whoever commits them next. Then
+     * they are cleared where no thread sees them, each granule's part
+     * through the host's view of its direct memory, so that the commit after
+     * this opens zeros. (Should the kernel refuse the second view, a part is
+     * cleared in place instead, open for the time that takes: its next
+     * commit must find zeros whatever else.) */
+    int rc = sceKernelMprotect((void*)a0, bytes, 0) == 0 ? 0 : -1;
+    for (uintptr_t u = a0; u < a0 + bytes;) {
+        const uint32_t gi = (uint32_t)((u - r->g0) / VM_GRANULE);
+        uintptr_t lo, hi;
+        vm_granule_span(r, gi, &lo, &hi);
+        const uintptr_t end = hi < a0 + bytes ? hi : a0 + bytes;
+        if (r->direct[gi] >= 0 && vm_direct_clear(r->direct[gi] + (int64_t)(u - lo), end - u) != 0) {
+            if (sceKernelMprotect((void*)u, end - u, VM_RW) == 0) memset((void*)u, 0, end - u);
+            else rc = -1;
+            if (sceKernelMprotect((void*)u, end - u, 0) != 0) rc = -1;
+        }
+        u = end;
+    }
     vm_unlock();
-    return rc == 0 ? 0 : -1;
+    return rc;
 }
 
 int ps3_console_vm_protect(void* address, size_t bytes, int prot)

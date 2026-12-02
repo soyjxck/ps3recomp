@@ -39,7 +39,12 @@ the desktop hosts in kind:
   itself. So guest memory is reserved as address space and committed 64 KiB at
   a time on first touch, as on Windows: `runtime/platform/console_vm.c` is the
   Win32 `VirtualAlloc` family with reserving and committing as two real steps,
-  and a port's commit-on-fault handler works as it does on Windows.
+  and a port's commit-on-fault handler works as it does on Windows. The
+  console clears nothing it hands out, and a unit is committed by one thread
+  while others run, so the host never lets memory be reached at a guest
+  address before it is zero: it is cleared through a view of the host's own
+  first, a commit only opens it, and a decommit closes it and clears it again
+  (`runtime/platform/ps5/ps5_host.c`).
 - **Threads.** A stack is found at once, not as it is touched. Every
   `pthread_create` goes through `runtime/platform/console_threads.c` (the
   build passes `console_threads.h` with `-include`), which cuts a
@@ -54,12 +59,19 @@ the desktop hosts in kind:
 - **Pad and sound.** `cellPad` and `cellAudio` have a console back end each;
   the PS5's are `scePad` and `sceAudioOut` (`runtime/platform/ps5/ps5_io.c`).
 - **The process.** It runs from `/app0/` (its own folder), logs to
-  `/app0/<name>.log` and the console's kernel log, and ends by asking the
-  shell to close it (`exit()` is wrapped at link time).
+  `/app0/<name>.log` (standard output) and the console's kernel log (standard
+  error; a port whose own messages are on standard error sends that to the
+  file too, `ps3_console_log_stderr`), and ends by asking the shell to close
+  it (`exit()` is wrapped at link time).
+- **Thread-locals** are emulated by the console's compiler: an access is a
+  call, and each variable is an allocation of its own on each thread, so
+  nothing may assume a distance between two (`ps3_indirect_call` did).
 
 `PS3RECOMP_CONSOLE=hosttest` builds the same console code paths on Linux
 (`runtime/platform/hosttest`: memory with a console's granularity, capped
-stacks, a headless Vulkan surface), which is where they can be debugged.
+stacks placed by the host, a headless Vulkan surface), which is where they
+can be debugged. `PS3_CONSOLE_STACK_REPORT=<seconds>` says there how much of
+its stack each thread has used.
 
 ## Building
 
@@ -108,6 +120,23 @@ folder and in the kernel log.
 On Linux the same test runs under `PS3RECOMP_CONSOLE=hosttest`
 (`cmake --build <dir> --target console_selftest`, with `SELFTEST_NO_PAD=1`).
 
+## The memory code against a stand-in kernel
+
+`hosttest` has Linux's memory under it, which arrives zeroed and cannot show
+what a console's does. `tools/ps5/test_vm.sh` compiles the PlayStation 5
+host's own memory code (`ps5_host.c`, with `console_vm.c` and the Win32 shim
+above it) for Linux against a stand-in for the console's kernel
+(`runtime/platform/ps5/tests/ps5_vm_test.c`): direct memory that is handed
+out dirty, mapped only at fixed addresses inside reservations, and a kernel
+that is slow to return from a call that opens memory. Eight threads touch
+the same 64 KiB unit of a guest arena at the same moment, at addresses of
+their own, and must read zero where they have not written and their own
+value where they have; then the same for decommitted units and for pages
+committed and decommitted inside a unit. A host that opens a unit before it
+is clear fails it at once (the revision before this test did: thousands of
+dirty reads). It needs the payload SDK for its `ps5platform` headers and
+links nothing of it.
+
 ## State
 
 - The runtime library and both self-test titles build (clang 19, payload SDK
@@ -115,4 +144,5 @@ On Linux the same test runs under `PS3RECOMP_CONSOLE=hosttest`
 - Under `hosttest` on Linux the self-test passes: the commit-on-fault arena
   with four threads racing, protection and decommit, 64 threads with capped
   stacks, the display path on a headless surface.
+- The PlayStation 5 host's memory code passes `tools/ps5/test_vm.sh` (above).
 - Nothing has been run on a console yet.
