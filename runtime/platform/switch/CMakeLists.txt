@@ -37,6 +37,25 @@ target_link_options(ps3recomp_runtime INTERFACE
 
 message(STATUS "  Switch:       libnx behind the console layer (runtime/platform/switch)")
 
+# The Vulkan driver: Mesa's NVK built for the Switch, a static library that a
+# title links into itself (PS3RECOMP_SWITCH_VULKAN_LIB names libvulkan.a; its
+# headers are PS3RECOMP_VULKAN_INCLUDE_DIR). switch_display.c finds its entry
+# point when it is there. PS3RECOMP_SWITCH_VULKAN_DEPS are the libraries that
+# build of the driver wants beside it (z; expat and zstd for a current Mesa).
+set(PS3RECOMP_SWITCH_VULKAN_LIB "" CACHE FILEPATH "libvulkan.a of a Mesa NVK build for the Switch")
+set(PS3RECOMP_SWITCH_VULKAN_DEPS "z" CACHE STRING "Libraries the Vulkan driver is linked with")
+if(PS3RECOMP_SWITCH_VULKAN_LIB)
+    if(NOT EXISTS "${PS3RECOMP_SWITCH_VULKAN_LIB}")
+        message(FATAL_ERROR "PS3RECOMP_SWITCH_VULKAN_LIB: no file ${PS3RECOMP_SWITCH_VULKAN_LIB}")
+    endif()
+    target_link_libraries(ps3recomp_runtime INTERFACE
+        "-Wl,--undefined=vk_icdGetInstanceProcAddr"
+        "-Wl,--start-group" "${PS3RECOMP_SWITCH_VULKAN_LIB}" ${PS3RECOMP_SWITCH_VULKAN_DEPS} "-Wl,--end-group")
+    message(STATUS "  Switch:       Vulkan driver ${PS3RECOMP_SWITCH_VULKAN_LIB}")
+else()
+    message(STATUS "  Switch:       no Vulkan driver (PS3RECOMP_SWITCH_VULKAN_LIB): titles have no display")
+endif()
+
 # ---------------------------------------------------------------------------
 # Programs
 # ---------------------------------------------------------------------------
@@ -44,6 +63,10 @@ message(STATUS "  Switch:       libnx behind the console layer (runtime/platform
 #                    [MAIN_SOURCE <file with the program's main()>]
 #                    [HEAP_MB <n>] [ARG1 <default argument>]
 #                    [MAIN_STACK <0x...>] [SYSTEM_RESOURCE <0x...>])
+#
+# HEAP_MB is the title's heap (256): malloc's memory, the threads' stacks
+# included. The rest of the process's memory is what guest memory is
+# committed from.
 #
 # Packages an executable as an installed title's program files: <target>.nsp
 # is a PFS0 holding the NSO ("main") and its NPDM, whose permissions are
@@ -66,19 +89,19 @@ function(ps3_switch_program target)
     if(NOT P_SYSTEM_RESOURCE)
         set(P_SYSTEM_RESOURCE "0x04000000")
     endif()
+    # (the definitions are per target: the same files go into several programs)
+    target_sources(${target} PRIVATE "${PS3RECOMP_SWITCH_DIR}/tests/switch_heap.c")
+    if(P_HEAP_MB)
+        target_compile_definitions(${target} PRIVATE "PS3_SWITCH_HEAP_MB=${P_HEAP_MB}")
+    endif()
     if(P_MAIN_SOURCE)
         set_property(SOURCE "${P_MAIN_SOURCE}" APPEND PROPERTY
                      COMPILE_DEFINITIONS main=ps3_switch_program_main)
         target_sources(${target} PRIVATE "${PS3RECOMP_SWITCH_DIR}/tests/switch_host_main.c")
-        set(_defs "PS3_SWITCH_NAME=\"${P_NAME}\"")
-        if(P_HEAP_MB)
-            list(APPEND _defs "PS3_SWITCH_HEAP_MB=${P_HEAP_MB}")
-        endif()
+        target_compile_definitions(${target} PRIVATE "PS3_SWITCH_NAME=\"${P_NAME}\"")
         if(P_ARG1)
-            list(APPEND _defs "PS3_SWITCH_ARG1=\"${P_ARG1}\"")
+            target_compile_definitions(${target} PRIVATE "PS3_SWITCH_ARG1=\"${P_ARG1}\"")
         endif()
-        # (per target: the same file is the main of several programs)
-        target_compile_definitions(${target} PRIVATE ${_defs})
     endif()
     set(PS3_SWITCH_NPDM_NAME "${P_NAME}")
     set(PS3_SWITCH_TITLE_ID "${P_TITLE_ID}")
@@ -133,4 +156,19 @@ if(Python3_Interpreter_FOUND)
         MAIN_SOURCE "${_root}/runtime/ppu/tests/boot_main.cpp"
         ARG1 "smoke.elf")
     message(STATUS "  Switch:       ps3recomp_boot_smoke_nsp + smoke/smoke.elf")
+endif()
+
+# The console self-test (tests/console_selftest) as a title: what the runtime
+# needs of a console, through the runtime's own doors. It is compiled against
+# the Vulkan headers whether or not a driver is linked (its display test says
+# when there is none). selftest.env in sdmc:/switch/selftest/ carries its
+# switches: SELFTEST_NO_FAULTS=1 where faults are not handed back.
+if(PS3RECOMP_VULKAN_INCLUDE_DIR AND EXISTS "${PS3RECOMP_VULKAN_INCLUDE_DIR}/vulkan/vulkan.h")
+    add_executable(console_selftest EXCLUDE_FROM_ALL "${_root}/tests/console_selftest/selftest.c")
+    target_include_directories(console_selftest PRIVATE
+        "${_root}/runtime/platform" "${PS3RECOMP_VULKAN_INCLUDE_DIR}")
+    target_link_libraries(console_selftest PRIVATE ps3recomp_runtime)
+    set_target_properties(console_selftest PROPERTIES LINKER_LANGUAGE CXX)
+    ps3_switch_program(console_selftest NAME selftest TITLE_ID 0x0100D0D300020000 HEAP_MB 768)
+    message(STATUS "  Switch:       console_selftest_nsp")
 endif()

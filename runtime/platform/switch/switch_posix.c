@@ -25,6 +25,11 @@
 
 #include "switch_vm.h"
 
+/* The functions here that newlib merely lacks are weak: a library linked into
+ * the title that brings its own (a Vulkan driver's compatibility object
+ * does) is not a second definition. */
+#define SW_FILL __attribute__((weak))
+
 /* ---------------------------------------------------------------------------
  * dlopen: libraries that are part of the image
  * -----------------------------------------------------------------------*/
@@ -85,13 +90,13 @@ int dladdr(const void* addr, Dl_info* info)
 /* ---------------------------------------------------------------------------
  * What can only fail here
  * -----------------------------------------------------------------------*/
-int getifaddrs(struct ifaddrs** out)
+SW_FILL int getifaddrs(struct ifaddrs** out)
 {
     if (out) *out = NULL;
     errno = ENOSYS;
     return -1;
 }
-void freeifaddrs(struct ifaddrs* list) { (void)list; }
+SW_FILL void freeifaddrs(struct ifaddrs* list) { (void)list; }
 
 /* ---------------------------------------------------------------------------
  * Faults as signals
@@ -193,7 +198,7 @@ int ps3_switch_fault_handle(u32 kind, ThreadExceptionFrameA64* f, const sw_saved
     return 1;
 }
 
-int pthread_kill(pthread_t thread, int sig)
+SW_FILL int pthread_kill(pthread_t thread, int sig)
 {
     (void)thread; (void)sig;
     return ENOSYS;
@@ -201,7 +206,7 @@ int pthread_kill(pthread_t thread, int sig)
 
 /* (ppu_loader.cpp probes whether memory is readable by writing it to one,
  * and reads as before when there is none) */
-int pipe(int fd[2])
+SW_FILL int pipe(int fd[2])
 {
     (void)fd;
     errno = ENOSYS;
@@ -211,7 +216,7 @@ int pipe(int fd[2])
 /* ---------------------------------------------------------------------------
  * The system's numbers
  * -----------------------------------------------------------------------*/
-long sysconf(int name)
+SW_FILL long sysconf(int name)
 {
     switch (name) {
     case _SC_PAGESIZE:
@@ -231,9 +236,9 @@ long sysconf(int name)
     }
 }
 
-int getpagesize(void) { return 0x1000; }
+SW_FILL int getpagesize(void) { return 0x1000; }
 
-int posix_memalign(void** out, size_t alignment, size_t size)
+SW_FILL int posix_memalign(void** out, size_t alignment, size_t size)
 {
     if (!out || alignment < sizeof(void*) || (alignment & (alignment - 1))) return EINVAL;
     void* p = memalign(alignment, size ? size : 1);
@@ -242,7 +247,7 @@ int posix_memalign(void** out, size_t alignment, size_t size)
     return 0;
 }
 
-int timespec_get(struct timespec* ts, int base)
+SW_FILL int timespec_get(struct timespec* ts, int base)
 {
     if (!ts || base != 1 /* TIME_UTC */ || clock_gettime(CLOCK_REALTIME, ts) != 0) return 0;
     return base;
@@ -251,7 +256,7 @@ int timespec_get(struct timespec* ts, int base)
 /* ---------------------------------------------------------------------------
  * Small functions
  * -----------------------------------------------------------------------*/
-int pthread_mutex_timedlock(pthread_mutex_t* m, const struct timespec* abstime)
+SW_FILL int pthread_mutex_timedlock(pthread_mutex_t* m, const struct timespec* abstime)
 {
     for (;;) {
         const int rc = pthread_mutex_trylock(m);
@@ -275,7 +280,7 @@ static int64_t days_from_civil(int64_t y, unsigned m, unsigned d)
     return era * 146097 + (int64_t)doe - 719468;
 }
 
-time_t timegm(struct tm* tm)
+SW_FILL time_t timegm(struct tm* tm)
 {
     if (!tm) return (time_t)-1;
     int64_t year = (int64_t)tm->tm_year + 1900;

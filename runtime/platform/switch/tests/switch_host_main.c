@@ -15,9 +15,6 @@
  *     arguments from the file the one built in is used (PS3_SWITCH_ARG1);
  *   - the status the program returned or passed to exit() is the log's last
  *     line, "[switch] exit <n>" (switch_host.c), which a script waits for.
- *
- * The heap is PS3_SWITCH_HEAP_MB (256): what is left of the process's memory
- * is the guest address space's to commit.
  */
 #if defined(__SWITCH__)
 
@@ -33,12 +30,6 @@
 #ifndef PS3_SWITCH_NAME
 #define PS3_SWITCH_NAME "program"
 #endif
-#ifndef PS3_SWITCH_HEAP_MB
-#define PS3_SWITCH_HEAP_MB 256
-#endif
-
-size_t __nx_heap_size = (size_t)PS3_SWITCH_HEAP_MB << 20;
-
 /* The program's main, by either language's name for it. */
 extern int ps3_switch_program_main(int, char**) __attribute__((weak));
 extern int _Z23ps3_switch_program_mainiPPc(int, char**) __attribute__((weak));
@@ -87,7 +78,7 @@ int main(int argc, char** argv)
     if (s_argc == 1) add_arg(PS3_SWITCH_ARG1);
 #endif
     s_argv[s_argc] = NULL;
-    printf("[switch] heap %d MB; %d line(s) of %s.cfg\n", (int)PS3_SWITCH_HEAP_MB, from_file, PS3_SWITCH_NAME);
+    printf("[switch] %d line(s) of %s.cfg\n", from_file, PS3_SWITCH_NAME);
     for (int i = 1; i < s_argc; i++) printf("[switch] argument %d: %s\n", i, s_argv[i]);
 
     int rc = 127;

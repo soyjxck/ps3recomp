@@ -75,6 +75,28 @@ static const devoptab_t s_log_dev = {
     .write_r = log_write,
 };
 
+/* A title has no environment of its own to be started with: <title>.env in
+ * its folder gives it one, a KEY=VALUE a line (# starts a comment). It is
+ * read before anything here asks for a variable. */
+static int read_environment(const char* path)
+{
+    FILE* f = fopen(path, "r");
+    if (!f) return 0;
+    char line[1024];
+    int n = 0;
+    while (fgets(line, sizeof line, f)) {
+        size_t len = strlen(line);
+        while (len && (line[len - 1] == '\n' || line[len - 1] == '\r' || line[len - 1] == ' ')) line[--len] = 0;
+        char* eq = strchr(line, '=');
+        if (!len || line[0] == '#' || !eq || eq == line) continue;
+        *eq = 0;
+        setenv(line, eq + 1, 1);
+        n++;
+    }
+    fclose(f);
+    return n;
+}
+
 void ps3_console_init(const char* title)
 {
     if (title && *title) snprintf(s_title, sizeof s_title, "%s", title);
@@ -83,6 +105,9 @@ void ps3_console_init(const char* title)
     mkdir("sdmc:/switch", 0777);
     { char dir[96]; snprintf(dir, sizeof dir, "sdmc:/switch/%s", s_title); mkdir(dir, 0777); }
     chdir(s_data_dir);
+    char env_path[160];
+    snprintf(env_path, sizeof env_path, "%s%s.env", s_data_dir, s_title);
+    const int env_lines = read_environment(env_path);
 
     char path[160];
     snprintf(path, sizeof path, "%s%s.log", s_data_dir, s_title);
@@ -96,10 +121,11 @@ void ps3_console_init(const char* title)
     svcGetInfo(&total, InfoType_TotalMemorySize, CUR_PROCESS_HANDLE, 0);
     svcGetInfo(&used, InfoType_UsedMemorySize, CUR_PROCESS_HANDLE, 0);
     const int avail = ps3_switch_vm_available(), faults = ps3_switch_vm_fault_mode();
-    fprintf(stderr, "[switch] %s: %llu MB of memory, %llu MB in use at start; %d processors; guest memory %s, %s\n",
+    fprintf(stderr, "[switch] %s: %llu MB of memory, %llu MB in use at start; %d processors; guest memory %s, %s; "
+                    "%d variable(s) from %s.env\n",
             s_title, (unsigned long long)(total >> 20), (unsigned long long)(used >> 20), ps3_console_cpu_count(),
             avail ? "available" : "NOT available (not an installed title with a system resource size)",
-            faults ? "committed by faults" : "committed explicitly");
+            faults ? "committed by faults" : "committed explicitly", env_lines, s_title);
     /* The texture write watch is made of faults. */
     if (!faults) setenv("RSX_TEX_WATCH", "0", 1);
 }
@@ -149,9 +175,10 @@ int ps3_console_cpu_count(void)
 /* A stack is heap memory, all of it at once, and a process has 96 threads at
  * most. The runtime asks for what it would on a desktop, where a stack costs
  * what is touched of it: 256 MB for a guest thread, 64 MB for a shader
- * worker. PS3_SWITCH_STACK_MAX_KB cuts a request (2 MB unless said), and
- * PS3_SWITCH_STACK_KB (512 KB) is what a thread made with no size gets, in
- * place of libnx's 128 KB, and the least any thread gets. */
+ * worker. PS3_SWITCH_STACK_MAX_KB cuts a request (8 MB unless said: a guest
+ * thread's host frames are large), and PS3_SWITCH_STACK_KB (512 KB) is what
+ * a thread made with no size gets, in place of libnx's 128 KB, and the least
+ * any thread gets. The heap has to hold them all: __nx_heap_size. */
 size_t ps3_console_thread_stack(size_t requested)
 {
     static size_t s_default, s_max;
@@ -159,7 +186,7 @@ size_t ps3_console_thread_stack(size_t requested)
         const char* e = getenv("PS3_SWITCH_STACK_KB");
         size_t d = e && *e ? (size_t)strtoul(e, NULL, 0) << 10 : (size_t)512 << 10;
         e = getenv("PS3_SWITCH_STACK_MAX_KB");
-        size_t m = e && *e ? (size_t)strtoul(e, NULL, 0) << 10 : (size_t)2 << 20;
+        size_t m = e && *e ? (size_t)strtoul(e, NULL, 0) << 10 : (size_t)8 << 20;
         if (d < ((size_t)64 << 10)) d = (size_t)64 << 10;
         if (m < d) m = d;
         s_default = (d + 0xFFF) & ~(size_t)0xFFF;
@@ -169,6 +196,12 @@ size_t ps3_console_thread_stack(size_t requested)
     if (requested > s_max) return s_max;
     return (requested + 0xFFF) & ~(size_t)0xFFF;
 }
+
+/* libnx places a stack itself, in the heap, and maps it into the region the
+ * kernel keeps for stacks, with nothing mapped beside it: an overflow faults
+ * rather than writing over a neighbour. */
+void* ps3_console_stack_alloc(size_t bytes) { (void)bytes; return NULL; }
+void  ps3_console_stack_free(void* stack, size_t bytes) { (void)stack; (void)bytes; }
 
 /* A thread starts in the IEEE state the lifted code expects (FPCR 0: round to
  * nearest, no flush-to-zero). */
@@ -196,6 +229,31 @@ static volatile char s_busy;
 static u64           s_alias, s_alias_size;
 static uintptr_t     s_big_base, s_small_base;
 static int           s_inited, s_avail = -1, s_fault = -1;
+
+/* The units that have been decommitted, by slot of the alias region (a 64 KiB
+ * unit each, from s_big_base up; the small part has its own): one committed
+ * again is cleared here. The kernel hands out cleared memory, but an
+ * emulator's has been seen to hand a unit back as it was left, and a unit
+ * whose unmapping failed still holds what it held. */
+#define SW_BIG_UNITS ((unsigned)(SW_WIN_MAX * (SW_WIN_SLOT / SW_UNIT)))
+static uint64_t*     s_big_stale;                               /* SW_BIG_UNITS bits, made on first use */
+static uint64_t      s_small_stale[SW_SMALL_UNITS / 64];
+
+/* The stale bit of the unit at `a`, or NULL where none is kept. */
+static uint64_t* stale_word(uintptr_t a, uint64_t* bit)
+{
+    if (s_small_base && a >= s_small_base && a - s_small_base < SW_SMALL_SPAN) {
+        const unsigned u = (unsigned)((a - s_small_base) / SW_UNIT);
+        *bit = (uint64_t)1 << (u & 63u);
+        return &s_small_stale[u >> 6];
+    }
+    if (s_big_stale && a >= s_big_base && (a - s_big_base) / SW_UNIT < SW_BIG_UNITS) {
+        const unsigned u = (unsigned)((a - s_big_base) / SW_UNIT);
+        *bit = (uint64_t)1 << (u & 63u);
+        return &s_big_stale[u >> 6];
+    }
+    return NULL;
+}
 
 /* The first guest address space's commit units that are mapped (the explicit
  * mode's test, switch_vm.h). */
@@ -236,6 +294,7 @@ static void sw_init(void)
         s_big_base = (uintptr_t)((s_alias + ((uint64_t)4 << 30) - 1) & ~(((uint64_t)4 << 30) - 1));
         if (s_alias_size > SW_SMALL_SPAN + 2 * SW_UNIT)
             s_small_base = (uintptr_t)(((s_alias + s_alias_size) & ~(uint64_t)(SW_UNIT - 1)) - SW_UNIT - SW_SMALL_SPAN);
+        s_big_stale = (uint64_t*)calloc(SW_BIG_UNITS / 64, sizeof *s_big_stale);
         const char* e = getenv("PS3_SWITCH_FAULTS");
         s_fault = (e && *e == '1') ? 1 : 0;
         e = getenv("PS3_SWITCH_DEMAND_KB");
@@ -378,6 +437,12 @@ int ps3_console_vm_commit(void* address, size_t bytes, int prot)
         }
         return -1;
     }
+    /* A unit that was here before is cleared (see s_big_stale). */
+    for (uintptr_t u = a0; u < a0 + bytes; u += SW_UNIT) {
+        uint64_t bit = 0;
+        uint64_t* w = stale_word(u, &bit);
+        if (w && (__atomic_fetch_and(w, ~bit, __ATOMIC_ACQ_REL) & bit)) memset((void*)u, 0, SW_UNIT);
+    }
     /* New memory is read-write. With faults, a unit committed inaccessible
      * (console_vm.c opens the part of it that was asked for) is closed; with
      * explicit commits it stays open, as nothing could commit the rest of it
@@ -403,8 +468,20 @@ int ps3_console_vm_decommit(void* address, size_t bytes)
         const uint32_t u0 = (uint32_t)((a0 - s_big[0].base) / SW_UNIT);
         for (uint32_t k = 0; k < bytes / SW_UNIT; k++) map_clr(u0 + k);
     }
+    for (uintptr_t u = a0; u < a0 + bytes; u += SW_UNIT) {
+        uint64_t bit = 0;
+        uint64_t* w = stale_word(u, &bit);
+        if (w) __atomic_or_fetch(w, bit, __ATOMIC_RELEASE);
+    }
     svcSetMemoryPermission(address, bytes, Perm_Rw);        /* the kernel unmaps read-write memory */
-    if (R_FAILED(svcUnmapPhysicalMemory(address, bytes))) return -1;
+    const Result rc = svcUnmapPhysicalMemory(address, bytes);
+    if (R_FAILED(rc)) {
+        static int said;
+        if (!__atomic_exchange_n(&said, 1, __ATOMIC_RELAXED))
+            fprintf(stderr, "[switch] %llu KB at %p could not be given back (0x%x)\n",
+                    (unsigned long long)(bytes >> 10), address, (unsigned)rc);
+        return -1;
+    }
     __atomic_sub_fetch(&s_committed_units, bytes / SW_UNIT, __ATOMIC_RELAXED);
     return 0;
 }

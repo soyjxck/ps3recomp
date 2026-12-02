@@ -27,7 +27,13 @@
  * The title ends when OPTIONS is pressed, or SELFTEST_SECONDS (default 45)
  * after the tests are done. SELFTEST_VOLUME_MB is how much memory the volume
  * test commits (default 768); SELFTEST_NO_PAD skips the pad where there is
- * none by design.
+ * none by design. SELFTEST_NO_FAULTS is for a host that does not hand a
+ * fault back to the program at all (an emulator that ends the title at a
+ * data abort): the memory tests then commit each block themselves before
+ * they touch it, with the calls the fault handler would have made, and
+ * reopen a protected page themselves. Reserving, committing, protecting,
+ * decommitting and the queries are tested as before; that a fault arrives,
+ * and what it arrives as, is not, and the log says so.
  */
 #include "host_console.h"
 #include "win32_compat.h"
@@ -208,6 +214,7 @@ static int test_float(void)
 
 static uint8_t*      s_arena;
 static volatile LONG s_commit_faults, s_reopen_faults, s_last_fault_was_write;
+static int           s_no_faults;      /* SELFTEST_NO_FAULTS */
 
 static volatile LONG s_fault_other_code, s_fault_other_count;
 
@@ -246,6 +253,18 @@ static LONG WINAPI arena_fault(EXCEPTION_POINTERS* ep)
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
+/* SELFTEST_NO_FAULTS: what the handler above does for a first touch, done by
+ * the test before it touches (counted with the commit faults it stands for). */
+static void arena_prepare(const volatile void* p)
+{
+    if (!s_no_faults) return;
+    const uintptr_t at = (uintptr_t)p;
+    MEMORY_BASIC_INFORMATION mi;
+    if (VirtualQuery((void*)at, &mi, sizeof mi) && mi.State == MEM_RESERVE &&
+        VirtualAlloc((void*)(at & ~(uintptr_t)(BLOCK - 1)), BLOCK, MEM_COMMIT, PAGE_READWRITE))
+        InterlockedIncrement(&s_commit_faults);
+}
+
 typedef struct touch_job { uint64_t seed; unsigned count; unsigned bad; } touch_job;
 
 /* Writes a value derived from each address at `count` scattered addresses,
@@ -258,6 +277,7 @@ static DWORD WINAPI touch_thread(LPVOID arg)
         const uint64_t at = (rng_next(&s) % (ARENA_BYTES - 8)) & ~(uint64_t)7;
         volatile uint64_t* p = (volatile uint64_t*)(s_arena + at);
         const uint64_t want = at * 0x9E3779B97F4A7C15ull + 1;
+        arena_prepare(p);
         const uint64_t was = *p;
         if (was != 0 && was != want) job->bad++;
         *p = want;
@@ -279,6 +299,8 @@ static unsigned touch_verify(uint64_t seed, unsigned count)
 static int test_arena(void)
 {
     s_state[T_ARENA] = S_RUNNING;
+    if (s_no_faults) say("[arena] SELFTEST_NO_FAULTS: blocks are committed by the tests before they are touched; "
+                         "the delivery of faults is not tested");
     AddVectoredExceptionHandler(1, arena_fault);
     s_arena = (uint8_t*)VirtualAlloc(NULL, ARENA_BYTES, MEM_RESERVE, PAGE_READWRITE);
     if (!s_arena) { say("[arena] 3.5 GB could not be reserved"); return finish(T_ARENA, 0); }
@@ -334,6 +356,7 @@ static int test_protect(void)
     const size_t page = ps3_console_page_size();
     uint8_t* block = s_arena + 0x40000000u;            /* 1 GB in: nothing has touched it */
     volatile uint32_t* word = (volatile uint32_t*)(block + page);
+    arena_prepare(word);
     *word = 0xC0FFEE01u;                                /* commits the block */
     DWORD old = 0;
     if (!VirtualProtect(block + page, page, PAGE_READONLY, &old)) { say("[protect] a page could not be made read-only"); ok = 0; }
@@ -343,6 +366,13 @@ static int test_protect(void)
     if (*word != 0xC0FFEE01u) { say("[protect] a read-only page lost its contents"); ok = 0; }
     const LONG before = s_reopen_faults;
     s_last_fault_was_write = -1;
+    if (s_no_faults) {
+        /* no fault to reopen the page on: the test does what the handler would */
+        if (!VirtualProtect(block + page, page, PAGE_READWRITE, &old)) { say("[protect] a read-only page could not be reopened"); ok = 0; }
+        if (old != PAGE_READONLY) { say("[protect] the page's old protection was not reported read-only (0x%x)", (unsigned)old); ok = 0; }
+        InterlockedIncrement(&s_reopen_faults);
+        s_last_fault_was_write = 1;
+    }
     *word = 0xC0FFEE02u;                                /* faults; the handler reopens the page; the store re-runs */
     if (s_reopen_faults != before + 1) { say("[protect] a write to a read-only page raised %ld faults, expected 1", (long)(s_reopen_faults - before)); ok = 0; }
     if (s_last_fault_was_write != 1) { say("[protect] the fault was not reported as a write (%ld)", (long)s_last_fault_was_write); ok = 0; }
@@ -357,6 +387,7 @@ static int test_protect(void)
     VirtualQuery(block + page, &mi, sizeof mi);
     if (mi.State != MEM_RESERVE) { say("[protect] a decommitted page is not reported reserved"); ok = 0; }
     const LONG commits = s_commit_faults;
+    arena_prepare(word);
     if (*word != 0) { say("[protect] a recommitted page was not zero (0x%08x)", (unsigned)*word); ok = 0; }
     if (s_commit_faults != commits + 1) { say("[protect] reading a decommitted page raised %ld commit faults, expected 1", (long)(s_commit_faults - commits)); ok = 0; }
     say("[protect] read-only, reopen on write, decommit and recommit: %s", ok ? "as on Windows" : "see above");
@@ -381,7 +412,10 @@ static int test_volume(void)
     const size_t bytes = megabytes << 20;
     const LONG commits = s_commit_faults;
     const double t0 = now_s();
-    for (size_t i = 0; i < bytes; i += 8) *(uint64_t*)(at + i) = (uint64_t)i ^ 0x5555AAAA5555AAAAull;
+    for (size_t i = 0; i < bytes; i += 8) {
+        if (s_no_faults && !(i & (BLOCK - 1))) arena_prepare(at + i);
+        *(uint64_t*)(at + i) = (uint64_t)i ^ 0x5555AAAA5555AAAAull;
+    }
     const double t1 = now_s();
     size_t wrong = 0;
     for (size_t i = 0; i < bytes; i += 8) wrong += *(uint64_t*)(at + i) != ((uint64_t)i ^ 0x5555AAAA5555AAAAull);
@@ -395,6 +429,7 @@ static int test_volume(void)
     if (!s_arena) { say("[volume] the arena could not be reserved a second time"); ok = 0; }
     else {
         volatile uint64_t* p = (volatile uint64_t*)(s_arena + 0x80000000u);
+        arena_prepare(p);
         if (*p != 0) { say("[volume] memory of a new arena was not zero"); ok = 0; }
         VirtualFree(s_arena, 0, MEM_RELEASE);
         s_arena = NULL;
@@ -968,6 +1003,7 @@ int main(int argc, char** argv)
     (void)argc; (void)argv;
     ps3_console_init("selftest");
     say("[selftest] ps3recomp console self-test starts; data in %s", ps3_console_data_dir());
+    s_no_faults = getenv("SELFTEST_NO_FAULTS") != NULL;
 
     HANDLE tests = CreateThread(NULL, (SIZE_T)8 << 20, tests_thread, NULL, 0, NULL);
     if (!tests) { say("[selftest] the test thread could not be created: running the tests here"); tests_thread(NULL); }
