@@ -1,7 +1,8 @@
 #!/bin/bash
 # PkgTool, the program that writes PlayStation 4 packages, built from
 # LibOrbisPkg's source (LGPL-3.0, github.com/maxton/LibOrbisPkg) with two
-# corrections. A program of its own: nothing of it is linked into the port.
+# corrections and one verb more. A program of its own: nothing of it is linked
+# into the port.
 #
 #   bash tools/ps4/build-pkgtool.sh <output folder> [work folder]
 #
@@ -26,6 +27,9 @@
 #     for a whole 64 KiB sector. Newer .NET returns less at a time, and the
 #     rest of the buffer kept the previous sector. (The packages made here
 #     are not compressed; this is for reading others.)
+# The verb, pkg_compare (tools/ps4/pkgtool/PkgCompare.cs): every file of a
+# package against the file on disk it was made from, read out of the package
+# and compared without extracting anything.
 set -euo pipefail
 out=${1:?usage: build-pkgtool.sh <output folder> [work folder]}
 work=${2:-$out-work}
@@ -44,6 +48,10 @@ sed -i 's|e.DataSize = (uint)(pkgSize / 0x10000L) \* 4;|e.DataSize = (uint)(pkgS
 sed -i 's|^\( *\)ds.Read(output, 0, hdr.BlockSz);|\1for (int have = 0, got; have < hdr.BlockSz \&\& (got = ds.Read(output, have, hdr.BlockSz - have)) > 0; have += got) { }|' "$reader"
 grep -q '\* 4 + 0x1000;' "$builder" || { echo "the chunk hash table's sizing is not where it was: $builder" >&2; exit 1; }
 grep -q 'have += got' "$reader" || { echo "the sector read is not where it was: $reader" >&2; exit 1; }
+program="$src/PkgTool/Program.cs"
+cp "$(dirname "$0")/pkgtool/PkgCompare.cs" "$src/PkgTool.Core/PkgCompare.cs"
+sed -i 's|^\( *\)Verb.Run(Verbs, args, AppDomain.CurrentDomain.FriendlyName);|\1if (args.Length > 0 \&\& args[0] == "pkg_compare") Environment.Exit(PkgCompare.Run(args));\n\1Verb.Run(Verbs, args, AppDomain.CurrentDomain.FriendlyName);|' "$program"
+grep -q 'PkgCompare.Run' "$program" || { echo "the tool's entry is not where it was: $program" >&2; exit 1; }
 
 # the SDK's own first-run files and its package cache, out of the home folder
 export DOTNET_CLI_HOME="$work/home" NUGET_PACKAGES="$work/nuget"
@@ -65,9 +73,14 @@ else
     "$dotnet" publish "$src/PkgTool.Core/PkgTool.Core.csproj" -c Release -o "$out" -v quiet 2>&1 | { grep -v 'warning' || true; } | tail -15
 fi
 cp "$src/LICENSE.txt" "$out/LICENSE-LibOrbisPkg.txt"
-{ echo "PkgTool from LibOrbisPkg, commit $commit, with the two changes"
-  echo "tools/ps4/build-pkgtool.sh of ps3recomp describes (as a patch below)."
+{ echo "PkgTool from LibOrbisPkg (https://github.com/maxton/LibOrbisPkg), commit"
+  echo "$commit, with the changes that"
+  echo "tools/ps4/build-pkgtool.sh of ps3recomp describes: the patch below, and the"
+  echo "file PkgTool.Core/PkgCompare.cs after it."
   echo
   git -C "$src" diff
+  echo
+  echo "=== PkgTool.Core/PkgCompare.cs ==="
+  cat "$src/PkgTool.Core/PkgCompare.cs"
 } > "$out/SOURCE-LibOrbisPkg.txt"
 ls "$out" | tr '\n' ' '; echo
