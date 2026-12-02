@@ -131,6 +131,10 @@ void ps3_console_init(const char* title)
 }
 
 const char* ps3_console_data_dir(void) { return s_data_dir; }
+/* One folder for both: a homebrew title's files are on the SD card, which it
+ * can write (a title packed with a read-only file system of its own would
+ * name that here). */
+const char* ps3_console_content_dir(void) { return s_data_dir; }
 
 /* exit(), from anywhere (the guest's sys_process_exit ends in it): libnx's,
  * with the status as the log's last line, which is what a script waits for. */
