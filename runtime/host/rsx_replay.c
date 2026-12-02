@@ -79,6 +79,13 @@ static int setenv(const char* k, const char* v, int overwrite)
     return _putenv_s(k, v) ? -1 : 0;
 }
 static int unsetenv(const char* k) { return _putenv_s(k, "") ? -1 : 0; }
+#elif defined(PS3RECOMP_VULKAN_ENGINE_CONSOLE)
+/* A games console (runtime/platform/host_console.h): the arenas are reserved
+ * and committed through the shim, as on Windows, and the backend is the
+ * draw engine over the console's Vulkan driver. */
+#include "../platform/win32_compat.h"
+#include "../../libs/video/rsx_vulkan_engine.h"
+#define REPLAY_CONSOLE 1
 #else
 #include <sys/mman.h>
 #endif
@@ -580,7 +587,14 @@ int main(int argc, char** argv)
     /* The backend dumps every `every`-th present it is handed; presents
      * before `from` are skipped by turning the dump off until then. */
     setenv("PS3RECOMP_METAL_HEADLESS", "1", 1);
+#ifdef REPLAY_CONSOLE
+    /* RSX_REPLAY_SHOW=1: on the console's display as well, through the
+     * engine's swap chain (a console has no desktop to keep a window off). */
+    { const char* show = getenv("RSX_REPLAY_SHOW");
+      setenv("PS3RECOMP_D3D12_HEADLESS", (show && *show && *show != '0') ? "0" : "1", 1); }
+#else
     setenv("PS3RECOMP_D3D12_HEADLESS", "1", 1);
+#endif
     /* The regression's references predate RSX_ANISO: compare without it
      * unless asked. */
     setenv("RSX_ANISO", "1", 0);
@@ -597,7 +611,7 @@ int main(int argc, char** argv)
     if (!getenv("RSX_ASYNC_SHADERS")) setenv("RSX_ASYNC_SHADERS", "0", 1);
 
     for (int l = 0; l < 2; l++) {
-#ifdef _WIN32
+#if defined(_WIN32) || defined(REPLAY_CONSOLE)
         s_arena[l] = (u8*)VirtualAlloc(NULL, ARENA_BYTES, MEM_RESERVE, PAGE_READWRITE);
         s_have[l] = (u8*)calloc(NPAGES / 8, 1);
         s_gen[l] = (u32*)calloc(NPAGES, sizeof(u32));
@@ -617,6 +631,10 @@ int main(int argc, char** argv)
     if (use_vulkan ? rsx_vulkan_engine_init(1280, 720, "rsx_replay") != 0
                    : rsx_d3d12_engine_init(1280, 720, "rsx_replay") != 0) {
         fprintf(stderr, "%s engine backend init failed\n", use_vulkan ? "Vulkan" : "D3D12"); return 1;
+    }
+#elif defined(REPLAY_CONSOLE)
+    if (rsx_vulkan_engine_init(1280, 720, "rsx_replay") != 0) {
+        fprintf(stderr, "Vulkan engine backend init failed\n"); return 1;
     }
 #else
     if (rsx_metal_backend_init(1280, 720, "rsx_replay") != 0) {
@@ -726,7 +744,7 @@ int main(int argc, char** argv)
             u8 loc; u32 off;
             if (!rd(&loc, 1) || !rd(&off, 4) || loc > 1) break;
             const u64 pg = off / RSX_CAPTURE_PAGE;
-#ifdef _WIN32
+#if defined(_WIN32) || defined(REPLAY_CONSOLE)
             if (!(s_have[loc][pg >> 3] & (1u << (pg & 7))) &&
                 !VirtualAlloc(s_arena[loc] + off, RSX_CAPTURE_PAGE, MEM_COMMIT, PAGE_READWRITE)) break;
 #endif
@@ -805,6 +823,8 @@ int main(int argc, char** argv)
     free(s_mem);
 #ifdef _WIN32
     if (use_vulkan) rsx_vulkan_engine_shutdown(); else rsx_d3d12_engine_shutdown();
+#elif defined(REPLAY_CONSOLE)
+    rsx_vulkan_engine_shutdown();
 #endif
     return 0;
 }

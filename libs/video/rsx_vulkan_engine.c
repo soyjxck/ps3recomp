@@ -764,8 +764,25 @@ static void blk_give(MemBlock* b, VkDeviceSize off, VkDeviceSize size)
 #define READ_MEM (HOST_MEM | VK_MEMORY_PROPERTY_HOST_CACHED_BIT)    /* what the CPU reads */
 static int mem_alloc(const VkMemoryRequirements* req, VkMemoryPropertyFlags want, int image, MemAlloc* out)
 {
-    const int type = mem_type(req->memoryTypeBits, want);
-    if (type < 0) return 0;
+    int type = mem_type(req->memoryTypeBits, want);
+    /* A driver for a GPU that shares the system's memory may name one memory
+     * type for everything and not call it device-local (NVK on the Switch's
+     * Tegra): what was wanted on the device goes where there is memory. */
+    if (type < 0 && (want & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))
+        type = mem_type(req->memoryTypeBits, want & ~(VkMemoryPropertyFlags)VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    if (type < 0) {
+        /* A driver whose memory types do not include what was asked: said once, with what it has. */
+        static int said = 0;
+        if (!said && ++said) {
+            fprintf(stderr, "[rsx engine/vulkan] no memory type with properties 0x%x among types 0x%x; the device has:",
+                    (unsigned)want, (unsigned)req->memoryTypeBits);
+            for (u32 i = 0; i < s_memprops.memoryTypeCount; i++)
+                fprintf(stderr, " %u:0x%x(heap %u)", i, (unsigned)s_memprops.memoryTypes[i].propertyFlags,
+                        (unsigned)s_memprops.memoryTypes[i].heapIndex);
+            fprintf(stderr, "\n");
+        }
+        return 0;
+    }
     const int host = (want & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0;
     /* (what the CPU reads is little: query counts, a frame grabbed) */
     const VkDeviceSize bsize = (want & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) ? (VkDeviceSize)1 << 20

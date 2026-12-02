@@ -565,6 +565,9 @@ if(PS3RECOMP_CONSOLE AND PS3RECOMP_CONSOLE_VULKAN)
         message(FATAL_ERROR "PS3RECOMP_VULKAN_INCLUDE_DIR must name the directory holding "
             "vulkan/vulkan.h of the console's Vulkan driver")
     endif()
+    if(NOT glslang_FOUND)   # the lookup above is for UNIX: a console's platform need not be one to CMake
+        find_package(glslang CONFIG QUIET)
+    endif()
     if(NOT (glslang_FOUND AND TARGET glslang::glslang AND TARGET glslang::SPIRV))
         message(FATAL_ERROR "glslang built for the console was not found (the Vulkan engine "
             "translates guest shaders with it): add its prefix to CMAKE_FIND_ROOT_PATH")

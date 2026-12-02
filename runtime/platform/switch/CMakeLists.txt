@@ -172,3 +172,22 @@ if(PS3RECOMP_VULKAN_INCLUDE_DIR AND EXISTS "${PS3RECOMP_VULKAN_INCLUDE_DIR}/vulk
     ps3_switch_program(console_selftest NAME selftest TITLE_ID 0x0100D0D300020000 HEAP_MB 768)
     message(STATUS "  Switch:       console_selftest_nsp")
 endif()
+
+# The frame replay (runtime/host/rsx_replay.c) as a title: a capture played
+# back through the draw engine and the driver, headless, its presented frames
+# written beside it. rsx_replay.cfg in sdmc:/switch/rsx_replay/ gives the
+# arguments ("arg <capture>", "arg --out", "arg <prefix>", ...). The main
+# thread translates the capture's shaders (glslang recurses deeply), and the
+# driver's memory is the heap's.
+if(PS3RECOMP_CONSOLE_VULKAN AND ZLIB_FOUND)
+    add_executable(rsx_replay EXCLUDE_FROM_ALL
+        "${_root}/runtime/host/rsx_replay.c"
+        "${_root}/runtime/host/host_stubs.c")
+    target_include_directories(rsx_replay PRIVATE "${_root}/libs/video" "${_root}/include")
+    target_link_libraries(rsx_replay PRIVATE ps3recomp_runtime)
+    set_target_properties(rsx_replay PROPERTIES LINKER_LANGUAGE CXX)
+    ps3_switch_program(rsx_replay NAME rsx_replay TITLE_ID 0x0100D0D300030000
+        MAIN_SOURCE "${_root}/runtime/host/rsx_replay.c"
+        HEAP_MB 1536 MAIN_STACK 0x2000000)
+    message(STATUS "  Switch:       rsx_replay_nsp")
+endif()

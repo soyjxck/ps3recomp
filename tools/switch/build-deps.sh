@@ -8,7 +8,7 @@
 #
 #   Vulkan-Headers   what the draw engine is compiled against (the driver, a
 #                    Mesa NVK build for the Switch, brings no loader and is
-#                    linked into the title: see docs/SWITCH.md for building it)
+#                    linked into the title: see docs/SWITCH.md)
 #   glslang          the Vulkan engine translates guest shaders (HLSL -> SPIR-V)
 #                    with it at run time, with SPIRV-Tools for the legalisation
 #                    HLSL needs
@@ -117,12 +117,20 @@ PY
     tar -xzf "$work/spirv-headers-$spirv_headers_commit.tar.gz" \
         -C "$source_dir/External/spirv-tools/external/spirv-headers" --strip-components=1
     # UNIX: devkitPro's platform is neither Windows nor a Unix to CMake, and
-    # glslang's OS layer for it is the pthreads one.
+    # glslang's OS layer for it is the pthreads one. The warnings are silenced
+    # in the Release flags and not in CMAKE_CXX_FLAGS: those carry the
+    # toolchain's own (-mtp=soft among them, without which thread-local
+    # storage is read through a register libnx does not set).
     configure "$source_dir" "$work/glslang-build" -DUNIX=1 \
         -DENABLE_OPT=ON -DALLOW_EXTERNAL_SPIRV_TOOLS=OFF -DBUILD_EXTERNAL=ON -DENABLE_HLSL=ON \
         -DENABLE_GLSLANG_BINARIES=OFF -DGLSLANG_TESTS=OFF -DENABLE_GLSLANG_JS=OFF \
         -DSPIRV_SKIP_EXECUTABLES=ON -DSPIRV_SKIP_TESTS=ON -DSPIRV_WERROR=OFF \
-        -DSPIRV_TOOLS_BUILD_STATIC=ON -DCMAKE_CXX_FLAGS="-w"
+        -DSPIRV_TOOLS_BUILD_STATIC=ON \
+        -DCMAKE_C_FLAGS_RELEASE="-O2 -DNDEBUG -w" -DCMAKE_CXX_FLAGS_RELEASE="-O2 -DNDEBUG -w"
+    if ! grep -q -- "-mtp=soft" "$work/glslang-build/build.ninja"; then
+        echo "the toolchain's flags did not reach the glslang build" >&2
+        exit 1
+    fi
     build "$work/glslang-build"
     echo "$glslang_version" > "$deps/.glslang-version"
 fi

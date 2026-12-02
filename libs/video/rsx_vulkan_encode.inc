@@ -1715,11 +1715,30 @@ static void eng_readback(void* user, u32 surface, u32 x, u32 y, u32 w, u32 h, vo
     obj_layout(o, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
     s_bar_global = 1;
     bar_flush();
-    VkBufferImageCopy c = {0};
-    c.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT; c.imageSubresource.layerCount = 1;
-    c.imageOffset.x = (int32_t)x; c.imageOffset.y = (int32_t)y;
-    c.imageExtent.width = w; c.imageExtent.height = h; c.imageExtent.depth = 1;
-    vkCmdCopyImageToBuffer(s_cmd, o->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, s_rb_buf, 1, &c);
+    /* RSX_VK_READBACK_STRIPES=<n> (1..16, default 1): the copy as n regions
+     * side by side. The same bytes arrive either way; it is for a driver, or
+     * an emulator of the GPU under it, whose copy of a whole drawn image goes
+     * wrong where a part's does not (docs/SWITCH.md has the case). */
+    static int stripes = 0;
+    if (!stripes) {
+        const char* e = getenv("RSX_VK_READBACK_STRIPES");
+        stripes = e ? atoi(e) : 1;
+        if (stripes < 1) stripes = 1;
+        if (stripes > 16) stripes = 16;
+    }
+    VkBufferImageCopy c[16]; u32 nc = 0;
+    for (u32 k = 0; k < (u32)stripes; k++) {
+        const u32 x0 = (u32)((u64)w * k / (u32)stripes), x1 = (u32)((u64)w * (k + 1) / (u32)stripes);
+        if (x1 == x0) continue;
+        VkBufferImageCopy* r = &c[nc++];
+        memset(r, 0, sizeof *r);
+        r->bufferOffset = (VkDeviceSize)x0 * bpp;
+        if (stripes > 1) { r->bufferRowLength = w; r->bufferImageHeight = h; }
+        r->imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT; r->imageSubresource.layerCount = 1;
+        r->imageOffset.x = (int32_t)(x + x0); r->imageOffset.y = (int32_t)y;
+        r->imageExtent.width = x1 - x0; r->imageExtent.height = h; r->imageExtent.depth = 1;
+    }
+    vkCmdCopyImageToBuffer(s_cmd, o->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, s_rb_buf, nc, c);
     s_bar_global = 1; bar_flush();
     s_cmd = saved;
     vkEndCommandBuffer(s_aux_cmd);
