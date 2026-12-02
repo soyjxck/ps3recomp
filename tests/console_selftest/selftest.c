@@ -367,10 +367,15 @@ static _Thread_local unsigned t_mark;
 static _Thread_local unsigned t_mark_other;   /* a second one, for the distance between the two */
 static volatile LONG s_thread_bad;
 
-/* Uses `depth` KiB of stack, a frame at a time. */
+/* Uses `depth` KiB of stack, a frame at a time. The frame's address is given
+ * away each time: left to itself the compiler keeps only the two bytes that
+ * are written, and 6 MB of frames came to about 100 KiB of stack (measured
+ * under hosttest, PS3_CONSOLE_STACK_REPORT). */
+static void* s_stack_sink;
 static unsigned __attribute__((noinline)) stack_use(unsigned depth, unsigned mark)
 {
     volatile uint8_t frame[1024];
+    __atomic_store_n(&s_stack_sink, (void*)frame, __ATOMIC_RELAXED);
     frame[0] = (uint8_t)mark; frame[1023] = (uint8_t)depth;
     if (depth == 0) return frame[0];
     return stack_use(depth - 1, mark) + (frame[1023] & 0u);
@@ -391,7 +396,30 @@ static DWORD WINAPI worker_thread(LPVOID arg)
     return job->index;
 }
 
-static void* raw_thread(void* arg) { worker_thread(arg); return NULL; }
+static volatile LONG s_raw_uncut;
+#if defined(__GLIBC__)
+/* glibc's own (declared here: <pthread.h> is read before this file can ask for the GNU names) */
+extern int pthread_getattr_np(pthread_t thread, pthread_attr_t* attributes);
+#endif
+
+static void* raw_thread(void* arg)
+{
+#if defined(__GLIBC__)
+    /* Where the C library can say what stack a thread was given (the Linux
+     * stand-in): a request for 256 MB made with pthread_create itself came
+     * out cut to the console's size, as one made through CreateThread does. */
+    pthread_attr_t self;
+    if (pthread_getattr_np(pthread_self(), &self) == 0) {
+        size_t bytes = 0;
+        void* base = NULL;
+        pthread_attr_getstack(&self, &base, &bytes);
+        pthread_attr_destroy(&self);
+        if (bytes > ps3_console_thread_stack((size_t)256 << 20) + ((size_t)1 << 20)) InterlockedIncrement(&s_raw_uncut);
+    }
+#endif
+    worker_thread(arg);
+    return NULL;
+}
 
 static int test_threads(void)
 {
@@ -456,9 +484,9 @@ static int test_threads(void)
             if (raw_ok[i] && pthread_join(raw[i], NULL) == 0) raw_made++;
         if (round == 0) nap_ms(2500);   /* a console keeps a returned stack aside for a moment */
     }
-    say("[threads] %d of %d pthread_create threads asking for 256 MB ran, %ld checks failed", raw_made, LARGE * 2,
-        (long)s_thread_bad);
-    return finish(T_THREADS, ok && made == ALL && raw_made == LARGE * 2 && s_thread_bad == 0);
+    say("[threads] %d of %d pthread_create threads asking for 256 MB ran, %ld checks failed, %ld of them on a stack "
+        "that was not cut down", raw_made, LARGE * 2, (long)s_thread_bad, (long)s_raw_uncut);
+    return finish(T_THREADS, ok && made == ALL && raw_made == LARGE * 2 && s_thread_bad == 0 && s_raw_uncut == 0);
 }
 
 /* ---- speed: numbers to compare with a desktop, never a failure ---------------------------- */

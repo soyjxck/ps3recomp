@@ -56,9 +56,19 @@ int ps3_console_pthread_create(pthread_t* thread, const pthread_attr_t* attribut
     void* placed = NULL;
     int detach = PTHREAD_CREATE_JOINABLE;
     if (attributes) {
-        size_t placed_bytes = 0;
         pthread_attr_getstacksize(attributes, &asked);
-        pthread_attr_getstack(attributes, &placed, &placed_bytes);
+        /* The address by itself, not pthread_attr_getstack: glibc's getstack
+         * answers with an address for attributes that place no stack (the
+         * size taken off nothing), and every sized request then looked like
+         * a stack the caller had placed and went through uncut. */
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+#endif
+        pthread_attr_getstackaddr(attributes, &placed);
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
         pthread_attr_getdetachstate(attributes, &detach);
     }
     if (placed) {
