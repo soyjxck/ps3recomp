@@ -106,7 +106,7 @@ Each keeps its files in `sdmc:/switch/<name>/` and ends its log with
 | --- | --- | --- |
 | `ps3recomp_boot_smoke_nsp` | `boot_smoke` | the boot smoke test: loads `smoke.elf` (the build leaves it in `smoke/`; copy it to the title's folder), runs lifted code, a guest thread, three frames on the null backend |
 | `console_selftest_nsp` | `selftest` | `tests/console_selftest`: files, float, memory, threads, sound, pad, display. `selftest.env` carries its switches; `SELFTEST_NO_FAULTS=1` where faults are not handed back |
-| `rsx_replay_nsp` | `rsx_replay` | the frame replay: a capture through the draw engine and the driver, frames written as PPM. `rsx_replay.cfg` gives the environment and the arguments, a line each: `KEY=VALUE` or `arg <text>`. `RSX_REPLAY_SHOW=1` puts the frames on the display as well; `PS3RECOMP_SPIRV_CACHE=<folder>` keeps the translated shaders for the next run |
+| `rsx_replay_nsp` | `rsx_replay` | the frame replay: a capture through the draw engine and the driver, frames written as PPM. `rsx_replay.args` is its command line (`<capture> --out <prefix> --every 10`) and `rsx_replay.env` its environment: `RSX_REPLAY_SHOW=1` puts the frames on the display as well, `PS3RECOMP_SPIRV_CACHE=<folder>` keeps the translated shaders for the next run |
 | `console_vkprobe_nsp` | `vkprobe` | `tests/console_vkprobe`: the image copies and shader reads the draw engine depends on, each a check with a known answer; the exit status is the number that failed |
 
 ## State

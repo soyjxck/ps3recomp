@@ -79,15 +79,21 @@ static int setenv(const char* k, const char* v, int overwrite)
     return _putenv_s(k, v) ? -1 : 0;
 }
 static int unsetenv(const char* k) { return _putenv_s(k, "") ? -1 : 0; }
-#elif defined(PS3RECOMP_VULKAN_ENGINE_CONSOLE)
-/* A games console (runtime/platform/host_console.h): the arenas are reserved
- * and committed through the shim, as on Windows, and the backend is the
- * draw engine over the console's Vulkan driver. */
-#include "../platform/win32_compat.h"
-#include "../../libs/video/rsx_vulkan_engine.h"
-#define REPLAY_CONSOLE 1
 #else
 #include <sys/mman.h>
+#include "../platform/host_console.h"
+#ifdef PS3RECOMP_HOST_CONSOLE
+/* A games console: the arenas are reserved and committed a page at a time as
+ * on Windows (there is no memory behind a mapping until it is committed), the
+ * backend is the Vulkan draw engine on the console's display, and with no
+ * command line the arguments are a line of text in the title's folder. */
+#include "../platform/win32_compat.h"
+#include "../../libs/video/rsx_vulkan_engine.h"
+#define REPLAY_COMMITS_PAGES 1
+#endif
+#endif
+#ifdef _WIN32
+#define REPLAY_COMMITS_PAGES 1
 #endif
 
 #include "ps3emu/ps3types.h"
@@ -382,7 +388,7 @@ static int replay_apply_page(const u8* rec)
     u32 off; memcpy(&off, rec + 1, 4);
     if (loc > 1) return 0;
     const u64 pg = off / RSX_CAPTURE_PAGE;
-#ifdef _WIN32
+#ifdef REPLAY_COMMITS_PAGES
     if (!(s_have[loc][pg >> 3] & (1u << (pg & 7))) &&
         !VirtualAlloc(s_arena[loc] + off, RSX_CAPTURE_PAGE, MEM_COMMIT, PAGE_READWRITE)) return 0;
 #endif
@@ -537,10 +543,40 @@ static void fifo_drain(u32 put)
     }
 }
 
+#ifdef PS3RECOMP_HOST_CONSOLE
+/* <data folder>rsx_replay.args: what a command line would have said, words
+ * apart by blanks, paths written out in full (there is no folder to be in). */
+static int console_args(char*** argv_out)
+{
+    static char text[4096];
+    static char* words[64];
+    char path[512];
+    snprintf(path, sizeof path, "%srsx_replay.args", ps3_console_data_dir());
+    words[0] = (char*)"rsx_replay";
+    int n = 1;
+    FILE* f = fopen(path, "rb");
+    if (!f) {
+        fprintf(stderr, "no %s: nothing to replay\n", path);
+    } else {
+        const size_t got = fread(text, 1, sizeof text - 1, f);
+        fclose(f);
+        text[got] = 0;
+        for (char* w = strtok(text, " \t\r\n"); w && n < 63; w = strtok(NULL, " \t\r\n")) words[n++] = w;
+    }
+    words[n] = NULL;
+    *argv_out = words;
+    return n;
+}
+#endif
+
 int main(int argc, char** argv)
 {
     const char* cap = NULL; int fifo = 0; const char* out = NULL; const char* surf = NULL;
     long every = 1, last = 0, from = 0, bench = 0, hold = -1, hold_n = 0;
+#ifdef PS3RECOMP_HOST_CONSOLE
+    ps3_console_init("rsx_replay");
+    argc = console_args(&argv);
+#endif
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--out") && i + 1 < argc) out = argv[++i];
         else if (!strcmp(argv[i], "--every") && i + 1 < argc) every = atol(argv[++i]);
@@ -587,7 +623,7 @@ int main(int argc, char** argv)
     /* The backend dumps every `every`-th present it is handed; presents
      * before `from` are skipped by turning the dump off until then. */
     setenv("PS3RECOMP_METAL_HEADLESS", "1", 1);
-#ifdef REPLAY_CONSOLE
+#ifdef PS3RECOMP_HOST_CONSOLE
     /* RSX_REPLAY_SHOW=1: on the console's display as well, through the
      * engine's swap chain (a console has no desktop to keep a window off). */
     { const char* show = getenv("RSX_REPLAY_SHOW");
@@ -611,7 +647,7 @@ int main(int argc, char** argv)
     if (!getenv("RSX_ASYNC_SHADERS")) setenv("RSX_ASYNC_SHADERS", "0", 1);
 
     for (int l = 0; l < 2; l++) {
-#if defined(_WIN32) || defined(REPLAY_CONSOLE)
+#ifdef REPLAY_COMMITS_PAGES
         s_arena[l] = (u8*)VirtualAlloc(NULL, ARENA_BYTES, MEM_RESERVE, PAGE_READWRITE);
         s_have[l] = (u8*)calloc(NPAGES / 8, 1);
         s_gen[l] = (u32*)calloc(NPAGES, sizeof(u32));
@@ -632,7 +668,7 @@ int main(int argc, char** argv)
                    : rsx_d3d12_engine_init(1280, 720, "rsx_replay") != 0) {
         fprintf(stderr, "%s engine backend init failed\n", use_vulkan ? "Vulkan" : "D3D12"); return 1;
     }
-#elif defined(REPLAY_CONSOLE)
+#elif defined(PS3RECOMP_HOST_CONSOLE)
     if (rsx_vulkan_engine_init(1280, 720, "rsx_replay") != 0) {
         fprintf(stderr, "Vulkan engine backend init failed\n"); return 1;
     }
@@ -744,7 +780,7 @@ int main(int argc, char** argv)
             u8 loc; u32 off;
             if (!rd(&loc, 1) || !rd(&off, 4) || loc > 1) break;
             const u64 pg = off / RSX_CAPTURE_PAGE;
-#if defined(_WIN32) || defined(REPLAY_CONSOLE)
+#ifdef REPLAY_COMMITS_PAGES
             if (!(s_have[loc][pg >> 3] & (1u << (pg & 7))) &&
                 !VirtualAlloc(s_arena[loc] + off, RSX_CAPTURE_PAGE, MEM_COMMIT, PAGE_READWRITE)) break;
 #endif
@@ -823,8 +859,10 @@ int main(int argc, char** argv)
     free(s_mem);
 #ifdef _WIN32
     if (use_vulkan) rsx_vulkan_engine_shutdown(); else rsx_d3d12_engine_shutdown();
-#elif defined(REPLAY_CONSOLE)
+#endif
+#ifdef PS3RECOMP_HOST_CONSOLE
     rsx_vulkan_engine_shutdown();
+    ps3_console_exit(0);
 #endif
     return 0;
 }
