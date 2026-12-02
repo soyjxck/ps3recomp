@@ -150,6 +150,8 @@ static void guest_strcpy(char* dst, uint32_t gaddr, size_t cap)
  * translators. (extern "C" is ill-formed at block scope.) */
 extern "C" void ps3_vfs_ps3game_fallback(char* path, size_t cap);
 
+static FILE* fs_tmpfile(void);   /* a file with no name (below) */
+
 /* Translate a guest path to a host path under ppu_vfs_root. Known PS3 mount
  * prefixes are stripped; the rest is appended to the root. */
 static void host_path(char* out, size_t cap, const char* guest)
@@ -466,7 +468,7 @@ static void cellFsSdataOpen(ppu_context* ctx)
         }
         char dmagic[4] = {0};
         if (dec_sz >= 4) memcpy(dmagic, dec, 4);
-        FILE* tf = tmpfile();
+        FILE* tf = fs_tmpfile();
         if (!tf || fwrite(dec, 1, dec_sz, tf) != dec_sz) {
             if (tf) fclose(tf); free(dec);
             ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_EIO; return;
@@ -508,6 +510,25 @@ static void cellFsClose(ppu_context* ctx)
     }
     if (f) fclose(f);
     ctx->gpr[3] = CELL_OK;
+}
+
+/* A file with no name, to hold a container that was decrypted in memory. A
+ * console's C library may have no tmpfile (the PlayStation 5's exports none)
+ * and the console no folder for temporary files: there it is a file in the
+ * title's folder whose name is taken away while it is open. */
+static FILE* fs_tmpfile(void)
+{
+#ifdef PS3RECOMP_HOST_CONSOLE
+    static unsigned s_serial;
+    char path[1200];
+    snprintf(path, sizeof path, "%sps3recomp-%u.tmp", ps3_console_data_dir(),
+             __atomic_fetch_add(&s_serial, 1u, __ATOMIC_RELAXED));
+    FILE* f = fopen(path, "w+b");
+    if (f) remove(path);
+    return f;
+#else
+    return tmpfile();
+#endif
 }
 
 /* Pre-fault a guest range so the kernel can write into it.

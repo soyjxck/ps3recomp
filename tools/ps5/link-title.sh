@@ -92,6 +92,35 @@ stub libSceAgcDriver vendor/ps5/sdk/stubs/agc_driver_canary_link_stub.c
 source "$vulkan/tools/radv-link.sh"
 radv_link_recipe "$vulkan" "$sdk" "$archive" || exit 2
 
+# The C library names this runtime and the ports built on it use beyond the
+# driver's, which no module a title loads exports or which are refused to a
+# title: the log's "is this a terminal" (isatty), and what the C++ library's
+# std::filesystem stands on (realpath, getcwd), with tmpfile and umask for
+# good measure. Each is bound to the platform layer's stand-in where it has
+# one and the recipe has not bound it already, and kept local to the title,
+# as the recipe does for its own. pathconf has no stand-in there: the
+# runtime's PS5 host answers it (ps3_ps5_pathconf, runtime/platform/ps5).
+standins=$("$sdk/bin/llvm-nm" --defined-only "$sdk/target/lib/libps5platform.a" 2> /dev/null |
+    awk '$2 == "T" && index($3, "ps5_") == 1 { print substr($3, 5) }' | sort -u) || standins=
+recipe_bound=$(printf '%s\n' "${radv_link_flags[@]}" | sed -n 's/^--defsym=\([^=]*\)=.*/\1/p')
+title_flags=()
+: > "$work/title-local.names"
+bind() { # bind <name> <the function that answers it>
+    title_flags+=("--defsym=$1=$2")
+    echo "$1" >> "$work/title-local.names"
+}
+for libc_name in isatty realpath getcwd tmpfile umask; do
+    if grep -qx "$libc_name" <<< "$recipe_bound"; then continue; fi
+    if grep -qx "$libc_name" <<< "$standins"; then bind "$libc_name" "ps5_$libc_name"; fi
+done
+bind pathconf ps3_ps5_pathconf
+{
+    echo '{ local:'
+    sed 's/.*/    &;/' "$work/title-local.names"
+    echo '};'
+} > "$work/title-local.map"
+title_flags+=(--version-script "$work/title-local.map")
+
 # Objects first, then the title's own archives as one group (they refer to
 # each other), then the driver and the SDK's libraries.
 objects=() archives=()
@@ -109,7 +138,7 @@ group=()
 (( ${#archives[@]} )) && group=(--start-group "${archives[@]}" --end-group)
 
 "$sdk/bin/prospero-lld" "${radv_linker_script[@]}" --eh-frame-hdr "${radv_link_flags[@]}" \
-    --wrap=exit \
+    "${title_flags[@]}" --wrap=exit \
     --version-script "$native/app-symbols.map" --exclude-libs=ALL \
     -e _start -o "$work/llvm-pie.elf" \
     "$work/obj/app_crt.o" "${objects[@]}" "${group[@]}" \

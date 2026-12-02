@@ -66,6 +66,19 @@ the desktop hosts in kind:
 - **Thread-locals** are emulated by the console's compiler: an access is a
   call, and each variable is an allocation of its own on each thread, so
   nothing may assume a distance between two (`ps3_indirect_call` did).
+- **The C library** is short of names a desktop's has, and a missing one is
+  not a link error: a stub library defines it, no module a title loads
+  exports it, and the call jumps to address 0. `tools/ps5/link-title.sh`
+  refuses a title with such an import. What the runtime and a C++ port use
+  beyond the driver's own list is bound there to the platform layer's
+  stand-ins (`isatty`, `getcwd`, `realpath`, `tmpfile`, `umask`) or answered
+  by the host (`pathconf`, which the C++ library's `std::filesystem` asks),
+  and the runtime does without the rest on a console: no `sbrk` (the
+  guest-pointer trap, which reserves the low 4 GiB, is a desktop diagnostic),
+  no `timegm` (`cellRtc` counts the days itself), no `_setjmp` (the SPU
+  code's jumps are `sigsetjmp` without the mask). `symlink` is bound by the
+  driver's recipe to a stand-in that always fails: a port that links folders
+  needs a way without.
 
 `PS3RECOMP_CONSOLE=hosttest` builds the same console code paths on Linux
 (`runtime/platform/hosttest`: memory with a console's granularity, capped
@@ -143,6 +156,6 @@ links nothing of it.
   fork 611893f, RADV at PS5 Mesa 1ba9874).
 - Under `hosttest` on Linux the self-test passes: the commit-on-fault arena
   with four threads racing, protection and decommit, 64 threads with capped
-  stacks, the display path on a headless surface.
+  stacks, the display path on a headless surface, the C library names above.
 - The PlayStation 5 host's memory code passes `tools/ps5/test_vm.sh` (above).
 - Nothing has been run on a console yet.

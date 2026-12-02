@@ -31,9 +31,20 @@ int64_t ps3_guest_ticks(int64_t host_ticks);   /* sys_timer.c: the decrementer s
 #if defined(_WIN32)
 #define SPU_SETJMP(env) setjmp(env)
 #define SPU_LONGJMP(env, v) longjmp(env, v)
+#elif defined(__PROSPERO__) || defined(PS3RECOMP_CONSOLE_HOSTTEST)
+/* The PlayStation 5's C library exports no _setjmp. sigsetjmp told not to
+ * save the mask is the same thing, and its kernel library has that; the
+ * Linux stand-in for a console takes this spelling too, so that it is run
+ * somewhere. */
+#define SPU_JMP_BUF sigjmp_buf
+#define SPU_SETJMP(env) sigsetjmp(env, 0)
+#define SPU_LONGJMP(env, v) siglongjmp(env, v)
 #else
 #define SPU_SETJMP(env) _setjmp(env)
 #define SPU_LONGJMP(env, v) _longjmp(env, v)
+#endif
+#ifndef SPU_JMP_BUF
+#define SPU_JMP_BUF jmp_buf
 #endif
 #ifndef _WIN32
 #include <sched.h>   /* sched_yield */
@@ -148,7 +159,7 @@ void spu_ls_watch_slow(uint32_t lsa, int is_write, const uint8_t* p, uint32_t pc
     }
 }
 
-static SPU_TLS jmp_buf s_spu_halt_env;
+static SPU_TLS SPU_JMP_BUF s_spu_halt_env;
 static SPU_TLS int     s_spu_halt_armed = 0;
 
 /* A pooled SPU task thread (spu_workload.c) runs one task after another, so
@@ -351,8 +362,8 @@ int spu_run_with_halt(void (*entry)(spu_context*), spu_context* ctx)
      * outer run's next halt longjmps into this (by then dead) frame, and a
      * stack-local job context skips its coherency unregister (GH3: crashes in
      * spu_coh_notify_write on a freed stack). */
-    jmp_buf outer_env; const int outer_armed = s_spu_halt_armed;
-    if (outer_armed) memcpy(outer_env, s_spu_halt_env, sizeof(jmp_buf));
+    SPU_JMP_BUF outer_env; const int outer_armed = s_spu_halt_armed;
+    if (outer_armed) memcpy(outer_env, s_spu_halt_env, sizeof(SPU_JMP_BUF));
     s_spu_halt_armed = 1;
     g_spu_trampoline_fn = 0;                        /* no stale transfer pending */
     /* Lockstep gate (env SPU_LOCKSTEP, default off): join the round-robin
@@ -401,7 +412,7 @@ int spu_run_with_halt(void (*entry)(spu_context*), spu_context* ctx)
     }
     yz_lockstep_unregister(ctx);   /* leave the ring; hand the token onward */
     s_spu_halt_armed = outer_armed;
-    if (outer_armed) memcpy(s_spu_halt_env, outer_env, sizeof(jmp_buf));
+    if (outer_armed) memcpy(s_spu_halt_env, outer_env, sizeof(SPU_JMP_BUF));
     spu_float_mode_leave(fpcr_outer);
     return halted;
 }

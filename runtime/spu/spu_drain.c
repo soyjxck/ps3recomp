@@ -14,14 +14,22 @@
 #if defined(_WIN32)
 #define SPU_SETJMP(env) setjmp(env)
 #define SPU_LONGJMP(env, v) longjmp(env, v)
+#elif defined(__PROSPERO__) || defined(PS3RECOMP_CONSOLE_HOSTTEST)
+/* as spu_channels.c: no _setjmp in the PlayStation 5's C library */
+#define SPU_JMP_BUF sigjmp_buf
+#define SPU_SETJMP(env) sigsetjmp(env, 0)
+#define SPU_LONGJMP(env, v) siglongjmp(env, v)
 #else
 #define SPU_SETJMP(env) _setjmp(env)
 #define SPU_LONGJMP(env, v) _longjmp(env, v)
 #endif
+#ifndef SPU_JMP_BUF
+#define SPU_JMP_BUF jmp_buf
+#endif
 
 /* See spu_context.h `irq_frame`. */
 typedef struct spu_irq_frame {
-    jmp_buf               env;
+    SPU_JMP_BUF           env;
     struct spu_irq_frame* prev;
     uint32_t              depth;
     int                   image_id;

@@ -196,6 +196,13 @@ static void ps3_guest_ptr_fault(int sig, siginfo_t* si, void* uctx)
     sigaction(sig, &dfl, NULL);
 }
 
+#ifdef PS3RECOMP_HOST_CONSOLE
+/* Not on a console: 4 GiB of inaccessible anonymous mappings would come out
+ * of a budget that is small there, where the low 4 GiB is the system's to
+ * place things in, and there may be no program break to step around (the
+ * PlayStation 5's C library exports no sbrk). */
+extern "C" void ps3_install_guest_ptr_trap(void) { (void)ps3_guest_ptr_fault; }
+#else
 extern "C" void ps3_install_guest_ptr_trap(void)
 {
     if (getenv("PS3_NO_GUEST_PTR_TRAP")) return;
@@ -268,6 +275,7 @@ extern "C" void ps3_install_guest_ptr_trap(void)
     fprintf(stderr, "[ps3] guest-pointer trap armed (%zu MB of the low 4 GB reserved)\n",
             got >> 20);
 }
+#endif /* !PS3RECOMP_HOST_CONSOLE */
 
 #endif /* _WIN32 */
 

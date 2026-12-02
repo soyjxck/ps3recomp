@@ -47,12 +47,14 @@
 #include <ps5platform/klog.h>
 #include <ps5platform/shm.h>
 
+#include <errno.h>
 #include <sched.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <time.h>
+#include <unistd.h>
 
 int sceSystemServiceHideSplashScreen(void);
 int sceSystemServiceLoadExec(const char* path, const char* const* argv);
@@ -111,6 +113,19 @@ void ps3_console_exit(int code)
 
 /* What the title's C runtime calls when main returns. */
 void catchReturnFromMain(int status) { ps3_console_exit(status); }
+
+/* pathconf. No module a title loads exports it, so an import of it is null
+ * and a call jumps to address 0; tools/ps5/link-title.sh binds the name to
+ * this. It is asked by the C++ library's std::filesystem, for the longest
+ * path, before it asks for the current folder. */
+long ps3_ps5_pathconf(const char* path, int name)
+{
+    (void)path;
+    if (name == _PC_PATH_MAX) return 1024;
+    if (name == _PC_NAME_MAX) return 255;
+    errno = EINVAL;
+    return -1;
+}
 
 /* exit() itself, which a title's link wraps (tools/ps5/link-title.sh): the
  * console reports a process that exits as a crash. */

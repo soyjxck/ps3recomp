@@ -37,6 +37,7 @@
 
 #include <dirent.h>
 #include <math.h>
+#include <setjmp.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -101,6 +102,39 @@ static uint64_t rng_next(uint64_t* s)
 
 /* ---- files ------------------------------------------------------------------- */
 
+/* The C library names the runtime and the C++ library under a game lean on,
+ * which a console may not have (the PlayStation 5 exports no isatty, pathconf,
+ * _setjmp or working getcwd and realpath to a title: tools/ps5/link-title.sh
+ * binds stand-ins, and an import left unbound is a jump to address 0). Each
+ * is named before it is called, so that a fault says which. */
+static int __attribute__((noinline)) jump_back(sigjmp_buf env, volatile int* passes)
+{
+    if (sigsetjmp(env, 0) == 0) { (*passes)++; siglongjmp(env, 7); }
+    return *passes;
+}
+
+static int libc_names_ok(void)
+{
+    int ok = 1;
+    char buffer[4096 + 8];   /* realpath wants room for the longest path of any host */
+    say("[files] calling isatty");
+    const int tty = isatty(2);
+    say("[files] calling pathconf");
+    const long longest = pathconf(ps3_console_data_dir(), _PC_PATH_MAX);
+    if (longest <= 0) ok = 0;
+    say("[files] calling getcwd");
+    const char* cwd = getcwd(buffer, sizeof buffer);
+    say("[files] isatty(2) %d, the longest path %ld, the current folder %s", tty, longest, cwd ? cwd : "(none)");
+    say("[files] calling realpath");
+    const char* real = realpath(ps3_console_data_dir(), buffer);
+    say("[files] the title's folder resolves to %s", real ? real : "(nothing)");
+    say("[files] calling sigsetjmp and siglongjmp");
+    sigjmp_buf env;
+    volatile int passes = 0;
+    if (jump_back(env, &passes) != 1) { say("[files] a jump did not come back once"); ok = 0; }
+    return ok;
+}
+
 static int test_files(void)
 {
     s_state[T_FILES] = S_RUNNING;
@@ -132,7 +166,7 @@ static int test_files(void)
     DIR* d = opendir(ps3_console_data_dir());
     if (d) { while (readdir(d)) entries++; closedir(d); }
     say("[files] %s lists %d entries%s", ps3_console_data_dir(), entries, d ? "" : " (opendir failed)");
-    return finish(T_FILES, ok && d != NULL);
+    return finish(T_FILES, ok && d != NULL && libc_names_ok());
 }
 
 /* ---- floating point ------------------------------------------------------------ */

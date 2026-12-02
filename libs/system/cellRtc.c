@@ -527,6 +527,23 @@ s32 cellRtcGetTick(const CellRtcDateTime* pDateTime, CellRtcTick* pTick)
     struct tm t = datetime_to_tm(&dt_g);
 #ifdef _WIN32
     time_t tt = _mkgmtime(&t);
+#elif defined(PS3RECOMP_HOST_CONSOLE)
+    /* A console's C library may have no timegm (the PlayStation 5's exports
+     * none): the days since 1970 of a date of the Gregorian calendar, by
+     * arithmetic, and the time of day on top. */
+    time_t tt;
+    {
+        s64 y = (s64)t.tm_year + 1900, m = (s64)t.tm_mon + 1;
+        y += (m - 1) / 12; m = (m - 1) % 12 + 1;
+        if (m <= 0) { m += 12; y -= 1; }
+        const s64 yy  = y - (m <= 2 ? 1 : 0);                    /* years start in March */
+        const s64 era = (yy >= 0 ? yy : yy - 399) / 400;
+        const s64 yoe = yy - era * 400;
+        const s64 doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + t.tm_mday - 1;
+        const s64 doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+        tt = (time_t)((era * 146097 + doe - 719468) * 86400 +
+                      (s64)t.tm_hour * 3600 + (s64)t.tm_min * 60 + (s64)t.tm_sec);
+    }
 #else
     time_t tt = timegm(&t);
 #endif
