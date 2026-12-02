@@ -17,6 +17,12 @@
  * library's. */
 #undef pthread_create
 
+#if defined(__ORBIS__)
+/* PlayStation 4: OpenOrbis' <pthread.h> leaves this one out; the console's
+ * kernel library has it. */
+int pthread_attr_getstackaddr(const pthread_attr_t* attributes, void** address);
+#endif
+
 typedef struct console_thread {
     void* (*start)(void*);
     void*  argument;
