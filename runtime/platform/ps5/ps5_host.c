@@ -45,11 +45,16 @@ int sceKernelUsleep(uint32_t microseconds);
 
 /* ---- the process ------------------------------------------------------------ */
 
+static int s_log_open;   /* standard output is the log file in the title's folder */
+
 void ps3_console_init(const char* title)
 {
     static char prefix[64];
     snprintf(prefix, sizeof prefix, "[%s] ", title && *title ? title : "ps3recomp");
     ps5_fp_ieee();
+    /* What the title makes (its saves, its settings, its caches) is fetched
+     * and replaced over FTP, by another process: no permission is held back. */
+    umask(0);
     /* Nothing reads a title's standard error: into the kernel log with it. */
     const int captured = ps5_klog_capture_stderr(prefix);
     /* Standard output has no reader either; a file in the title's folder
@@ -59,10 +64,24 @@ void ps3_console_init(const char* title)
     if (freopen(path, "w", stdout)) {
         setvbuf(stdout, NULL, _IOLBF, 0);
         chmod(path, 0666);   /* the FTP server is another process: it has to be let in */
+        s_log_open = 1;
     }
     fprintf(stderr, "starts (standard error to the kernel log: %s; standard output: %s)\n",
             captured == 0 ? "yes" : "no", path);
     fflush(stderr);
+}
+
+/* host_console.h. The kernel log is read with a debugger's tools; the log
+ * file is fetched with what copied the title over. From here both streams are
+ * the one that writes the file, a line at a time, so their lines stay in the
+ * order they were written (two streams on one file would each write at its
+ * own place). The kernel log keeps what was said before this. */
+void ps3_console_log_stderr(void)
+{
+    if (!s_log_open) return;
+    fprintf(stderr, "standard error goes to the log file from here\n");
+    fflush(stderr);
+    stderr = stdout;
 }
 
 const char* ps3_console_data_dir(void) { return "/app0/"; }
@@ -101,13 +120,14 @@ int ps3_console_cpu_count(void) { return 13; }
 size_t ps3_console_thread_stack(size_t requested)
 {
     static size_t cap;
+    if (requested == 0) return 0;
+    /* read at the first sized request, not before: a port's settings file may set it */
     if (!cap) {
         const char* e = getenv("PS3_CONSOLE_STACK_MB");
         long mb = e ? atol(e) : 0;
         if (mb < 1 || mb > 1024) mb = 32;
         cap = (size_t)mb << 20;
     }
-    if (requested == 0) return 0;
     if (requested < ((size_t)2 << 20)) requested = (size_t)2 << 20;   /* the lifted code's frames are large */
     return requested > cap ? cap : requested;
 }

@@ -55,7 +55,15 @@ void ps3_console_init(const char* title);
 const char* ps3_console_data_dir(void);
 
 /* Ends the title the way the console wants it ended. Does not return. */
-void ps3_console_exit(int code);
+void ps3_console_exit(int code) __attribute__((noreturn));
+
+/* For a port whose own messages are on standard error: from here on they go
+ * where a player can fetch them, the log ps3_console_init opened, in order
+ * with what is written to standard output. A console whose standard error is
+ * already that (or a terminal) does nothing, which is the default
+ * (console_vm.c): a console defines this only when it has to move the
+ * stream. */
+void ps3_console_log_stderr(void);
 
 /* ---- memory ----------------------------------------------------------------- */
 
@@ -89,6 +97,18 @@ int   ps3_console_vm_protect(void* address, size_t bytes, int prot);
  * reservations above (the program, its heap, a stack): 1 with the mapping's
  * bounds and protection, 0 when nothing is there or the console cannot say. */
 int   ps3_console_vm_query(void* address, void** start, void** end, int* prot);
+/* The memory behind the reservations made through the Win32 calls now, in
+ * bytes (whole commit units): what the guest's address space and the
+ * runtime's own arenas cost the console. Kept by console_vm.c for every
+ * console; any thread. */
+size_t ps3_console_vm_committed(void);
+/* VirtualProtect for code that does not see the Win32 names (the guest
+ * memory manager, runtime/memory/vm.h): PS3_CONSOLE_PROT_* on whole pages of
+ * a reservation made through the shim, which keeps the record of every page
+ * -- a protection changed behind it (mprotect) would be missed by the
+ * commit-on-fault handler and by VirtualQuery. 0 on success; a range with a
+ * reserved page in it is refused, as on Windows. console_vm.c, every console. */
+int ps3_console_vm_shim_protect(void* address, size_t bytes, int prot);
 
 /* The processors a title's threads run on. */
 int   ps3_console_cpu_count(void);

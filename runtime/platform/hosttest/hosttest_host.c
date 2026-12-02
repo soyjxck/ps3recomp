@@ -25,6 +25,8 @@
 
 #include "../host_console.h"
 
+#include <pthread.h>
+#include <sched.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -37,9 +39,20 @@
 
 /* ---- the process ------------------------------------------------------------ */
 
+static void  ht_stack_report(const char* when);
+static void* ht_stack_reporter(void* unused);
+static double s_stack_report_every;
+
 void ps3_console_init(const char* title)
 {
     fprintf(stderr, "[%s] starts (a console's rules on this host)\n", title && *title ? title : "ps3recomp");
+    const char* e = getenv("PS3_CONSOLE_STACK_REPORT");
+    const double every = e ? atof(e) : 0.0;
+    if (every > 0.0) {
+        s_stack_report_every = every < 0.5 ? 0.5 : every;
+        pthread_t reporter;
+        if (pthread_create(&reporter, NULL, ht_stack_reporter, NULL) == 0) pthread_detach(reporter);
+    }
 }
 
 const char* ps3_console_data_dir(void)
@@ -56,6 +69,7 @@ const char* ps3_console_data_dir(void)
 
 void ps3_console_exit(int code)
 {
+    if (s_stack_report_every > 0.0) ht_stack_report("as the title ends");
     fflush(NULL);
     _exit(code);
 }
@@ -74,26 +88,204 @@ int ps3_console_cpu_count(void)
 size_t ps3_console_thread_stack(size_t requested)
 {
     static size_t cap;
+    if (requested == 0) return 0;
+    /* read at the first sized request, not before: a port's settings file may set it */
     if (!cap) {
         const char* e = getenv("PS3_CONSOLE_STACK_MB");
         long mb = e ? atol(e) : 0;
         if (mb < 1 || mb > 1024) mb = 32;
         cap = (size_t)mb << 20;
     }
-    if (requested == 0) return 0;
     if (requested < ((size_t)2 << 20)) requested = (size_t)2 << 20;
     return requested > cap ? cap : requested;
 }
 
-/* The C library places stacks here, and the kernel backs them as they are used. */
-void* ps3_console_stack_alloc(size_t bytes) { (void)bytes; return NULL; }
-void  ps3_console_stack_free(void* stack, size_t bytes) { (void)stack; (void)bytes; }
+/* The stacks are placed here, as a console's host places them (and so that
+ * path of console_threads.c runs here too): each above an inaccessible 64 KiB,
+ * so running off the end faults. The kernel backs a stack as it is used, which
+ * is what lets this host say how much of each was: the pages ever touched are
+ * the ones in memory.
+ *
+ *   PS3_CONSOLE_STACK_REPORT=<seconds>   every so often, and as the title
+ *       ends: the threads that used the most of their stacks, the deepest
+ *       first ("[stacks] ..." on standard error), threads that have ended
+ *       among them.
+ *
+ * A stack given back is kept aside for two seconds (its thread is still on
+ * it), then emptied and handed to the next thread that asks for its size. */
+#define HT_STACK_SLOTS  1024
+#define HT_STACK_GUARD  ((size_t)0x10000)
+#define HT_STACK_COOL   2.0
+
+typedef struct ht_stack {
+    void*     stack;        /* NULL: a free slot */
+    size_t    bytes;
+    size_t    peak;         /* the most any thread used of it, measured as each ended */
+    double    freed_at;
+    pthread_t thread;
+    int       taken;        /* a thread has it (or is being started on it) */
+    int       entered;      /* that thread is running, and `thread` is it */
+    char      name[20];     /* the last thread's, noted as it ended */
+} ht_stack;
+
+static ht_stack      s_stacks[HT_STACK_SLOTS];
+static volatile char s_stacks_busy;
+static size_t        s_stack_ended, s_stack_ended_peak;
+static char          s_stack_ended_name[20];
+
+static double ht_now(void);
+
+static void ht_stacks_lock(void)   { while (__atomic_test_and_set(&s_stacks_busy, __ATOMIC_ACQUIRE)) sched_yield(); }
+static void ht_stacks_unlock(void) { __atomic_clear(&s_stacks_busy, __ATOMIC_RELEASE); }
+
+/* How far down from its top a stack has been touched. */
+static size_t ht_stack_used(const ht_stack* s)
+{
+    enum { CHUNK = 4096 };
+    static const size_t page = 4096;
+    unsigned char in_core[CHUNK];
+    const uintptr_t lo = (uintptr_t)s->stack, hi = lo + s->bytes;
+    /* from the low end up: the first page in memory is the deepest one used */
+    for (uintptr_t at = lo; at < hi; at += (uintptr_t)CHUNK * page) {
+        size_t span = hi - at;
+        if (span > (size_t)CHUNK * page) span = (size_t)CHUNK * page;
+        if (mincore((void*)at, span, in_core) != 0) return 0;
+        for (size_t i = 0; i < span / page; i++)
+            if (in_core[i] & 1) return hi - (at + i * page);
+    }
+    return 0;
+}
+
+void* ps3_console_stack_alloc(size_t bytes)
+{
+    bytes = (bytes + 0xFFFF) & ~(size_t)0xFFFF;
+    const double now = ht_now();
+    int slot = -1;
+    ht_stacks_lock();
+    for (int i = 0; i < HT_STACK_SLOTS; i++) {
+        ht_stack* s = &s_stacks[i];
+        if (s->stack && !s->taken && s->bytes == bytes && now - s->freed_at >= HT_STACK_COOL) {
+            s->taken = 1; s->entered = 0;
+            void* stack = s->stack;
+            ht_stacks_unlock();
+            madvise(stack, bytes, MADV_DONTNEED);   /* the next thread's use is measured from nothing */
+            return stack;
+        }
+        if (slot < 0 && !s->stack && !s->taken) slot = i;
+    }
+    if (slot >= 0) s_stacks[slot].taken = 1;
+    ht_stacks_unlock();
+    if (slot < 0) return NULL;
+
+    uint8_t* base = (uint8_t*)mmap(NULL, bytes + HT_STACK_GUARD, PROT_NONE,
+                                   MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    void* stack = NULL;
+    if (base != MAP_FAILED) {
+        if (mprotect(base + HT_STACK_GUARD, bytes, PROT_READ | PROT_WRITE) == 0) stack = base + HT_STACK_GUARD;
+        else munmap(base, bytes + HT_STACK_GUARD);
+    }
+    ht_stacks_lock();
+    if (stack) { s_stacks[slot].stack = stack; s_stacks[slot].bytes = bytes; s_stacks[slot].entered = 0; }
+    else s_stacks[slot].taken = 0;
+    ht_stacks_unlock();
+    return stack;
+}
+
+void ps3_console_stack_free(void* stack, size_t bytes)
+{
+    (void)bytes;
+    /* on the thread that is ending, still on this stack */
+    char name[20] = "";
+    pthread_getname_np(pthread_self(), name, sizeof name);
+    ht_stacks_lock();
+    for (int i = 0; i < HT_STACK_SLOTS; i++) {
+        ht_stack* s = &s_stacks[i];
+        if (s->stack != stack) continue;
+        const size_t used = ht_stack_used(s);
+        if (used > s->peak) { s->peak = used; snprintf(s->name, sizeof s->name, "%s", name); }
+        if (used > s_stack_ended_peak) {
+            s_stack_ended_peak = used; snprintf(s_stack_ended_name, sizeof s_stack_ended_name, "%s", name);
+        }
+        s_stack_ended++;
+        s->freed_at = ht_now(); s->taken = 0; s->entered = 0;
+        break;
+    }
+    ht_stacks_unlock();
+}
+
+/* The threads on placed stacks, by how much of the stack each has used. */
+static void ht_stack_report(const char* when)
+{
+    typedef struct row { size_t used, bytes; char name[20]; int live; } row;
+    enum { TOP = 12 };
+    row top[TOP];
+    int rows = 0, live = 0, slots = 0;
+    size_t total_used = 0;
+    memset(top, 0, sizeof top);
+    ht_stacks_lock();
+    for (int i = 0; i < HT_STACK_SLOTS; i++) {
+        ht_stack* s = &s_stacks[i];
+        if (!s->stack) continue;
+        slots++;
+        row r;
+        memset(&r, 0, sizeof r);
+        r.bytes = s->bytes;
+        if (s->taken && s->entered) {
+            r.used = ht_stack_used(s); r.live = 1;
+            pthread_getname_np(s->thread, r.name, sizeof r.name);
+            live++;
+            total_used += r.used;
+        } else {
+            r.used = s->peak;
+            snprintf(r.name, sizeof r.name, "%s", s->name);
+        }
+        if (r.used == 0) continue;
+        int at = rows < TOP ? rows++ : TOP - 1;
+        if (at == TOP - 1 && rows == TOP && top[at].used >= r.used) continue;
+        top[at] = r;
+        while (at > 0 && top[at - 1].used < top[at].used) { row t = top[at - 1]; top[at - 1] = top[at]; top[at] = t; at--; }
+    }
+    const size_t ended = s_stack_ended, ended_peak = s_stack_ended_peak;
+    char ended_name[20];
+    snprintf(ended_name, sizeof ended_name, "%s", s_stack_ended_name);
+    ht_stacks_unlock();
+    fprintf(stderr, "[stacks] %s: %d threads on placed stacks use %.1f MiB of them; %d stacks made; %zu threads have "
+            "ended, the deepest of them %.0f KiB (%s)\n", when, live, (double)total_used / 1048576.0, slots, ended,
+            (double)ended_peak / 1024.0, ended_name[0] ? ended_name : "-");
+    for (int i = 0; i < rows; i++)
+        fprintf(stderr, "[stacks]   %-16s %8.0f KiB of %4zu MiB%s\n", top[i].name[0] ? top[i].name : "?",
+                (double)top[i].used / 1024.0, top[i].bytes >> 20, top[i].live ? "" : "  (ended)");
+    fflush(stderr);
+}
+
+static void* ht_stack_reporter(void* unused)
+{
+    (void)unused;
+    pthread_setname_np(pthread_self(), "stack report");
+    for (;;) {
+        struct timespec t = { (time_t)s_stack_report_every, (long)((s_stack_report_every - (double)(time_t)s_stack_report_every) * 1e9) };
+        nanosleep(&t, NULL);
+        ht_stack_report("now");
+    }
+    return NULL;
+}
 
 void ps3_console_thread_enter(void)
 {
 #if defined(__x86_64__)
     _mm_setcsr(0x1F80u);
 #endif
+    /* which placed stack this thread is on, for the report */
+    const uintptr_t here = (uintptr_t)__builtin_frame_address(0);
+    ht_stacks_lock();
+    for (int i = 0; i < HT_STACK_SLOTS; i++) {
+        ht_stack* s = &s_stacks[i];
+        if (s->stack && here >= (uintptr_t)s->stack && here - (uintptr_t)s->stack < s->bytes) {
+            s->thread = pthread_self(); s->entered = 1;
+            break;
+        }
+    }
+    ht_stacks_unlock();
 }
 
 /* ---- memory ----------------------------------------------------------------- */

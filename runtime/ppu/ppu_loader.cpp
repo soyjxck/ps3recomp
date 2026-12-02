@@ -2966,12 +2966,24 @@ extern "C" void ps3_indirect_call(ppu_context* ctx)
               /* The depth and the trampoline through one thread-local
                * lookup (s_tramp_to_depth). */
               void (**const tramp)(void*) = &g_trampoline_fn;
+#ifdef PS3RECOMP_HOST_CONSOLE
+              /* Not on a console: its compiler may emulate thread-locals (the
+               * PlayStation 5's does, -femulated-tls), and an emulated
+               * thread-local is an allocation of its own on each thread, so
+               * the distance between two is another on every thread -- the
+               * offset of the thread that came first would point a second
+               * thread's depth into somebody's heap block. Each variable by
+               * its own lookup there. */
+              (void)s_tramp_to_depth;
+              int* const depth = &g_dispatch_depth;
+#else
               ptrdiff_t d = __atomic_load_n(&s_tramp_to_depth, __ATOMIC_RELAXED);
               if (__builtin_expect(!d, 0)) {
                   d = (char*)&g_dispatch_depth - (char*)tramp;
                   __atomic_store_n(&s_tramp_to_depth, d, __ATOMIC_RELAXED);
               }
               int* const depth = (int*)((char*)tramp + d);
+#endif
               if (__builtin_expect(*depth <= 4000, 1)) {
                   const ppu_fn fn = (ppu_fn)(base + dist);
                   ++*depth;

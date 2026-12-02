@@ -121,6 +121,10 @@ static inline uint32_t vm_host_page_size(void)
 {
 #ifdef _WIN32
     return VM_PAGE_SIZE;
+#elif defined(PS3RECOMP_HOST_CONSOLE)
+    /* the console's own answer (runtime/platform/host_console.h, which a
+     * console build includes ahead of every file): its unit of protection */
+    return (uint32_t)ps3_console_page_size();
 #else
     static uint32_t s_page = 0;
     if (!s_page) {
@@ -311,11 +315,14 @@ static inline int32_t vm_commit(uint32_t addr, uint32_t size)
     size = VM_ALIGN_UP(size, VM_PAGE_SIZE);
     vm_watch_forget(addr, size, 1);
 
-#ifdef _WIN32
+#if defined(_WIN32) || defined(PS3RECOMP_HOST_CONSOLE)
     /* Reserved pages only: re-committing a committed page resets its
      * protection, and a page the texture write-watch protected (a freed
      * texture's memory being reallocated) would then take writes without
-     * faulting -- the engine kept drawing its old contents. */
+     * faulting -- the engine kept drawing its old contents.
+     * A console as Windows: its guest memory is reserved and committed
+     * through the Win32 calls (runtime/platform/console_vm.c), and there is
+     * nothing behind a reserved page for an mprotect to open. */
     if (!vm_commit_reserved(vm_base + addr, size)) return CELL_ENOMEM;
 #else
     if (vm__mprotect_pages(addr, size, PROT_READ | PROT_WRITE) != 0)
@@ -342,6 +349,17 @@ static inline int32_t vm_protect(uint32_t addr, uint32_t size, int read, int wri
     DWORD old;
     if (!VirtualProtect(vm_base + addr, size, prot, &old))
         return CELL_EFAULT;
+#elif defined(PS3RECOMP_HOST_CONSOLE)
+    /* the same call, through the shim that keeps each page's state */
+    {
+        const uint64_t pg = vm_host_page_size();
+        const uint64_t a0 = (uint64_t)addr & ~(pg - 1u);
+        const uint64_t a1 = ((uint64_t)addr + size + pg - 1u) & ~(pg - 1u);
+        const int prot = (read ? PS3_CONSOLE_PROT_READ : 0) | (write ? PS3_CONSOLE_PROT_WRITE : 0) |
+                         (exec ? PS3_CONSOLE_PROT_EXEC : 0);
+        if (ps3_console_vm_shim_protect(vm_base + a0, (size_t)(a1 - a0), prot) != 0)
+            return CELL_EFAULT;
+    }
 #else
     int prot = PROT_NONE;
     if (read)  prot |= PROT_READ;

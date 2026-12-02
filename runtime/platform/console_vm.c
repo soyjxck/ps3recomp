@@ -53,6 +53,16 @@ typedef struct cv_region {
 
 static cv_region     s_cv[CV_REGIONS];
 static volatile char s_cv_busy;
+static size_t        s_cv_units;   /* units that have memory now, in every reservation */
+
+size_t ps3_console_vm_committed(void)
+{
+    return __atomic_load_n(&s_cv_units, __ATOMIC_RELAXED) * ps3_console_commit_unit();
+}
+
+/* host_console.h: standard error is where it should be unless a console says
+ * otherwise. */
+__attribute__((weak)) void ps3_console_log_stderr(void) { }
 
 static void cv_lock(void)   { while (__atomic_test_and_set(&s_cv_busy, __ATOMIC_ACQUIRE)) sched_yield(); }
 static void cv_unlock(void) { __atomic_clear(&s_cv_busy, __ATOMIC_RELEASE); }
@@ -134,6 +144,7 @@ static int cv_commit(uintptr_t a0, size_t sz, DWORD protect)
                 ps3_console_vm_decommit((void*)u, unit);
                 ok = 0;
             }
+            if (ok) __atomic_add_fetch(&s_cv_units, 1, __ATOMIC_RELAXED);
         } else if (ps3_console_vm_protect((void*)s0, s1 - s0, prot) != 0) {
             ok = 0;
         }
@@ -166,6 +177,7 @@ static void cv_decommit_locked(cv_region* r, uintptr_t a0, size_t sz)
             ps3_console_vm_decommit((void*)u, unit);
             for (uintptr_t p = u; p < u + unit; p += pg) r->page[(p - r->base) / pg] = 0;
             r->unit_pages[ui] = 0;
+            __atomic_sub_fetch(&s_cv_units, 1, __ATOMIC_RELAXED);
             continue;
         }
         for (uintptr_t p = s0; p < s1; p += pg) {
@@ -306,6 +318,19 @@ BOOL VirtualProtect(LPVOID address, SIZE_T size, DWORD protect, DWORD* old)
     cv_unlock();
     if (!ok) SetLastError(ERROR_INVALID_ADDRESS);
     return ok;
+}
+
+int ps3_console_vm_shim_protect(void* address, size_t bytes, int prot)
+{
+    DWORD protect = PAGE_NOACCESS, old;
+    const int r = (prot & PS3_CONSOLE_PROT_READ) != 0, w = (prot & PS3_CONSOLE_PROT_WRITE) != 0,
+              x = (prot & PS3_CONSOLE_PROT_EXEC) != 0;
+    if (r && w && x)  protect = PAGE_EXECUTE_READWRITE;
+    else if (r && w)  protect = PAGE_READWRITE;
+    else if (r && x)  protect = PAGE_EXECUTE_READ;
+    else if (r)       protect = PAGE_READONLY;
+    else if (x)       protect = PAGE_EXECUTE;
+    return VirtualProtect(address, bytes, protect, &old) ? 0 : -1;
 }
 
 SIZE_T VirtualQuery(LPCVOID address, PMEMORY_BASIC_INFORMATION mbi, SIZE_T length)

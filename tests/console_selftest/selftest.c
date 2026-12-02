@@ -364,6 +364,7 @@ static int test_volume(void)
 /* ---- threads -------------------------------------------------------------------------- */
 
 static _Thread_local unsigned t_mark;
+static _Thread_local unsigned t_mark_other;   /* a second one, for the distance between the two */
 static volatile LONG s_thread_bad;
 
 /* Uses `depth` KiB of stack, a frame at a time. */
@@ -375,12 +376,14 @@ static unsigned __attribute__((noinline)) stack_use(unsigned depth, unsigned mar
     return stack_use(depth - 1, mark) + (frame[1023] & 0u);
 }
 
-typedef struct thread_job { unsigned index; unsigned stack_kib; } thread_job;
+typedef struct thread_job { unsigned index; unsigned stack_kib; intptr_t tls_distance; } thread_job;
 
 static DWORD WINAPI worker_thread(LPVOID arg)
 {
-    const thread_job* job = (const thread_job*)arg;
+    thread_job* job = (thread_job*)arg;
     t_mark = 0xA000u + job->index;
+    t_mark_other = job->index;
+    job->tls_distance = (intptr_t)((char*)&t_mark_other - (char*)&t_mark);
     if (!float_state_ok("a new thread")) InterlockedIncrement(&s_thread_bad);
     if (stack_use(job->stack_kib, job->index) != (job->index & 0xFFu)) InterlockedIncrement(&s_thread_bad);
     nap_ms(20);
@@ -418,6 +421,20 @@ static int test_threads(void)
         "%d processors, a 256 MB request gets %zu MB",
         made, ALL, LARGE, now_s() - t0, (long)s_thread_bad, ps3_console_cpu_count(),
         ps3_console_thread_stack((size_t)256 << 20) >> 20);
+    /* Said, never a failure: whether a thread's thread-locals are one block
+     * (the distance between two is then the same on every thread) or each an
+     * allocation of its own, as a compiler that emulates them makes them
+     * (-femulated-tls). The runtime may assume no distance where they are
+     * emulated (ps3_indirect_call, runtime/ppu/ppu_loader.cpp). */
+    {
+        int differing = 0;
+        for (int i = 1; i < ALL; i++)
+            if (threads[i] && jobs[i].tls_distance != jobs[0].tls_distance) differing++;
+        say("[threads] thread-locals: the distance between two is %s (%ld bytes on the first thread)",
+            differing ? "another on every thread: each is its own allocation (emulated)"
+                      : "the same on every thread: one block a thread",
+            (long)jobs[0].tls_distance);
+    }
 
     /* The runtime also starts threads with pthread_create itself, asking for
      * 256 MB: twice over, so the second round can be given the first's stacks. */
