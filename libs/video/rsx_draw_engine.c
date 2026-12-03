@@ -5483,15 +5483,20 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
      * rsx_fp_decompile_buffered_ex compiled the shader against. */
     const u32 nslots = g.fp_constants.count ? g.fp_constants.count : 1u;
     const u32 fp_bytes = (nslots + 1u) * 16u;
-    if (g.fp_cb_cap < fp_bytes) {
-        u8* n = (u8*)realloc(g.fp_cb, fp_bytes);
-        if (!n) return;
-        g.fp_cb = n;
-        g.fp_cb_cap = fp_bytes;
+    u8* fp_block;
+    if (nslots < RSX_FP_MAX_INLINE_CONSTANTS) {   /* room behind them: the block where they lie */
+        fp_block = (u8*)g.fp_constants.values;
+        if (!g.fp_constants.count) memset(fp_block, 0, 16);
+    } else {
+        if (g.fp_cb_cap < fp_bytes) {
+            u8* n = (u8*)realloc(g.fp_cb, fp_bytes);
+            if (!n) return;
+            g.fp_cb = n;
+            g.fp_cb_cap = fp_bytes;
+        }
+        fp_block = g.fp_cb;
+        memcpy(fp_block, g.fp_constants.values, g.fp_constants.count * 16u);
     }
-    memset(g.fp_cb, 0, fp_bytes);
-    if (g.fp_constants.count)
-        memcpy(g.fp_cb, g.fp_constants.values, g.fp_constants.count * 16u);
     /* RSX_FPCONST_AT_FP=<hash>: the fragment constants of the first 3 draws
      * (from RSX_SURF_DUMP_FROM) whose program translates to that hash. */
     { static int left = -1; static unsigned long long want = 0;
@@ -5512,7 +5517,7 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
             const float* c = (const float*)g.fp_constants.values[k];
             fprintf(stderr, " c%u=(%.6g %.6g %.6g %.6g)", k, c[0], c[1], c[2], c[3]); }
         fputc('\n', stderr); }
-    { float* alpha = (float*)(g.fp_cb + nslots * 16u);
+    { float* alpha = (float*)(fp_block + nslots * 16u);
       alpha[0] = rsx_fp_alpha_ref(rs.alpha_ref_raw, rs.alpha_ref_format);
       /* Window convention for WPOS (rsx_fp_decompiler.c, _rsx_wpos): SET_SHADER_WINDOW
        * height in bits 0-11, origin (1 = BOTTOM) in 12-15, pixel centers (1 = INTEGER)
@@ -5547,7 +5552,7 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
     /* (after bind_targets: a backend may hand its work over there, and what
      * is staged before that is not this draw's) */
     if (motion_prev) eng_motion_prev(s_vpi.valid && s_vpi.hash_valid ? s_vpi.hash : 0, n_draw);
-    g.be->bind_ps_constants(g.be->user, g.fp_cb, fp_bytes);
+    g.be->bind_ps_constants(g.be->user, fp_block, fp_bytes);
     g.be->bind_textures(g.be->user, textures, samplers, tex_mask);
     g.be->bind_vertex_textures(g.be->user, vtextures, vsamplers, vtex_mask);
     g.be->set_viewport(g.be->user, 0.0f, 0.0f, W, H);
