@@ -2867,6 +2867,9 @@ static int gcm_fifo_packets(u32 put, int max, u32 last_subch)
 {
     u32 off = s_fifo_getoff, page = 0xFFFFFFFFu;
     const u8* base = NULL;
+    u32* regs = NULL;
+    const u8* klass = NULL;
+    const int view = rsx_draw_engine_store_view(&regs, &klass);
     int n = 0;
     while (n < max) {
         if ((off >> 20) != page) {
@@ -2887,7 +2890,16 @@ static int gcm_fifo_packets(u32 put, int max, u32 last_subch)
         s_tr_off[s_tr_i % GCM_TRACE_N] = off;
         s_tr_w[s_tr_i % GCM_TRACE_N] = w;
         s_tr_i++;
-        rsx_draw_engine_method_run(w & 0xFFFCu, ni ? 0u : 4u, count, p + 4);
+        u32 i = 0;
+        if (view) {
+            const u32 inc = ni ^ 1u;
+            for (u32 k = idx; i < count && !klass[k]; i++, k += inc) {
+                u32 v; memcpy(&v, p + 4u + i * 4u, 4);
+                regs[k] = __builtin_bswap32(v);
+            }
+        }
+        if (i < count)
+            rsx_draw_engine_method_run((w & 0xFFFCu) + (ni ? 0u : i * 4u), ni ? 0u : 4u, count - i, p + 4u + i * 4u);
         off += 4u + count * 4u;
         s_fifo_getoff = off;
         n++;

@@ -6214,6 +6214,14 @@ void rsx_draw_engine_method(u32 method, u32 arg)
     if (cap) rsx_capture_method(method, arg);
 }
 
+int rsx_draw_engine_store_view(u32** regs, const u8** klass)
+{
+    if (!g.ready || g_rsx_capture_on) return 0;
+    *regs = g.rsx.regs;
+    *klass = s_run_class;
+    return 1;
+}
+
 void rsx_draw_engine_method_run(u32 method, u32 step, u32 count, const u8* be)
 {
     if (!g.ready) return;

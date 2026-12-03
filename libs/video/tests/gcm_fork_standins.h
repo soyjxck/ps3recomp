@@ -16,6 +16,7 @@ void ppu_vm_slow_any_update(void) {}
 int  rsx_draw_engine_fifo_flip(u32 buffer_id) { (void)buffer_id; return 0; }
 void rsx_draw_engine_sync_queries(void) {}
 u32  g_rsx_engine_frame;
+int  rsx_draw_engine_store_view(u32** regs, const u8** klass) { (void)regs; (void)klass; return 0; }
 void rsx_draw_engine_method_run(u32 method, u32 step, u32 count, const u8* be)
 {
     for (u32 i = 0; i < count; i++) {
