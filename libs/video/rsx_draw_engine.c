@@ -3380,12 +3380,15 @@ static void eng_guest_rebuild(const char* dir, int ahead)
     if (ahead) {
 #if defined(ENG_ASYNC_BUILDS)
         pj_lock(&s_pj_mu); s_pj_ahead_all = 1; pj_unlock(&s_pj_mu);
+        const double text_mb = (double)s_texts_bytes / 1e6;
+#else
+        const double text_mb = 0.0;
 #endif
         struct timespec t1; timespec_get(&t1, TIME_UTC);
         fprintf(stderr, "[rsx engine] %u of %u listed pipelines decompiled in %.2f s and queued to be built ahead "
                         "(%u failed, %u with a program missing; %.1f MB of text)\n", queued, lines,
                 (double)(t1.tv_sec - t0.tv_sec) + (double)(t1.tv_nsec - t0.tv_nsec) / 1e9, failed, missing,
-                (double)s_texts_bytes / 1e6);
+                text_mb);
         return;
     }
     fprintf(stderr, "[rsx engine] guest rebuild: %u pipelines listed, %u built, %u failed, %u with a program missing; "
