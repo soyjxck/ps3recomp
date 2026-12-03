@@ -519,20 +519,11 @@ class Func:
         self.icalls = False
         self.leaves = any(b.term[0] == "leave" for b in blocks.values())
         for b in blocks.values():
-            mk = {}
             for o in b.ops:
                 if o.kind == "call":
                     self.calls.add(o.imm)
                 if o.kind == "icall":
                     self.icalls = True
-                if o.kind == "op" and o.name == "shufb" and o.src[2] in mk:
-                    o.ins = mk[o.src[2]]
-                if o.kind in ("call", "icall"):
-                    mk = {}
-                elif o.d is not None:
-                    mk.pop(o.d, None)
-                    if o.kind == "op" and o.name in ("cwd", "cdd", "cbd", "chd", "cwx", "cdx", "cbx", "chx"):
-                        mk[o.d] = o.name[1]
             if b.term[0] == "tail":
                 self.tails.add(b.term[1])
 
@@ -848,6 +839,7 @@ class Program:
                     changed = True
         for f in fs.values():
             f.cin = self.const_flow(f)
+            self.mask_flow(f)
         changed = True
         while changed:
             changed = False
@@ -906,6 +898,51 @@ class Program:
                             for t in self.indirect:
                                 need(t, live & ~lmask(self.dead_after(o)))
                         live = self.before(o, live)
+
+    def mask_flow(self, f):
+        """Which registers hold an insert mask (cwd and the like): the first source of a shufb with one is read in its
+        first word only, wherever the mask was made."""
+        kinds = {"cwd": "w", "cwx": "w", "cdd": "d", "cdx": "d", "chd": "h", "chx": "h", "cbd": "b", "cbx": "b"}
+        kin = {s: None for s in f.blocks}
+        kin[f.entry] = {}
+
+        def flow(s, note):
+            c = dict(kin[s])
+            for o in f.blocks[s].ops:
+                if note and o.kind == "op" and o.name == "shufb":
+                    o.ins = c.get(o.src[2])
+                if o.kind == "call":
+                    for r in self.summary(o.imm)[1]:
+                        c.pop(r, None)
+                    c.pop(o.d, None)
+                elif o.kind == "icall":
+                    c = {}
+                elif o.d is not None:
+                    k = None
+                    if o.kind == "op":
+                        k = c.get(o.src[0]) if o.name == "mov" else kinds.get(o.name)
+                    if k:
+                        c[o.d] = k
+                    else:
+                        c.pop(o.d, None)
+            return c
+        work = [f.entry]
+        while work:
+            s = work.pop()
+            c = flow(s, False)
+            for t in f.blocks[s].succ:
+                if kin[t] is None:
+                    kin[t] = dict(c)
+                    work.append(t)
+                else:
+                    n = {r: v for r, v in kin[t].items() if c.get(r) == v}
+                    if n != kin[t]:
+                        kin[t] = n
+                        work.append(t)
+        for s in f.blocks:
+            if kin[s] is None:
+                kin[s] = {}
+            flow(s, True)
 
     def const_flow(self, f):
         """Registers that hold one known constant at block entries; notes constant shufb masks on the way."""
@@ -1328,8 +1365,12 @@ class Emit:
                 parts.append("spr_bad(%s)" % e if l == 15 else "(spr_bad(%s) & %d)" % (e, l))
             self.out("if (SPR_UNLIKELY(%s)) {" % " | ".join(parts))
             self.out("    SPR_SLOW;")
+            if self.near:                                   # the exact forms use the host's operations too
+                self.out("    spr_csr(SPR_CSR_RZ);")
             for t, s in self.pend:
                 self.out("    %s = %s;" % (t, s))
+            if self.near:
+                self.out("    spr_csr(csr);")
             self.out("}")
         for v in self.deps:
             v.dep = False

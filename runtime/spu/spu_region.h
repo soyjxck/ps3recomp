@@ -140,21 +140,29 @@ SPR_I V spr_fcgt(V a, V b)  { return spr_k(spr_i(_mm_cmpgt_ps(spr_f(a), spr_f(b)
 SPR_I V spr_fceq(V a, V b)  { return spr_k(spr_i(_mm_cmpeq_ps(spr_f(a), spr_f(b)))); }
 SPR_I V spr_fcmgt(V a, V b) { return spr_k(spr_i(_mm_cmpgt_ps(spr_f(spr_abs(a)), spr_f(spr_abs(b))))); }
 SPR_I V spr_fcmeq(V a, V b) { return spr_k(spr_i(_mm_cmpeq_ps(spr_f(spr_abs(a)), spr_f(spr_abs(b))))); }
-/* the exact forms: integers only, any operand */
-#define SPR_X2(name, expr) SPR_COLD V name(V a_, V b_) { const u128 a = spr_u(a_), b = spr_u(b_); u128 r; \
-    for (int i = 0; i < 4; i++) { const uint32_t x = a._u32[i], y = b._u32[i]; r._u32[i] = (expr); } return spr_v(r); }
-#define SPR_X3(name, expr) SPR_COLD V name(V a_, V b_, V c_) { const u128 a = spr_u(a_), b = spr_u(b_), c = spr_u(c_); u128 r; \
-    for (int i = 0; i < 4; i++) { const uint32_t x = a._u32[i], y = b._u32[i], z = c._u32[i]; r._u32[i] = (expr); } return spr_v(r); }
-SPR_X2(spr_x_fa, spu__fa_lane(x, y))
-SPR_X2(spr_x_fs, spu__fa_lane(x, y ^ 0x80000000u))
-SPR_X2(spr_x_fm, spu__fm_lane(x, y))
-SPR_X3(spr_x_fma,  spu__fma_lane(x, y, z, 0, 0))
-SPR_X3(spr_x_fms,  spu__fma_lane(x, y, z, 0, 0x80000000u))
-SPR_X3(spr_x_fnms, spu__fma_lane(x, y, z, 0x80000000u, 0))
-SPR_X2(spr_x_fcgt,  spu__sf_key(x) >  spu__sf_key(y) ? 0xFFFFFFFFu : 0u)
-SPR_X2(spr_x_fceq,  spu__sf_key(x) == spu__sf_key(y) ? 0xFFFFFFFFu : 0u)
-SPR_X2(spr_x_fcmgt, spu__sf_mag(x) >  spu__sf_mag(y) ? 0xFFFFFFFFu : 0u)
-SPR_X2(spr_x_fcmeq, spu__sf_mag(x) == spu__sf_mag(y) ? 0xFFFFFFFFu : 0u)
+/* the exact forms, any operand: the host's result where it is in range, integers in the other lanes */
+#define SPR_X2(name, expr) SPR_COLD V spr_x_##name(V a_, V b_) { const V f = spr_##name(a_, b_); const int m = spr_bad(spr_mag(f)); \
+    if (!m) return f; \
+    const u128 a = spr_u(a_), b = spr_u(b_); u128 r = spr_u(f); \
+    for (int i = 0; i < 4; i++) if (m >> i & 1) { const uint32_t x = a._u32[i], y = b._u32[i]; r._u32[i] = (expr); } return spr_v(r); }
+#define SPR_X3(name, expr) SPR_COLD V spr_x_##name(V a_, V b_, V c_) { const V f = spr_##name(a_, b_, c_); const int m = spr_bad(spr_mag(f)); \
+    if (!m) return f; \
+    const u128 a = spr_u(a_), b = spr_u(b_), c = spr_u(c_); u128 r = spr_u(f); \
+    for (int i = 0; i < 4; i++) if (m >> i & 1) { const uint32_t x = a._u32[i], y = b._u32[i], z = c._u32[i]; r._u32[i] = (expr); } return spr_v(r); }
+#define SPR_XC(name, expr) SPR_COLD V spr_x_##name(V a_, V b_) { const int m = spr_bad(spr_max(spr_mag(a_), spr_mag(b_))); const V f = spr_##name(a_, b_); \
+    if (!m) return f; \
+    const u128 a = spr_u(a_), b = spr_u(b_); u128 r = spr_u(f); \
+    for (int i = 0; i < 4; i++) if (m >> i & 1) { const uint32_t x = a._u32[i], y = b._u32[i]; r._u32[i] = (expr); } return spr_v(r); }
+SPR_X2(fa, spu__fa_lane(x, y))
+SPR_X2(fs, spu__fa_lane(x, y ^ 0x80000000u))
+SPR_X2(fm, spu__fm_lane(x, y))
+SPR_X3(fma,  spu__fma_lane(x, y, z, 0, 0))
+SPR_X3(fms,  spu__fma_lane(x, y, z, 0, 0x80000000u))
+SPR_X3(fnms, spu__fma_lane(x, y, z, 0x80000000u, 0))
+SPR_XC(fcgt,  spu__sf_key(x) >  spu__sf_key(y) ? 0xFFFFFFFFu : 0u)
+SPR_XC(fceq,  spu__sf_key(x) == spu__sf_key(y) ? 0xFFFFFFFFu : 0u)
+SPR_XC(fcmgt, spu__sf_mag(x) >  spu__sf_mag(y) ? 0xFFFFFFFFu : 0u)
+SPR_XC(fcmeq, spu__sf_mag(x) == spu__sf_mag(y) ? 0xFFFFFFFFu : 0u)
 
 /* ---- everything else: spu_helpers.h, which does not depend on the rounding mode ---- */
 #define SPR_H1(n) SPR_I V spr_##n(V a) { return spr_v(spu_##n(spr_u(a))); }
