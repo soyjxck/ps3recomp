@@ -128,8 +128,10 @@ struct rsx_dispatch {
 
     int in_begin_end;                 /* between BEGIN_END(prim) and (0)    */
     u32 current_primitive;
-    u32 const_gen;                    /* bumped on every constants[] write  */
-    u32 vp_gen;                       /* bumped on every vp[] write         */
+    u32 const_gen;                    /* moves when constants[] changes (a
+                                         write of the value already there may
+                                         or may not move it)                */
+    u32 vp_gen;                       /* the same for vp[]                  */
     u32 canvas_mark_at;               /* where g_rsx_canvas_mark sits in constants[]:
                                          slot * 4 + component + 1; 0 nowhere */
 
@@ -164,6 +166,9 @@ void rsx_dispatch_seed_transform_constants(rsx_dispatch* rsx, const u32* words, 
 
 /* Dispatch one register write. */
 void rsx_dispatch_method(rsx_dispatch* rsx, u32 method, u32 arg);
+/* 1 when a write of `method` (subchannel stripped, below 0x2000) is nothing
+ * but the store into regs[]: no callback, no upload, no folding. */
+int rsx_dispatch_is_store(u32 method);
 /* `count` consecutive words of an incrementing method run starting at
  * `method`, big-endian at `be`, all inside the transform constant or program
  * upload window: rsx_dispatch_method on each, at once. 0 (nothing done) for
