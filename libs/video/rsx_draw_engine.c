@@ -4183,6 +4183,15 @@ static void eng_vc_evict(void)
     s_fstat.vc_evicts++; s_fstat.vc_evict_ms += eng_now_ms() - t0; s_fstat.vc_evicted += before - s_vc_count;
 }
 
+/* RSX_VCACHE_GPU_MIN=<bytes>: the smallest entry given a buffer of its own. */
+static size_t eng_vc_gpu_min(void)
+{
+    static size_t v = 0;
+    if (!v) { const char* e = getenv("RSX_VCACHE_GPU_MIN");
+              v = e ? (size_t)strtoull(e, 0, 0) : ENG_VC_GPU_MIN; if (!v) v = 1; }
+    return v;
+}
+
 static void eng_vc_store(u64 key, const EngVCFill* f, const u8* verts,
                          u32 n_verts, u32 stride, u32 n_source_refs,
                          int indexed, const u32* indices, u32 n_draw)
@@ -4199,11 +4208,7 @@ static void eng_vc_store(u64 key, const EngVCFill* f, const u8* verts,
     u32 buf = 0, ib_off = 0;
     /* A large entry lives in a buffer of its own that the GPU reads in place,
      * where a small one is copied into the per-submit arena with the rest. */
-    /* RSX_VCACHE_GPU_MIN=<bytes>: the smallest entry given a buffer of its own. */
-    static size_t gpu_min = 0;
-    if (!gpu_min) { const char* e = getenv("RSX_VCACHE_GPU_MIN");
-                    gpu_min = e ? (size_t)strtoull(e, 0, 0) : ENG_VC_GPU_MIN; if (!gpu_min) gpu_min = 1; }
-    if (vb + ib >= gpu_min && g.be->buffer_wrap && g.be->draw_buffer &&
+    if (vb + ib >= eng_vc_gpu_min() && g.be->buffer_wrap && g.be->draw_buffer &&
         g.be->buffer_release) {
         /* Page-aligned, a whole number of pages: what buffer_wrap takes. On
          * Windows the memory comes from _aligned_malloc and the backend frees
@@ -4259,6 +4264,29 @@ static void eng_vc_store(u64 key, const EngVCFill* f, const u8* verts,
     s_vc_count++;
     s_vcstat.stored++;
     s_fstat.vc_store++; s_fstat.vc_bytes += vb + ib;
+}
+
+/* Whether a conversion that missed the cache is worth keeping. Most misses of
+ * a frame are vertices a title writes anew for every frame (particles, the
+ * interface, a ring buffer's next addresses): kept, they cost an allocation
+ * and a copy each and never hit -- in captures of Drakengard 3, 95 to 99% of
+ * the entries thrown out had not been used once. So a small one is kept only
+ * when the same bytes come by a second time, which the content hash the miss
+ * has already taken tells; a mesh that stays is converted twice instead of
+ * once. A large one (what would get a buffer of its own) is kept at once: those
+ * are mostly meshes, and converting one twice is dear. RSX_VCACHE_SECOND=0
+ * keeps everything the first time. */
+#define ENG_VC_SEEN 16384u                  /* power of two */
+static u64 s_vc_seen[ENG_VC_SEEN];
+static int eng_vc_keep(u64 content, size_t bytes)
+{
+    static int second = -1;
+    if (second < 0) { const char* e = getenv("RSX_VCACHE_SECOND"); second = !(e && e[0] == '0'); }
+    if (!second || bytes >= eng_vc_gpu_min()) return 1;
+    u64* s = &s_vc_seen[(u32)(content ^ (content >> 32)) & (ENG_VC_SEEN - 1u)];
+    if (*s == content) return 1;
+    *s = content;
+    return 0;
 }
 
 /* The prepared plan's vertex spans, merged where interleaved attributes
@@ -5239,8 +5267,10 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
                     g.frames, vc_check->n_verts, vc_check->n_draw, vc_check->indexed,
                     dc.n_verts, n_draw, indexed);
     } else if (!vce && vcf.ok && dc.fetch_ok) {
-        eng_vc_store(vc_key, &vcf, dc.verts, dc.n_verts, layout.stride,
-                     dc.n_source_refs, indexed, g.indices, n_draw);
+        if (eng_slow() || eng_vc_keep(vcf.content, (size_t)dc.n_verts * layout.stride +
+                                                   (indexed ? (size_t)n_draw * sizeof(u32) : 0)))
+            eng_vc_store(vc_key, &vcf, dc.verts, dc.n_verts, layout.stride,
+                         dc.n_source_refs, indexed, g.indices, n_draw);
     }
 
     /* The transform constant block, then the viewport epilogue the vertex
