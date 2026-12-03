@@ -267,9 +267,14 @@ typedef struct {
     u32 w, h, mips, faces;     /* host pixels */
     u32 gw, gh;                /* guest pixels */
     u32 vid;                   /* names `view` in a descriptor set's key: never used twice */
+    u32 iid;                   /* names `img` (OBJ_VIEW: the image `view` is of): never used twice */
     VkImageLayout layout;      /* the owner's */
     int retired;
     VkComponentSwizzle sample_alpha; /* logical alpha's physical component for a view */
+    /* OBJ_VIEW: its mapping, and its view of the other image its surface
+     * changes places with (eng_view_follow). */
+    VkComponentMapping map;
+    VkImageView view2; u32 vid2, iid2;
     /* MSAA: the multisampled twin a 3D pass draws into (eng_ms_*), resolved
      * into this image at the end of every such pass. ms_stale: this image
      * was written another way, so the twin is refreshed before its next pass. */
@@ -1011,6 +1016,15 @@ static VkImageAspectFlags obj_aspect(const EngObj* o)
     return o->kind == OBJ_DEPTH ? (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT) : VK_IMAGE_ASPECT_COLOR_BIT;
 }
 
+static u32 s_vid;   /* under s_obj_lock */
+static u32 eng_vid(void)
+{
+    AcquireSRWLockExclusive(&s_obj_lock);
+    const u32 v = ++s_vid;
+    ReleaseSRWLockExclusive(&s_obj_lock);
+    return v;
+}
+
 static u32 eng_obj_add(EngObjKind kind)
 {
     u32 slot;
@@ -1027,7 +1041,8 @@ static u32 eng_obj_add(EngObjKind kind)
     }
     memset(&s_obj[slot], 0, sizeof s_obj[slot]);
     s_obj[slot].kind = kind;
-    { static u32 vid; s_obj[slot].vid = ++vid; }
+    s_obj[slot].vid = s_obj[slot].iid = ++s_vid;
+    if (kind == OBJ_VIEW) s_obj[slot].iid = 0;   /* its view is made when it is first used */
     if (slot == s_obj_count) __atomic_store_n(&s_obj_count, slot + 1, __ATOMIC_RELEASE);
     ReleaseSRWLockExclusive(&s_obj_lock);
     return slot + 1;
@@ -1080,6 +1095,7 @@ static void eng_obj_destroy(EngObj* o)
     if (o->ms_att) vkDestroyImageView(s_dev, o->ms_att, NULL);
     if (o->ms_img) { vkDestroyImage(s_dev, o->ms_img, NULL); mem_free(&o->ms_mem); }
     if (o->view) vkDestroyImageView(s_dev, o->view, NULL);
+    if (o->view2) vkDestroyImageView(s_dev, o->view2, NULL);
     if (o->att) vkDestroyImageView(s_dev, o->att, NULL);
     if (o->img) vkDestroyImage(s_dev, o->img, NULL);
     mem_free(&o->mem);
@@ -2258,8 +2274,8 @@ static u32 eng_surface_view(void* user, u32 surface, u32 remap, u32 rsx_format)
     EngObj* v = &s_obj[handle - 1];
     o = eng_obj(surface);
     v->alias = surface; v->fmt = o->fmt; v->w = o->w; v->h = o->h; v->gw = o->gw; v->gh = o->gh; v->mips = 1; v->faces = 1;
-    v->sample_alpha=eng_mapping(remap,rsx_format).a;
-    v->view = make_view(o->img, o->fmt, VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_COLOR_BIT, 1, 1, eng_mapping(remap, rsx_format));
+    v->map = eng_mapping(remap, rsx_format);
+    v->sample_alpha = v->map.a;
     s_view[s_view_count].surface = surface; s_view[s_view_count].remap = remap;
     s_view[s_view_count].format = rsx_format; s_view[s_view_count].view = handle;
     s_view_count++;

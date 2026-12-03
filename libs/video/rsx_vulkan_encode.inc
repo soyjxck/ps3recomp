@@ -418,6 +418,37 @@ static int eng_helper_set(const EngObj* t0, const EngObj* t1, int smp, u32 fs_id
     return 1;
 }
 
+/* A view of a surface is of the image the surface has now. A target and its
+ * snapshot change images with each other (eng_snap_swap), so a view has two,
+ * and here the right one becomes `view`. A third image -- the surface's, or
+ * its partner's, is a new one -- takes the place of the one longer unused. */
+static struct { VkImageView view; u64 fence; } s_old_view[64]; static u32 s_old_view_n;
+static void eng_view_follow(EngObj* v, const EngObj* o)
+{
+    if (v->iid == o->iid) return;
+    const VkImageView view = v->view; const u32 vid = v->vid, iid = v->iid;
+    v->view = v->view2; v->vid = v->vid2; v->iid = v->iid2;
+    v->view2 = view; v->vid2 = vid; v->iid2 = iid;
+    if (v->iid == o->iid) return;
+    if (v->view && s_old_view_n < 64) {
+        s_old_view[s_old_view_n].view = v->view;
+        s_old_view[s_old_view_n++].fence = s_fence_value + 1;   /* the submit being recorded */
+    }
+    v->view = make_view(o->img, o->fmt, VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_COLOR_BIT, 1, 1, v->map);
+    v->vid = eng_vid();
+    v->iid = o->iid;
+}
+/* Those no submit names any more. Nothing is being encoded. */
+static void eng_views_collect(void)
+{
+    u32 k = 0;
+    for (u32 i = 0; i < s_old_view_n; i++) {
+        if (fence_done(s_old_view[i].fence)) vkDestroyImageView(s_dev, s_old_view[i].view, NULL);
+        else s_old_view[k++] = s_old_view[i];
+    }
+    s_old_view_n = k;
+}
+
 /* ---- encoding ------------------------------------------------------------------------- */
 
 static void eng_vp_sc(const EngRecord* r, int scaled, u32 tw, u32 th, VkViewport* vp, VkRect2D* sc)
@@ -859,10 +890,11 @@ static void eng_encode_draw(const EngRecord* r)
         h = 0xD1B54A32D192ED03ull;
         for (u32 m = r->bmask; m; m &= m - 1u) {
             const u32 u = (u32)__builtin_ctz(m);
-            const EngObj* v = eng_obj(u < 16 ? r->tex[u] : r->vtex[u - 16]);
+            EngObj* v = eng_obj(u < 16 ? r->tex[u] : r->vtex[u - 16]);
             EngObj* o = v ? eng_owner(u < 16 ? r->tex[u] : r->vtex[u - 16]) : NULL;
             int hazard = o && z == o;
             for (u32 t = 0; t < nrt; t++) if (p.rto[t] == o) hazard = 1;
+            if (o && v->kind == OBJ_VIEW && v->iid != o->iid) eng_view_follow(v, o);
             if (o && !hazard && v->view) {
                 tex_obj[ntex++] = o;
                 change |= o->layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
@@ -979,7 +1011,9 @@ static void eng_present_pass(VkPipeline pso, u32 src_h, u32 dst_h)
     VkRect2D sc = { { 0, 0 }, { dst->w, dst->h } };
     st_viewport(&vp, &sc, 0);
     st_topology(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
-    const EngObj* t0 = eng_obj(src_h) && eng_obj(src_h)->kind == OBJ_VIEW ? eng_obj(src_h) : src;
+    EngObj* const sv = eng_obj(src_h);
+    if (sv && sv->kind == OBJ_VIEW) eng_view_follow(sv, src);
+    const EngObj* t0 = sv && sv->kind == OBJ_VIEW ? sv : src;
     if (eng_helper_set(t0, t1, ENG_SMP_LINEAR, cb ? ENG_CB_HDR : 0u, cb ? s_slot * 256u : 0u)) vkCmdDraw(s_cmd, 3, 1, 0, 0);
     render_end();
 }
@@ -1278,6 +1312,7 @@ static void eng_cmd_begin(void)
     s_slot = s_submit_seq % ENG_FRAMES;
     fence_wait(s_slot_fence[s_slot]);
     eng_poll_submits();   /* the slot's query results are read before its queries are reset */
+    eng_views_collect();
     vkResetCommandPool(s_dev, s_pool[s_slot], 0);
     s_cmd = s_cmdbuf[s_slot][0];
     s_part = s_part_recs = 0;
@@ -2320,6 +2355,7 @@ static void eng_shutdown(void* user)
     eng_late_copies(s_late_made);
     free(s_late_ring); s_late_ring = NULL; s_late_on = -1;
     if (s_dev) vkDeviceWaitIdle(s_dev);
+    eng_views_collect();
     for (u32 i = 0; i < s_obj_count; i++) if (s_obj[i].kind) eng_obj_destroy(&s_obj[i]);
     s_obj_count = s_obj_free_count = s_retired_count = 0;
     for (u32 i = 0; i < s_pipe_count; i++) {
@@ -2539,6 +2575,7 @@ static void eng_rescale(void)
         mem_free(&o->mem);
         eng_ms_drop(o);   /* made again at its next MSAA pass */
         o->img = img; o->mem = mem; o->w = nw; o->h = nh; o->layout = VK_IMAGE_LAYOUT_UNDEFINED;
+        o->iid = eng_vid();
         if (depth) {
             o->view = make_view(img, o->fmt, VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_DEPTH_BIT, 1, 1, k_identity);
             o->att = make_view(img, o->fmt, VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT, 1, 1, k_identity);
@@ -2551,8 +2588,9 @@ static void eng_rescale(void)
                 EngObj* vo = eng_obj(s_view[v].view);
                 if (!vo) continue;
                 if (vo->view) vkDestroyImageView(s_dev, vo->view, NULL);
-                vo->view = make_view(img, o->fmt, VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_COLOR_BIT, 1, 1,
-                                     eng_mapping(s_view[v].remap, s_view[v].format));
+                if (vo->view2) vkDestroyImageView(s_dev, vo->view2, NULL);
+                vo->view = vo->view2 = VK_NULL_HANDLE;   /* made when it is next used (eng_view_follow) */
+                vo->iid = vo->iid2 = 0;
                 vo->w = nw; vo->h = nh;
             }
         eng_clear_new(h);
