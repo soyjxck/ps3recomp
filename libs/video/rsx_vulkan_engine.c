@@ -886,7 +886,7 @@ static void fence_wait(u64 v)
 
 static EngObj* eng_obj(u32 handle)
 {
-    if (!handle || handle > s_obj_count) return NULL;
+    if (!handle || handle > __atomic_load_n(&s_obj_count, __ATOMIC_RELAXED)) return NULL;
     EngObj* o = &s_obj[handle - 1];
     return o->kind ? o : NULL;
 }
@@ -1843,7 +1843,7 @@ extern double g_rsx_frame_pso_ms;   /* rsx_draw_engine.c */
 static DWORD s_walker_tid;
 static VkPipeline eng_pso_for(u32 pipeline, int cls, int unscaled)
 {
-    if (!pipeline || pipeline > s_pipe_count) return VK_NULL_HANDLE;
+    if (!pipeline || pipeline > __atomic_load_n(&s_pipe_count, __ATOMIC_RELAXED)) return VK_NULL_HANDLE;
     EngPipeline* p = &s_pipe[pipeline - 1];
     const int alt = unscaled && p->ps_plain && s_scale != 1.0f;
     VkPipeline* slot = alt ? &p->pso1[cls] : &p->pso[cls];
@@ -2197,6 +2197,7 @@ static void eng_bind_vs_constants(void* user, const void* data, u32 bytes)
     if (bytes > ENG_UBO_RANGE) bytes = ENG_UBO_RANGE;
     if (!eng_stage_copy(data, bytes, &s_pending.vs_cb_off)) bytes = 0;
     s_pending.vs_cb_bytes = bytes;
+    s_stats_vs += bytes; s_stats_vs_n++;
     s_vs_cb_seq = s_submit_seq;
     s_vs_cb_off = s_pending.vs_cb_off;
     s_vs_cb_bytes = bytes;
@@ -2215,6 +2216,7 @@ static void eng_bind_ps_constants(void* user, const void* data, u32 bytes)
     if (bytes > ENG_UBO_RANGE) bytes = ENG_UBO_RANGE;
     if (!eng_stage_copy(data, bytes, &s_pending.ps_cb_off)) bytes = 0;
     s_pending.ps_cb_bytes = bytes;
+    s_stats_fs += bytes;
 }
 /* The sampler of a unit, from what the unit had last: most draws bind the
  * samplers of the one before. */
@@ -2267,6 +2269,7 @@ static void eng_draw(void* user, rsx_topology topology, const void* vertices, u3
     if (s_rec_count >= ENG_MAX_RECORDS) { s_dropped++; return; }
     u32 vb_off = 0, ib_off = 0;
     if (!eng_stage_copy(vertices, vertex_count * stride, &vb_off)) return;
+    s_stats_vtx += (u64)vertex_count * stride + (indices ? (u64)index_count * 4u : 0u);
     if (indices && index_count && !eng_stage_copy(indices, index_count * (u32)sizeof(u32), &ib_off)) return;
     EngRecord* r = &s_rec[s_rec_count++];
     *r = s_pending;

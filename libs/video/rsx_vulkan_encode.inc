@@ -754,7 +754,7 @@ static void eng_encode_draw(const EngRecord* r)
      * is as that draw left it. */
     EngPassOf p;
     int same = s_pass.valid && s_in_render && r->nrt == s_pass.nrt && r->depth == s_pass.depth &&
-               !memcmp(r->rt, s_pass.rt, sizeof r->rt) && r->pipeline && r->pipeline <= s_pipe_count &&
+               !memcmp(r->rt, s_pass.rt, sizeof r->rt) && r->pipeline && r->pipeline <= __atomic_load_n(&s_pipe_count, __ATOMIC_RELAXED) &&
                !(s_hdr_on && s_pipe[r->pipeline - 1].hdr_plane);
     const int known = same;
     if (known) {
@@ -1296,6 +1296,7 @@ static int eng_encoder_usable(void)
             /* its stack: a pipeline may have to be built on it, by glslang */
             s_enc_thread = CreateThread(NULL, 32u << 20, eng_encoder_main, NULL, 0, NULL);
             s_enc_run = s_enc_thread != NULL;
+            if (s_enc_run) SetThreadPriority(s_enc_thread, GetThreadPriority(GetCurrentThread()));   /* the walker waits for it */
         }
         fprintf(stderr, "[rsx engine/vulkan] encoder thread: %s\n", s_enc_run ? "on" : "off");
     }

@@ -64,6 +64,7 @@ VK_COUNTED_R(X)
 #undef X
 
 static u32 s_stats_every;                 /* 0: off */
+static u64 s_stats_vs, s_stats_fs, s_stats_vtx; static u32 s_stats_vs_n;   /* bytes staged, vertex constant blocks */
 static u32 s_stats_frames, s_stats_submits, s_stats_draws, s_stats_records, s_stats_sets, s_stats_queries;
 static double s_stats_encode, s_stats_submit, s_stats_wait, s_stats_join;   /* ms, the walker's */
 static double s_stats_thread;                                               /* ms, the encoder's */
@@ -104,9 +105,11 @@ static void eng_stats_present(void)
     }
     line[len] = 0;
     fprintf(stderr, "[vk-stats] a frame: %.1f draws, %.1f records, %.1f submits, %.1f sets written, %.1f queries, %.1f calls; "
-                    "encode %.3f ms, submit %.3f ms, GPU wait %.3f ms, encoder wait %.3f ms, encoder busy %.3f ms;%s\n",
+                    "encode %.3f ms, submit %.3f ms, GPU wait %.3f ms, encoder wait %.3f ms, encoder busy %.3f ms; staged %.1f vertex constant blocks, %.0f KB, fragment constants %.0f KB, vertices %.0f KB;%s\n",
             s_stats_draws / f, s_stats_records / f, s_stats_submits / f, s_stats_sets / f, s_stats_queries / f, (double)calls / f,
-            s_stats_encode / f, s_stats_submit / f, s_stats_wait / f, s_stats_join / f, s_stats_thread / f, line);
+            s_stats_encode / f, s_stats_submit / f, s_stats_wait / f, s_stats_join / f, s_stats_thread / f,
+            s_stats_vs_n / f, s_stats_vs / f / 1024.0, s_stats_fs / f / 1024.0, s_stats_vtx / f / 1024.0, line);
+    s_stats_vs = s_stats_fs = s_stats_vtx = 0; s_stats_vs_n = 0;
     s_stats_frames = s_stats_submits = s_stats_draws = s_stats_records = s_stats_sets = s_stats_queries = 0;
     s_stats_encode = s_stats_submit = s_stats_wait = s_stats_join = s_stats_thread = 0.0;
 }
