@@ -816,6 +816,13 @@ if(PS3RECOMP_BUILD_TESTS)
     target_include_directories(test_vertex_current_color PRIVATE include libs/video)
     add_test(NAME vertex_current_color COMMAND test_vertex_current_color)
 
+    # The dispatcher's bulk upload entries against one method at a time.
+    add_executable(test_rsx_upload_runs
+        libs/video/tests/test_rsx_upload_runs.c
+        libs/video/rsx_dispatch.c)
+    target_include_directories(test_rsx_upload_runs PRIVATE include libs/video)
+    add_test(NAME rsx_upload_runs COMMAND test_rsx_upload_runs)
+
     # cellAudio's mixer pacing decision (libs/audio/audio_pace.h) against a
     # simulated clock and device queue: pure, so no runtime and no host audio.
     # The pacing is POSIX-only (WASAPI is untouched) and so is the test's clock.

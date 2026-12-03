@@ -539,6 +539,16 @@ void rsx_draw_engine_shutdown(void);
  * SPU-built command lists bind NV4097 to another subchannel would otherwise
  * write its state into the wrong register bank. */
 void rsx_draw_engine_method(u32 method, u32 arg);
+/* One packet of `count` data words, big-endian at `be`: the methods `method`,
+ * `method` + step, ... with step 4 (incrementing) or 0 (non-incrementing).
+ * The same as calling rsx_draw_engine_method on each word in turn. */
+void rsx_draw_engine_method_run(u32 method, u32 step, u32 count, const u8* be);
+/* For the walker to store plain words itself: the register file, by method
+ * >> 2, and a byte for each of its first 0x800 registers that is 0 where
+ * rsx_draw_engine_method_run would do nothing but the store. 0 when every
+ * word has to go through the calls (no engine, or a capture is running, which
+ * starts and ends only at a present). */
+int  rsx_draw_engine_store_view(u32** regs, const u8** klass);
 /* The FIFO walker's bulk path: an incrementing run of `count` words from
  * `method` (subchannel bits allowed), big-endian at `be`, wholly inside the
  * transform constant (0x1F00) or program (0x0B80) upload window --

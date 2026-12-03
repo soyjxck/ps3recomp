@@ -46,6 +46,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include "ps3emu/log_first.h"
+#include "ps3emu/endian.h"
 
 #define M_DMA_COLOR1            0x018C
 #define M_DMA_COLOR0            0x0194
@@ -468,11 +469,77 @@ void rsx_dispatch_method(rsx_dispatch* rsx, u32 method, u32 arg)
     }
 }
 
+int rsx_dispatch_is_store(u32 method)
+{
+    if (method & ~0x1FFCu) return 0;
+    /* The SET_VERTEX_DATA encodings vtx_const_fold folds. */
+    if ((method >= 0x1500 && method < 0x1600) || (method >= 0x1880 && method < 0x1A00) ||
+        (method >= 0x1E40 && method < 0x1E80) || (method >= 0x0A80 && method < 0x0B00))
+        return 0;
+    if ((method >= M_VP_UPLOAD_INST && method < M_VP_UPLOAD_INST + 32 * 4) ||
+        (method >= M_VP_UPLOAD_CONST && method < M_VP_UPLOAD_CONST + 32 * 4))
+        return 0;
+    switch (method) {
+    case M_CLEAR_BUFFERS: case M_VERTEX_BEGIN_END: case M_INLINE_ARRAY:
+    case M_VB_VERTEX_BATCH: case M_VB_INDEX_BATCH:
+        return 0;
+    default:
+        return 1;
+    }
+}
+
+/* RSX_UPLOAD_SAME=0: an upload run counts as a change of the constants or
+ * the program even where every word it wrote was there already, as a word by
+ * word upload does. */
+static int dsp_upload_same(void)
+{
+    static int on = -1;
+    if (on < 0) { const char* e = getenv("RSX_UPLOAD_SAME"); on = !(e && e[0] == '0'); }
+    return on;
+}
+
+/* `count` big-endian words at `be` into dst[] and into regs[]. Nonzero when
+ * a word of dst[] changed. Four at a time, through locals, so a compiler can
+ * do the swap, the compare and the two stores with vectors. */
+static inline u32 dsp_store_run(u32* dst, u32* regs, const u8* be, u32 count)
+{
+    u32 diff = 0, i = 0;
+    for (; i + 4u <= count; i += 4u) {
+        u32 t[4], o[4];
+        memcpy(t, be + i * 4u, 16);
+        memcpy(o, dst + i, 16);
+        for (u32 k = 0; k < 4; k++) t[k] = ps3_bswap32(t[k]);
+        diff |= (t[0] ^ o[0]) | (t[1] ^ o[1]) | (t[2] ^ o[2]) | (t[3] ^ o[3]);
+        memcpy(dst + i, t, 16);
+        memcpy(regs + i, t, 16);
+    }
+    for (; i < count; i++) {
+        u32 t; memcpy(&t, be + i * 4u, 4);
+        t = ps3_bswap32(t);
+        diff |= t ^ dst[i];
+        dst[i] = t;
+        regs[i] = t;
+    }
+    return diff;
+}
+
+/* dsp_canvas_mark for each of the words dst[0..count) just written at
+ * constant word `pos`, in order: the last one that holds the mark is where it
+ * now sits; without one, an overwrite of the word that held it clears it. */
+static void dsp_canvas_mark_run(rsx_dispatch* rsx, const u32* dst, u32 pos, u32 count, u32 mark)
+{
+    for (u32 i = count; i-- > 0;)
+        if (dst[i] == mark) { rsx->canvas_mark_at = pos + i + 1u; return; }
+    if (rsx->canvas_mark_at && rsx->canvas_mark_at - 1u - pos < count) rsx->canvas_mark_at = 0;
+}
+
 /* A run of consecutive words into the transform constant or transform
  * program upload window, big-endian as the FIFO holds them: what
  * rsx_dispatch_method does with each, in one call (the walker's bulk path --
- * these windows are most of a frame's words). 0 when the run is not wholly
- * inside one window, or RSX_CONST_LOG wants to see each word. */
+ * these windows are most of a frame's words). The generations move only when
+ * a word changed: a title uploads the same constants again for draw after
+ * draw, and what is worked out from them is then still right. 0 when the run
+ * is not wholly inside one window, or RSX_CONST_LOG wants to see each word. */
 static inline u32 dsp_be32(const u8* p)
 {
     return ((u32)p[0] << 24) | ((u32)p[1] << 16) | ((u32)p[2] << 8) | (u32)p[3];
@@ -488,6 +555,13 @@ int rsx_dispatch_upload_run(rsx_dispatch* rsx, u32 method, u32 count, const u8* 
         const u32 slot0 = rsx->regs[M_VP_UPLOAD_CONST_ID >> 2];
         const u32 mark = g_rsx_canvas_mark;
         u32 word = (method - M_VP_UPLOAD_CONST) >> 2, written = 0;
+        if (slot0 < RSX_DSP_NUM_CONSTANTS && slot0 * 4u + word + count <= RSX_DSP_NUM_CONSTANTS * 4u) {
+            u32* dst = &rsx->constants[0][0] + slot0 * 4u + word;
+            const u32 diff = dsp_store_run(dst, rsx->regs + (method >> 2), be, count);
+            if (diff || !dsp_upload_same()) rsx->const_gen++;
+            if (mark) dsp_canvas_mark_run(rsx, dst, slot0 * 4u + word, count, mark);
+            return 1;
+        }
         for (u32 i = 0; i < count; i++, word++) {
             const u32 v = dsp_be32(be + i * 4u);
             rsx->regs[(method >> 2) + i] = v;
@@ -503,6 +577,15 @@ int rsx_dispatch_upload_run(rsx_dispatch* rsx, u32 method, u32 count, const u8* 
     }
     if (method >= M_VP_UPLOAD_INST && end <= M_VP_UPLOAD_INST + 32u * 4u) {
         u32* load = &rsx->regs[M_VP_UPLOAD_FROM_ID >> 2];
+        /* The load pointer moves on after every fourth lane, so the run's
+         * words go to consecutive places. */
+        const u32 lane0 = ((method - M_VP_UPLOAD_INST) >> 2) & 3;
+        if (*load < RSX_DSP_VP_INSTR && *load * 4u + lane0 + count <= RSX_DSP_VP_WORDS) {
+            if (dsp_store_run(rsx->vp + *load * 4u + lane0, rsx->regs + (method >> 2), be, count) || !dsp_upload_same())
+                rsx->vp_gen++;
+            *load += (lane0 + count) >> 2;
+            return 1;
+        }
         for (u32 i = 0; i < count; i++) {
             const u32 m = method + i * 4u, v = dsp_be32(be + i * 4u);
             rsx->regs[m >> 2] = v;

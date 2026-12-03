@@ -2858,6 +2858,87 @@ static int gcm_report_hold(void)
     return 0;
 }
 
+/* GCM_FIFO_PACKETS=0: no packets taken whole (gcm_fifo_packets), every one
+ * through the walker's loop. A global so a host can switch it in a run. */
+int g_gcm_fifo_packets = -1;
+static int gcm_fifo_packets_on(void)
+{
+    if (g_gcm_fifo_packets < 0) { const char* e = getenv("GCM_FIFO_PACKETS"); g_gcm_fifo_packets = !(e && e[0] == '0'); }
+    return g_gcm_fifo_packets;
+}
+
+/* For each method (>> 2), the first one from there on that the walker itself
+ * acts on, or whose command it has to see: the ones gcm_3d_method answers and
+ * the old processor's with an effect (gcm_legacy_method_has_effect), and the
+ * NV406E semaphores. Past the last of them, the end of the register bank. */
+static u16 s_walk_next[0x800];
+static void gcm_walk_next_init(void)
+{
+    u16 next = 0x800;
+    for (u32 i = 0x800; i-- > 0;) {
+        const u32 m = i << 2;
+        if (gcm_legacy_method_has_effect(m) || m == 0x64u || m == 0x68u || m == 0x6Cu ||
+            m == 0x1A8u || m == 0x17C8u || m == 0x1800u)
+            next = (u16)i;
+        s_walk_next[i] = next;
+    }
+}
+
+/* Packets of plain NV4097 methods from get on, as many as follow one another
+ * before put, a positioned flip, or anything else the walker's loop has to
+ * look at (a jump, a call, a NOP, a flip marker, a semaphore, another
+ * subchannel, a page's end in the middle of a packet): each goes to the draw
+ * engine whole. Returns how many it took, at most `max`.
+ *
+ * Only under fifo_fast, where a word of such a packet is
+ * rsx_draw_engine_method and nothing else, and with no diagnostic on that
+ * looks at a word or a header (pkt_diag in the walker). */
+static int gcm_fifo_packets(u32 put, int max, u32 last_subch)
+{
+    u32 off = s_fifo_getoff, page = 0xFFFFFFFFu;
+    const u8* base = NULL;
+    u32* regs = NULL;
+    const u8* klass = NULL;
+    const int view = rsx_draw_engine_store_view(&regs, &klass);
+    int n = 0;
+    while (n < max) {
+        if ((off >> 20) != page) {
+            const u32 ea = gcm_io2ea(off);
+            if (!ea) break;
+            page = off >> 20;
+            base = vm_ptr8(ea - (off & 0xFFFFFu));
+        }
+        const u8* p = base + (off & 0xFFFFFu);
+        u32 w; memcpy(&w, p, 4);
+        w = __builtin_bswap32(w);
+        if (w & 0xA0000003u) break;                     /* not a method header */
+        const u32 count = (w >> 18) & 0x7FFu, idx = (w >> 2) & 0x7FFu, ni = (w >> 30) & 1u;
+        if (!count || ((w >> 13) & 7u) > last_subch) break;
+        if (idx + (ni ? 1u : count) > s_walk_next[idx]) break;
+        if ((off & 0xFFFFFu) + 4u + count * 4u > 0x100000u) break;
+        if (off < put) s_last_ring_off = off + 4u;
+        s_tr_off[s_tr_i % GCM_TRACE_N] = off;
+        s_tr_w[s_tr_i % GCM_TRACE_N] = w;
+        s_tr_i++;
+        u32 i = 0;
+        if (view) {
+            const u32 inc = ni ^ 1u;
+            for (u32 k = idx; i < count && !klass[k]; i++, k += inc) {
+                u32 v; memcpy(&v, p + 4u + i * 4u, 4);
+                regs[k] = __builtin_bswap32(v);
+            }
+        }
+        if (i < count)
+            rsx_draw_engine_method_run((w & 0xFFFCu) + (ni ? 0u : i * 4u), ni ? 0u : 4u, count - i, p + 4u + i * 4u);
+        off += 4u + count * 4u;
+        s_fifo_getoff = off;
+        n++;
+        if (off == put || off == s_pos_flip_io) break;
+    }
+    if (n) park_off = 0;       /* past a park the walker waited on, if it did (the walker's loop) */
+    return n;
+}
+
 /* The diagnostic switches below are tested on every drain pass, and GCM_RECDBG
  * on every semaphore method. getenv walks the whole environment and showed in
  * RSX-thread profiles, so each is read once and cached, like the other knobs. */
@@ -3023,12 +3104,23 @@ static void gcm_rsx_process_fifo_unlocked(void)
      * (Drakengard 3 sets it). */
     static int sub1_2d = -1;
     if (sub1_2d < 0) { const char* e = getenv("GCM_SUBCH1_2D"); sub1_2d = e ? atoi(e) : 0; }
+    /* Packets taken whole, with none of the diagnostics on that look at a
+     * header (the per-word ones are in fifo_diag). */
+    static int pkt_diag = -1;
+    if (pkt_diag < 0)
+        pkt_diag = (getenv("GCM_WORD_STATS") || getenv("GCM_PARK_WATCH") || ring_watch) ? 1 : 0;
+    const int packets = fifo_fast && !pkt_diag && gcm_fifo_packets_on();
+    if (packets && !s_walk_next[0]) gcm_walk_next_init();
     if (s_fifo_getoff == s_pos_flip_io) gcm_fire_pos_flip(&s_state);
     while (s_fifo_getoff != put && budget-- > 0) {
         if (s_fifo_getoff == s_pos_flip_io) {
             gcm_fire_pos_flip(&s_state);
             if (gcm_fifo_backlog(put, s_fifo_getoff) < GCM_FIFO_CATCHUP_BYTES)   /* as at a flip marker */
                 { why = "flip"; break; }
+        }
+        if (packets) {
+            const int n = gcm_fifo_packets(put, budget + 1, sub1_2d ? 0u : 1u);
+            if (n) { budget -= n - 1; continue; }
         }
         u32 ea = gcm_io2ea(s_fifo_getoff);
         if (!ea) {
@@ -3109,7 +3201,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
          * walker yielding at the cap (it lost 7 milestones when a whole run
          * cost one word). Nor does it pass a positioned flip (gcm_pos_flip_set):
          * that fires when `get` lands on its offset. */
-        if (!w && !wdiag) {
+        if (!w && (!wdiag || packets)) {
             const u32 page_end = (s_fifo_getoff | 0xFFFFFu) + 1u;
             u32 lim = (put > s_fifo_getoff && put < page_end) ? put : page_end;
             if (s_pos_flip_io > s_fifo_getoff && s_pos_flip_io < lim) lim = s_pos_flip_io;

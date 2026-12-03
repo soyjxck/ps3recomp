@@ -16,6 +16,15 @@ void ppu_vm_slow_any_update(void) {}
 int  rsx_draw_engine_fifo_flip(u32 buffer_id) { (void)buffer_id; return 0; }
 void rsx_draw_engine_sync_queries(void) {}
 u32  g_rsx_engine_frame;
+int  rsx_draw_engine_store_view(u32** regs, const u8** klass) { (void)regs; (void)klass; return 0; }
+void rsx_draw_engine_method_run(u32 method, u32 step, u32 count, const u8* be)
+{
+    for (u32 i = 0; i < count; i++) {
+        const u8* p = be + i * 4u;
+        rsx_draw_engine_method(method + i * step,
+                               ((u32)p[0] << 24) | ((u32)p[1] << 16) | ((u32)p[2] << 8) | (u32)p[3]);
+    }
+}
 int  rsx_draw_engine_upload_window(u32 method, u32 count)
 {
     if (!count) return 0;
