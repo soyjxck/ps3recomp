@@ -1133,8 +1133,14 @@ static u8* eng_stage_ptr(u32 off)
  * anything that reads it is handed to the GPU. The vertex constants are some
  * 8 KB a draw, 7 MB a frame of Drakengard 3's battles. A ring of bytes and
  * one of copies; with no room in either, or no encoder, the caller writes
- * the stage itself. RSX_VK_LATE_COPY=0: always. Below ENG_LATE_MIN the write
- * is as cheap as the copy. */
+ * the stage itself. Below ENG_LATE_MIN the write is as cheap as the copy.
+ * RSX_VK_LATE_COPY=0 or 1: off or on. On but for Windows, where it measured
+ * no gain (NVIDIA); with RADV it took 3 to 8% off the walker's frame. */
+#ifdef _WIN32
+#define ENG_LATE_DEFAULT 0
+#else
+#define ENG_LATE_DEFAULT 1
+#endif
 #define ENG_LATE_MIN   1024u
 #define ENG_LATE_MAX   (64u << 10)
 #define ENG_LATE_RING  (1u << 20)
@@ -1150,7 +1156,7 @@ static int eng_late_copy(u8* dst, const void* src, u32 n)
     if (n < ENG_LATE_MIN || n > ENG_LATE_MAX || !eng_encoder_usable()) return 0;
     if (s_late_on < 0) {
         const char* e = getenv("RSX_VK_LATE_COPY");
-        s_late_on = !(e && e[0] == '0') && (s_late_ring = (u8*)malloc(ENG_LATE_RING + 64u)) != NULL;
+        s_late_on = (e && *e ? e[0] != '0' : ENG_LATE_DEFAULT) && (s_late_ring = (u8*)malloc(ENG_LATE_RING + 64u)) != NULL;
     }
     if (!s_late_on || s_late_made - __atomic_load_n(&s_late_done, __ATOMIC_ACQUIRE) >= ENG_LATE_COPIES) return 0;
     const u32 take = (n + 63u) & ~63u, at = s_late_head & (ENG_LATE_RING - 1u);
