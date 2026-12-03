@@ -75,17 +75,17 @@ SPR_I V spr_ld(const uint8_t* ls, uint32_t a) {
 SPR_I void spr_st(uint8_t* ls, uint32_t a, V v) {
     _mm_storeu_si128((__m128i*)(ls + (a & 0x3FFF0u)), spr_bsw(v));
 }
-/* word 0 of "lqd q, then rotqby by sh": the big-endian word at q + (sh & 15),
- * for a word-aligned sh; the rest by the byte rotate */
-SPR_COLD uint32_t spr_ldw_slow(const uint8_t* ls, uint32_t q, uint32_t sh) {
-    uint32_t r = 0;
-    for (int i = 0; i < 4; i++) r = r << 8 | ls[(q & 0x3FFF0u) + ((sh + i) & 15u)];
-    return r;
-}
+/* word 0 of "lqd q, then rotqby by sh": the big-endian word at q + (sh & 15); past 12 its end comes from the quadword's
+ * start */
 SPR_I uint32_t spr_ldw(const uint8_t* ls, uint32_t q, uint32_t sh) {
-    if (SPR_UNLIKELY((sh & 15u) > 12u)) return spr_ldw_slow(ls, q, sh);
-    uint32_t w; memcpy(&w, ls + (q & 0x3FFF0u) + (sh & 15u), 4);
-    return __builtin_bswap32(w);
+    const uint8_t* p = ls + (q & 0x3FFF0u);
+    const uint32_t n = sh & 15u;
+    if (__builtin_expect(n <= 12u, 1)) { uint32_t w; memcpy(&w, p + n, 4); return __builtin_bswap32(w); }
+    uint64_t t; uint32_t h;                     /* bytes 8..15, then 0..3 */
+    memcpy(&t, p + 8, 8); memcpy(&h, p, 4);
+    t = __builtin_bswap64(t); h = __builtin_bswap32(h);
+    const uint32_t k = 8u * (n - 12u);          /* 8, 16, 24 bits out of the first bytes */
+    return (uint32_t)t << k | h >> (32u - k);
 }
 /* word k of a quadword load */
 SPR_I uint32_t spr_ldk(const uint8_t* ls, uint32_t q, uint32_t k) {
