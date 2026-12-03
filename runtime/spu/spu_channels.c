@@ -12,6 +12,7 @@
  * embed one), in a small lazily-populated registry.
  */
 
+#define SPU_CALLS_OUT_OF_LINE 1   /* this file has the functions themselves (spu_context.h) */
 #include "spu_dma.h"
 #include "spu_coherency.h" /* lock-line lock + PPU-write coherence bitmap */
 #include "spu_helpers.h"   /* spu_splat_u32 / spu_ls_read128 (SMC microstep) */
@@ -169,7 +170,7 @@ SPU_THREAD_LOCAL unsigned g_spu_task_serial;
 void spu_task_begin(void)
 {
     g_spu_task_serial++;
-#ifndef PS3RECOMP_CTX_TRAMPOLINE   /* a run clears its context's (spu_run_with_halt) */
+#ifndef g_spu_trampoline_fn   /* a run clears its context's (spu_run_with_halt) */
     g_spu_trampoline_fn = 0;
 #endif
     s_spu_halt_armed = 0;

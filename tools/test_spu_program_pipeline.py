@@ -227,7 +227,9 @@ class Pipeline(unittest.TestCase):
                 control = (
                     '#include "spu_workload.h"\n#include <assert.h>\n'
                     'extern void spu_register_all(void);\n'
+                    '#ifndef g_spu_trampoline_fn\n'
                     'SPU_THREAD_LOCAL void (*g_spu_trampoline_fn)(spu_context*);\n'
+                    '#endif\n'
                     'void spu_indirect_branch(spu_context* ctx) { (void)ctx; assert(0); }\n'
                     'unsigned char image[] = {' + byte_list + '};\n'
                     'int main(void) { unsigned char ls[SPU_LS_SIZE] = {0}; uint32_t entry;\n'
@@ -283,7 +285,9 @@ class Pipeline(unittest.TestCase):
             '#include "spu_workload.h"\n#include <assert.h>\n'
             'extern void spu_register_all(void);\n'
             'extern spu_lifted_entry_fn spu_lookup(uint32_t, int);\n'
+            '#ifndef g_spu_trampoline_fn\n'
             'SPU_THREAD_LOCAL void (*g_spu_trampoline_fn)(spu_context*);\n'
+            '#endif\n'
             'void spu_indirect_branch(spu_context* ctx) { (void)ctx; assert(0); }\n'
             'int main(void) { spu_register_all();\n' + '\n'.join(body) + '\nreturn 0; }\n')
         # Minimal consumer uses the same CMake generation helper as the template.
