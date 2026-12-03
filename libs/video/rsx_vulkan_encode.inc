@@ -357,7 +357,7 @@ static VkDescriptorSet eng_set_get(const EngSetKey* k, u64 hash, const VkImageVi
         return VK_NULL_HANDLE;
     }
     const EngStage* vs_st = NULL; const EngStage* fs_st = NULL;
-    for (u32 c = 0; c < s_chain_n; c++) {
+    for (u32 c = 0, n = __atomic_load_n(&s_chain_enc, __ATOMIC_ACQUIRE); c < n; c++) {
         const EngStage* st = &s_stage[s_chain[c]];
         if (st->id == k->vs_id) vs_st = st;
         if (st->id == k->fs_id) fs_st = st;
@@ -943,15 +943,14 @@ static void eng_encode_depth_resolve(const EngRecord* r)
     render_end();
 }
 
-static void eng_encode_records(void)
+/* The targets made since the last of these, zeroed (eng_clear_new). */
+static u32 s_clear_done;
+static void eng_encode_new(u32 upto)
 {
-    int last_encoded_color_copy = -1;
-    eng_snap_channels_prepare();
-    s_in_render = 0; s_pass.valid = 0;
-    st_reset();
-    for (u32 i = 0; i < s_clear_new_n; i++) {
-        EngObj* o = eng_obj(s_clear_new[i]);
+    for (; s_clear_done < upto; s_clear_done++) {
+        EngObj* o = eng_obj(s_clear_new[s_clear_done]);
         if (!o || !o->img) continue;
+        render_end();
         obj_layout(o, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
         bar_flush();
         if (o->kind == OBJ_DEPTH) {
@@ -965,8 +964,23 @@ static void eng_encode_records(void)
         }
         s_bar_global = 1;
     }
-    s_clear_new_n = 0;
-    for (u32 i = 0; i < s_rec_count; i++) {
+}
+
+/* A submit's records are encoded in order, in as many ranges as it takes:
+ * eng_encode_begin, the ranges, eng_encode_end. */
+static int s_last_color_copy;
+static void eng_encode_begin(void)
+{
+    s_last_color_copy = -1;
+    eng_snap_channels_prepare();
+    s_in_render = 0; s_pass.valid = 0;
+    s_clear_done = 0;
+    st_reset();
+}
+static void eng_encode_range(u32 from, u32 to, u32 clear_new)
+{
+    eng_encode_new(clear_new);
+    for (u32 i = from; i < to; i++) {
         const EngRecord* r = &s_rec[i];
         eng_snap_channels_note_write(r);
         switch (r->kind) {
@@ -1094,7 +1108,7 @@ static void eng_encode_records(void)
              * The copy's only write is dst, transitioned before sampling.
              * Keep the general memory barrier for every other case. */
             int only_source = 0;
-            if (narrow && i>=2 && last_encoded_color_copy==(int)i-2 && s_in_render && s_cur_nrt==1 &&
+            if (narrow && i>=2 && s_last_color_copy==(int)i-2 && s_in_render && s_cur_nrt==1 &&
                 eng_owner(s_cur_rt[0])==src) {
                 const EngRecord* d=&s_rec[i-1];const EngRecord* c0=&s_rec[i-2];
                 if(d->kind==ENG_REC_DRAW && d->pipeline && d->pipeline<=s_pipe_count &&
@@ -1128,7 +1142,7 @@ static void eng_encode_records(void)
             c.extent.depth = 1;
             vkCmdCopyImage(s_cmd, src->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &c);
             eng_snap_channels_mark_copy(src,dst,1);
-            last_encoded_color_copy=(int)i;
+            s_last_color_copy=(int)i;
             s_bar_global = narrow ? 0 : 1;
             break; }
         case ENG_REC_DEPTH_RESOLVE:
@@ -1136,6 +1150,9 @@ static void eng_encode_records(void)
             break;
         }
     }
+}
+static void eng_encode_end(void)
+{
     render_end();
     bar_flush();
     eng_snap_channels_finish();
@@ -1162,30 +1179,169 @@ static void eng_poll_submits(void)
     }
 }
 
+/* A submit's command buffer, on the next slot, opened. */
+static int s_cmd_open;
+static void eng_cmd_begin(void)
+{
+    eng_poll_submits();
+    s_slot = s_submit_seq % ENG_FRAMES;
+    fence_wait(s_slot_fence[s_slot]);
+    eng_poll_submits();   /* the slot's query results are read before its queries are reset */
+    vkResetCommandPool(s_dev, s_pool[s_slot], 0);
+    s_cmd = s_cmdbuf[s_slot];
+    VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    vkBeginCommandBuffer(s_cmd, &bi);
+    /* What the slot's last submit used; the rest has been ready since the pool was made. */
+    if (s_q_last[s_slot]) vkCmdResetQueryPool(s_cmd, s_qpool[s_slot], 0, s_q_last[s_slot]);
+    s_q_used = 0;
+    eng_encode_begin();
+    s_cmd_open = 1;
+}
+
+/* ---- the encoder ---------------------------------------------------------------------
+ *
+ * Turning records into Vulkan commands is a third of the walker's frame on a
+ * slow processor. It needs nothing the walker changes: a record is complete
+ * when it is fed, an object, buffer or chunk it names stays until a submit
+ * made after it has run, and what encoding keeps (layouts, the open pass, the
+ * sets) is the encoder's while it works. So the walker feeds it ENG_FEED
+ * records at a time and goes on; a submit waits for it (eng_encoder_join),
+ * encodes the records not fed and goes on as it would have. The commands are
+ * the same, in the same order.
+ *
+ * s_fed counts the records ever fed (the walker's to write), s_encoded those
+ * encoded (the encoder's): neither is ever set back. Equal, the encoder
+ * touches nothing. s_fed_base is s_fed as this submit's first record found
+ * it; the walker moves it while they are equal. */
+#define ENG_FEED       48u
+#define ENG_FEED_SPIN  2000u          /* turns an idle encoder looks for more before it sleeps */
+
+static int s_enc_run = -1;            /* the thread is there (-1: not looked at yet, 0: not used) */
+static HANDLE s_enc_thread;
+static u32 s_fed, s_encoded, s_fed_base, s_fed_new;
+static volatile LONG s_enc_sleeps, s_enc_quit;
+static SRWLOCK s_enc_lock = SRWLOCK_INIT;
+static CONDITION_VARIABLE s_enc_cond = CONDITION_VARIABLE_INIT;
+
+static void eng_pause(void)
+{
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__)
+    __builtin_ia32_pause();
+#elif defined(__aarch64__)
+    __asm__ __volatile__("yield");
+#endif
+}
+
+static DWORD WINAPI eng_encoder_main(LPVOID arg)
+{
+    (void)arg;
+    u32 spins = 0;
+    for (;;) {
+        const u32 done = s_encoded;
+        const u32 fed = __atomic_load_n(&s_fed, __ATOMIC_ACQUIRE);
+        if (done != fed) {
+            const double t0 = s_stats_every ? eng_now_ms() : 0.0;
+            eng_encode_range(done - s_fed_base, fed - s_fed_base, __atomic_load_n(&s_fed_new, __ATOMIC_ACQUIRE));
+            if (s_stats_every) s_stats_thread += eng_now_ms() - t0;
+            __atomic_store_n(&s_encoded, fed, __ATOMIC_RELEASE);
+            spins = 0;
+            continue;
+        }
+        if (s_enc_quit) return 0;
+        if (++spins < ENG_FEED_SPIN) { eng_pause(); continue; }
+        spins = 0;
+        AcquireSRWLockExclusive(&s_enc_lock);
+        __atomic_store_n(&s_enc_sleeps, 1, __ATOMIC_SEQ_CST);
+        while (__atomic_load_n(&s_fed, __ATOMIC_SEQ_CST) == s_encoded && !s_enc_quit)
+            SleepConditionVariableSRW(&s_enc_cond, &s_enc_lock, INFINITE, 0);
+        __atomic_store_n(&s_enc_sleeps, 0, __ATOMIC_SEQ_CST);
+        ReleaseSRWLockExclusive(&s_enc_lock);
+    }
+}
+
+/* May the records of this submit be encoded before it is made? Not when an
+ * encoding looks at records after its own, nor with MSAA or HDR, which look
+ * at and make objects the walker does too. */
+static int eng_encoder_usable(void)
+{
+    if (s_enc_run < 0) {
+        const char* e = getenv("RSX_VK_ENCODER");
+        s_enc_run = 0;
+        if (!(e && e[0] == '0') && !eng_stage_cpu_copy_enabled()) {
+            /* its stack: a pipeline may have to be built on it, by glslang */
+            s_enc_thread = CreateThread(NULL, 32u << 20, eng_encoder_main, NULL, 0, NULL);
+            s_enc_run = s_enc_thread != NULL;
+        }
+        fprintf(stderr, "[rsx engine/vulkan] encoder thread: %s\n", s_enc_run ? "on" : "off");
+    }
+    return s_enc_run && s_ms_n <= 1 && !s_hdr_on && s_ready;
+}
+
+/* The records made, to the encoder, when there are enough of them. */
+static void eng_encoder_feed(void)
+{
+    if (s_rec_count - (s_fed - s_fed_base) < ENG_FEED || !eng_encoder_usable()) return;
+    if (!s_cmd_open) eng_cmd_begin();
+    __atomic_store_n(&s_chain_enc, s_chain_n, __ATOMIC_RELEASE);
+    __atomic_store_n(&s_fed_new, s_clear_new_n, __ATOMIC_RELEASE);
+    __atomic_store_n(&s_fed, s_fed_base + s_rec_count, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&s_enc_sleeps, __ATOMIC_SEQ_CST)) {
+        AcquireSRWLockExclusive(&s_enc_lock);
+        ReleaseSRWLockExclusive(&s_enc_lock);
+        WakeConditionVariable(&s_enc_cond);
+    }
+}
+
+/* What has been fed is encoded; the encoder touches nothing until it is fed
+ * again. */
+static void eng_encoder_join(void)
+{
+    if (__atomic_load_n(&s_encoded, __ATOMIC_ACQUIRE) == s_fed) return;
+    const double t0 = s_stats_every ? eng_now_ms() : 0.0;
+    for (u32 n = 0; __atomic_load_n(&s_encoded, __ATOMIC_ACQUIRE) != s_fed; n++) {
+        if (n < 20000u) eng_pause();
+        else SwitchToThread();
+    }
+    if (s_stats_every) s_stats_join += eng_now_ms() - t0;
+}
+static void eng_encoder_stop(void)
+{
+    if (s_enc_run <= 0) { s_enc_run = -1; return; }
+    eng_encoder_join();
+    AcquireSRWLockExclusive(&s_enc_lock);
+    InterlockedExchange(&s_enc_quit, 1);
+    ReleaseSRWLockExclusive(&s_enc_lock);
+    WakeConditionVariable(&s_enc_cond);
+    WaitForSingleObject(s_enc_thread, INFINITE);
+    CloseHandle(s_enc_thread);
+    s_enc_thread = NULL; s_enc_quit = 0; s_enc_run = -1;
+}
+
 static int eng_swapchain_create(void);
 static void eng_dump_frame(u32 surface);
 
 static void eng_submit(u32 present_surface, int wait)
 {
     if (!s_walker_tid) s_walker_tid = GetCurrentThreadId();
-    if (!s_ready) { s_rec_count = 0; s_q_asked = 0; eng_stage_submitted(0); s_vis_npending = 0; return; }
+    eng_encoder_join();
+    if (!s_ready) {
+        s_rec_count = 0; s_fed_base = s_fed; s_cmd_open = 0;
+        eng_stage_submitted(0); s_vis_npending = 0;
+        return;
+    }
     if (!s_rec_count && !present_surface) return;
     if (present_surface) { eng_snap_stats_frame(); eng_stats_present(); }
-    eng_poll_submits();
-
-    s_slot = s_submit_seq % ENG_FRAMES;
-    fence_wait(s_slot_fence[s_slot]);
-    eng_poll_submits();   /* the slot's query results are read before its pool is reset */
-    vkResetCommandPool(s_dev, s_pool[s_slot], 0);
-    s_cmd = s_cmdbuf[s_slot];
-    VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
-    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    vkBeginCommandBuffer(s_cmd, &bi);
-    if (s_q_asked) vkCmdResetQueryPool(s_cmd, s_qpool[s_slot], 0, s_q_asked < ENG_QUERIES_PER_SLOT ? s_q_asked : ENG_QUERIES_PER_SLOT);
-    s_q_used = s_q_asked = 0;
+    if (!s_cmd_open) eng_cmd_begin(); else eng_poll_submits();
 
     const double enc0 = s_stats_every ? eng_now_ms() : 0.0;
-    eng_encode_records();
+    s_chain_enc = s_chain_n;
+    eng_encode_range(s_fed - s_fed_base, s_rec_count, s_clear_new_n);
+    eng_encode_end();
+    s_clear_new_n = 0;
+    for (u32 i = 0; i < s_clear_late_n; i++) eng_clear_new(s_clear_late[i]);
+    s_clear_late_n = 0;
+    s_q_last[s_slot] = s_q_used;
 
     /* Query results into the slot's readback buffer. */
     if (s_q_used) {
@@ -1319,7 +1475,7 @@ static void eng_submit(u32 present_surface, int wait)
     s_slot_fence[s_slot] = f;
     sub->fence = f; sub->live = 1;
     eng_stage_submitted(f);
-    s_rec_count = 0;
+    s_rec_count = 0; s_fed_base = s_fed; s_cmd_open = 0;
     s_submit_seq++;
 
     if (presenting) {
@@ -1358,6 +1514,7 @@ static void eng_readback(void* user, u32 surface, u32 x, u32 y, u32 w, u32 h, vo
     (void)user;
     EngObj* o = eng_owner(surface);
     if (!o || !out || !out_pitch || !w || !h || !s_ready || o->kind == OBJ_DEPTH) return;
+    if (s_cmd_open) eng_submit(0, 1);   /* what is encoded knows the target's layout */
     const u32 gw = w, gh = h;
     const int scaled = o->gw && o->gh && (o->gw != o->w || o->gh != o->h);
     if (scaled) {
@@ -1965,6 +2122,7 @@ static int eng_init_device(void)
         VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
         vkBeginCommandBuffer(s_aux_cmd, &bi);
         s_cmd = s_aux_cmd;
+        for (int i = 0; i < ENG_FRAMES; i++) vkCmdResetQueryPool(s_cmd, s_qpool[i], 0, ENG_QUERIES_PER_SLOT);
         const u32 nulls[2] = { s_null_tex, s_null_cube };
         for (int k = 0; k < 2; k++) {
             EngObj* o = &s_obj[nulls[k] - 1];
@@ -2043,6 +2201,8 @@ static int eng_init_device(void)
 static void eng_shutdown(void* user)
 {
     (void)user;
+    eng_encoder_stop();
+    s_fed_base = s_fed; s_cmd_open = 0;
     if (s_dev) vkDeviceWaitIdle(s_dev);
     for (u32 i = 0; i < s_obj_count; i++) if (s_obj[i].kind) eng_obj_destroy(&s_obj[i]);
     s_obj_count = s_obj_free_count = s_retired_count = 0;
@@ -2289,6 +2449,7 @@ static void eng_rescale(void)
 static void eng_display_reload(void)
 {
     g_rsx_display_reload = 0;
+    if (s_cmd_open) eng_submit(0, 1);   /* (a command buffer half recorded names what is remade here) */
     const EngDisplayMode od = s_display;
     const u32 ow = s_win_w, oh = s_win_h;
     const int ov = s_vsync;

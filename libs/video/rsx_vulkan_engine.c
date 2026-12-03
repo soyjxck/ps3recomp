@@ -17,6 +17,9 @@
  *     into the same targets share a dynamic-rendering instance; anything that
  *     needs a layout change or a transfer ends it first. Barriers are
  *     conservative (all commands to all commands): correct first.
+ *   - The records are encoded as they come, a batch at a time, on a thread of
+ *     their own (the encoder), while the walker goes on; what is left is
+ *     encoded at the submit, which waits for the encoder first.
  *   - Completion is a timeline semaphore (the D3D12 fence's twin).
  *   - Shaders: the decompilers' HLSL through glslang (rsx_shader_spirv.cpp),
  *     with the fixed binding plan in rsx_shader_spirv.h; one descriptor set,
@@ -35,6 +38,8 @@
  * came to, by name, and the time spent encoding, submitting and waiting
  * (rsx_vulkan_stats.inc). RSX_VK_REBIND=1 sets everything on every draw and
  * writes a descriptor set for each change, as the engine once did.
+ * RSX_VK_ENCODER=0: no encoder thread, all of it encoded at the submit, as
+ * with MSAA, HDR or the scene-feedback switches below that look ahead.
  *
  * The scene-feedback copies (a draw that samples the target it draws into
  * samples a snapshot of it, copied whole each time; Drakengard 3's Chapter 5
@@ -218,6 +223,8 @@ extern volatile int g_rsx_display_reload;   /* rsx_draw_engine.c */
  * frame and a wrong top row -- the 'shadows' capture's 12 differing frames. */
 static u32 s_clear_new[ENG_MAX_OBJECTS]; static u32 s_clear_new_n;
 static void eng_clear_new(u32 handle) { if (handle && s_clear_new_n < ENG_MAX_OBJECTS) s_clear_new[s_clear_new_n++] = handle; }
+/* Those the encoder makes (eng_fallback_depth): zeroed in the next list. */
+static u32 s_clear_late[16]; static u32 s_clear_late_n;
 static u32 s_scale_min = 64;
 static u32 sc_dim(u32 v) { u32 r = (u32)((float)v * s_scale + 0.5f); return v && !r ? 1u : r; }
 static u32 sc_pos(u32 v) { return (u32)((float)v * s_scale + 0.5f); }
@@ -401,6 +408,7 @@ static SRWLOCK s_mod_lock = SRWLOCK_INIT;
 static CONDITION_VARIABLE s_mod_cond = CONDITION_VARIABLE_INIT;
 static u32 s_pipe_gen;
 static SRWLOCK s_mem_lock = SRWLOCK_INIT;
+static SRWLOCK s_obj_lock = SRWLOCK_INIT;   /* an object's slot being taken: the walker and the encoder make them */
 static int s_has_maint5, s_query_precise;
 
 static VkCommandBuffer s_cmd; static u32 s_slot;
@@ -482,13 +490,14 @@ static u32 s_buf_count, s_buf_free[ENG_MAX_BUFS], s_buf_free_count; static u8 s_
 static u64 s_buf_retired_fence[ENG_MAX_BUFS];
 static EngStage s_stage[ENG_STAGE_POOL];
 static int s_chain[ENG_STAGE_POOL]; static u32 s_chain_n;   /* the chunks of the submit being built */
+static u32 s_chain_enc;             /* ... as many as what is being encoded names */
 static EngSubmit s_sub[ENG_MAX_SUBMITS];
 static u32 s_submit_seq;
 static u32 s_vs_cb_seq = ~0u, s_vs_cb_off, s_vs_cb_bytes;
 static u64 s_vis_count[ENG_VIS_SLOTS]; static u32 s_vis_next, s_vis_cur;
 static EngVisReport s_vis_pending[ENG_MAX_REPORTS]; static u32 s_vis_npending;
 static u32 s_q_vis[ENG_QUERIES_PER_SLOT]; static u32 s_q_used;
-static u32 s_q_asked;              /* draws of the submit being built that a query counts */
+static u32 s_q_last[ENG_FRAMES];   /* the queries a slot's last submit used: reset before its next */
 #define ENG_Q_SCALED 0x80000000u
 #define ENG_Q_MS_SHIFT 28          /* log2 of an MSAA pass's samples: its count is of samples */
 #define ENG_Q_INDEX 0x0FFFFFFFu
@@ -858,18 +867,22 @@ static VkImageAspectFlags obj_aspect(const EngObj* o)
 static u32 eng_obj_add(EngObjKind kind)
 {
     u32 slot;
+    AcquireSRWLockExclusive(&s_obj_lock);
     if (s_obj_free_count) slot = s_obj_free[--s_obj_free_count];
     else {
         if (s_obj_count >= ENG_MAX_OBJECTS) {
             static unsigned long n = 0;
             if (n++ % 10000 == 0) fprintf(stderr, "[rsx engine/vulkan] object table full (%u)\n", s_obj_count);
+            ReleaseSRWLockExclusive(&s_obj_lock);
             return 0;
         }
-        slot = s_obj_count++;
+        slot = s_obj_count;
     }
     memset(&s_obj[slot], 0, sizeof s_obj[slot]);
     s_obj[slot].kind = kind;
     { static u32 vid; s_obj[slot].vid = ++vid; }
+    if (slot == s_obj_count) __atomic_store_n(&s_obj_count, slot + 1, __ATOMIC_RELEASE);
+    ReleaseSRWLockExclusive(&s_obj_lock);
     return slot + 1;
 }
 
@@ -1088,10 +1101,10 @@ static int eng_stage_copy(const void* src, u32 bytes, u32* out_off)
     return 1;
 }
 
-/* The chunk a record's offset is in. */
+/* The chunk a record's offset is in (the encoding side's). */
 static const EngStage* eng_stage_at(u32 off)
 {
-    for (u32 k = s_chain_n; k-- > 0;) {
+    for (u32 k = __atomic_load_n(&s_chain_enc, __ATOMIC_ACQUIRE); k-- > 0;) {
         const EngStage* s = &s_stage[s_chain[k]];
         if (off >= s->base) return s;
     }
@@ -1105,7 +1118,7 @@ static void eng_stage_submitted(u64 fence)
         EngStage* s = &s_stage[s_chain[k]];
         s->fence = fence; s->seq = s_submit_seq; s->in_use = fence ? 1 : 0;
     }
-    s_chain_n = 0;
+    s_chain_n = 0; s_chain_enc = 0;
     /* A load leaves more chunks than a frame of play stages, and larger
      * ones: what no submit has used for a while is let go, one a submit. */
     u32 have = 0; int old = -1;
@@ -1996,7 +2009,7 @@ static u32 eng_surface_view(void* user, u32 surface, u32 remap, u32 rsx_format)
     return handle;
 }
 
-static u32 eng_depth_target_create_host(u32 w, u32 h, u32 gw, u32 gh)
+static u32 eng_depth_target_create_host(u32 w, u32 h, u32 gw, u32 gh, int late)
 {
     const u32 handle = eng_image(OBJ_DEPTH, ENG_DEPTH_FMT, w, h, 1, 1,
                                  VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
@@ -2006,14 +2019,15 @@ static u32 eng_depth_target_create_host(u32 w, u32 h, u32 gw, u32 gh)
     o->gw = gw; o->gh = gh;
     o->view = make_view(o->img, ENG_DEPTH_FMT, VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_DEPTH_BIT, 1, 1, k_identity);
     o->att = make_view(o->img, ENG_DEPTH_FMT, VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT, 1, 1, k_identity);
-    eng_clear_new(handle);
+    if (!late) eng_clear_new(handle);
+    else if (s_clear_late_n < 16) s_clear_late[s_clear_late_n++] = handle;
     return handle;
 }
 static u32 eng_depth_target_create(void* user, u32 w, u32 h)
 {
     (void)user;
-    if (!eng_scales(w, h)) return eng_depth_target_create_host(w, h, w, h);
-    return eng_depth_target_create_host(sc_dim(w), sc_dim(h), w, h);
+    if (!eng_scales(w, h)) return eng_depth_target_create_host(w, h, w, h, 0);
+    return eng_depth_target_create_host(sc_dim(w), sc_dim(h), w, h, 0);
 }
 static u32 eng_fallback_depth(u32 w, u32 h)
 {
@@ -2021,7 +2035,7 @@ static u32 eng_fallback_depth(u32 w, u32 h)
         EngObj* o = eng_obj(s_fallback_depth[i]);
         if (o && o->w == w && o->h == h) return s_fallback_depth[i];
     }
-    const u32 d = eng_depth_target_create_host(w, h, w, h);
+    const u32 d = eng_depth_target_create_host(w, h, w, h, 1);
     if (d && s_fallback_n < 8) s_fallback_depth[s_fallback_n++] = d;
     return d;
 }
@@ -2120,6 +2134,7 @@ static void eng_submit_early(void)
     eng_submit(0, 0);
 }
 
+static void eng_encoder_feed(void);   /* rsx_vulkan_encode.inc */
 static void eng_bind_targets(void* user, const u32* surfaces, u32 count, u32 depth)
 {
     (void)user;
@@ -2213,7 +2228,7 @@ static void eng_draw(void* user, rsx_topology topology, const void* vertices, u3
     r->vb_off = vb_off; r->stride = stride; r->vertex_count = vertex_count;
     r->ib_off = ib_off; r->index_count = indices ? index_count : 0;
     r->vis = s_vis_cur;
-    if (r->vis) s_q_asked++;
+    eng_encoder_feed();
 }
 static void eng_draw_buffer(void* user, rsx_topology topology, u32 buffer, u32 vb_off,
                             u32 vertex_count, u32 stride, u32 ib_off, u32 index_count)
@@ -2227,7 +2242,7 @@ static void eng_draw_buffer(void* user, rsx_topology topology, u32 buffer, u32 v
     r->vb_off = vb_off; r->stride = stride; r->vertex_count = vertex_count;
     r->ib_off = ib_off; r->index_count = index_count;
     r->vis = s_vis_cur;
-    if (r->vis) s_q_asked++;
+    eng_encoder_feed();
 }
 static void eng_clear_color(void* user, u32 surface, const float rgba[4])
 {
