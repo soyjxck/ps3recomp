@@ -1617,10 +1617,25 @@ static void spu_task_finished(spu_async_job* j)
         s_serial_ts[i].running--;
         wake = s_serial_ts[i].sleepers;
     }
-    if (j->pooled) s_pool_lookers++;
+    spu_pool_worker* w = NULL;
+    if (j->pooled) {
+        s_pool_lookers++;
+    } else if (s_pool_head && s_pool_idle) {
+        /* A task with a thread of its own: the place it frees may be what a
+         * queued one waits for, and nobody is looking. */
+        int startable;
+        spu_pool_startable(&startable, NULL);
+        if (startable > s_pool_lookers) {
+            w = s_pool_idle;
+            s_pool_idle = w->next;
+            w->woken = 1;
+            s_pool_lookers++;
+        }
+    }
     InterlockedIncrement(&s_pool_gen);
     sched_unlock();
     if (wake) sched_wake_all(&s_serial_ts[i].cv);
+    if (w) sched_wake(&w->cv);
 }
 
 /* A pool thread's next task. The thread is counted as a looker; with a task in
