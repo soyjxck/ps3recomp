@@ -315,8 +315,11 @@ class Image:
                     t = btarget(i)
                     if t == a:
                         raise Reject("trap at %X" % a)
-                    b.term = ("goto", t)
-                    b.succ = [t]
+                    if t == s and not b.ops:
+                        b.term = ("spin",)                  # nops and a branch back: the lifter makes it a halt
+                    else:
+                        b.term = ("goto", t)
+                        b.succ = [t]
                 elif mn in CRET:
                     cr, lr = i.raw & 0x7F, (i.raw >> 7) & 0x7F
                     if (lr == 0 and a not in self.lifter.bi_r0_jump) or a in self.lifter.link_return:
@@ -604,7 +607,7 @@ class Program:
         """--abi: after a call, the scratch registers (2 and 3 to 79) that the callee may have written hold nothing,
         but for the ones it may return a value in: 3 and on, as far as it writes them on every path, and from 4 on
         only if an instruction reads it afterwards (that a later call may read it as an argument does not count: a
-        caller sets its arguments). A callee that is not called through r0 is left alone (a helper with rules of its
+        caller sets its arguments). A register that the callee hands back as it got it holds that value. A callee that is not called through r0 is left alone (a helper with rules of its
         own)."""
         if not self.abi:
             return
@@ -615,15 +618,15 @@ class Program:
                     if o.kind == "call" and o.d != 0:
                         odd.add(o.imm)
         scratch = frozenset([2]) | frozenset(range(3, 80))
-        # ret: what a function may return, 3 and on: the registers that hold a value it (or the callee whose result it
-        # passes on) made, on every path to a return
+        # ret: what a function may return, 3 and on: the registers that hold a value on every path to a return -- one it
+        # made, one a callee returned, or one it was called with and handed back as it was
         ret = {e: frozenset(range(3, 80)) for e in self.funcs}
         changed = True
         while changed:
             changed = False
             for e, f in self.funcs.items():
                 din = {s: None for s in f.blocks}
-                din[f.entry] = frozenset()
+                din[f.entry] = frozenset(range(3, 80))
                 work = [f.entry]
 
                 def walk(b, d):
@@ -1816,6 +1819,8 @@ class Emit:
                 if g in self.opt["emit"]:
                     self.out("case 0x%05X: return %sregion_%05X(ctx, ls, csr);" % (g, self.img.prefix, g))
             self.out("default: ctx->pc = %s; g_spu_trampoline_fn = spu_indirect_branch; return SPR_TRAMP; }" % w)
+        elif k == "spin":
+            self.out("spr_csr(csr); spu_halt(ctx); spr_csr(SPR_CSR_RZ); return SPR_TRAMP;")
         elif k == "stop":
             self.flush(self.end_flush(s))
             self.out("spr_csr(csr); ctx->stop_code = 0x%Xu; ctx->status = SPU_STATUS_STOPPED_BY_STOP; spu_stop(ctx); "

@@ -299,6 +299,7 @@ void spu_wrch(spu_context* ctx, uint32_t channel, u128 value);
 u128 spu_rdch(spu_context* ctx, uint32_t channel);
 uint32_t spu_rchcnt(spu_context* ctx, uint32_t channel);
 void spu_stop(spu_context* ctx);
+void spu_halt(spu_context* ctx);
 
 /* which blocks ran, for the tests (SPU_REGION_COVER) */
 #ifdef SPU_REGION_COVER
