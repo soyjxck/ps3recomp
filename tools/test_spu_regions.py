@@ -42,6 +42,7 @@ ri16 = lambda op, rt, i: op << 23 | (i & 0xFFFF) << 7 | rt                      
 ila = lambda rt, i: 0x21 << 25 | (i & 0x3FFFF) << 7 | rt                              # noqa: E731
 rrr = lambda op, rt, ra, rb, rc: op << 28 | rt << 21 | rb << 14 | ra << 7 | rc        # noqa: E731
 LQD, STQD, LQX, STQX = 0x34, 0x24, 0x1C4, 0x144
+RDCH, WRCH = 0x00D, 0x10D
 BR, BRSL, BRZ, BRNZ, BRHZ, BRHNZ, BI, BIZ = 0x064, 0x066, 0x040, 0x042, 0x044, 0x046, 0x1A8, 0x128
 
 BASE, DATA, NBASES = 0x3000, 0x10000, 5
@@ -99,7 +100,10 @@ class Prog:
             self.load()
         elif k < 0.97:
             self.store()
-        elif k < 0.985:
+        elif k < 0.976:
+            # a channel: the runtime is called with the caller's rounding
+            self.w.append(rr(WRCH, R(), 28) if r.random() < 0.6 else rr(RDCH, R(), 29))
+        elif k < 0.988:
             # a compare and a select, the compiler's favourite pattern to spoil
             a, b, m = R(), R(), R()
             self.w += [rr(RR["fcgt"], m, a, b), rrr(RRR["selb"], R(), a, b, m)]
@@ -206,8 +210,10 @@ uint8_t spr_cov[0x10000]; uint64_t spr_slow_n;
 void spu_direct_init(void) {}
 void spu_ls_watch_slow(uint32_t l, int w, const uint8_t* p, uint32_t pc, uint32_t lr) { (void)l; (void)w; (void)p; (void)pc; (void)lr; }
 void spu_register_function(uint32_t a, void (*f)(spu_context*)) { (void)a; (void)f; }
-void spu_wrch(spu_context* c, uint32_t ch, u128 v) { (void)c; (void)ch; (void)v; abort(); }
-u128 spu_rdch(spu_context* c, uint32_t ch) { (void)c; (void)ch; abort(); }
+static uint64_t s_ch, s_chn;
+static void mode(void) { if (_mm_getcsr() & 0xE040) { puts("the runtime was called with the region's rounding"); exit(4); } }
+void spu_wrch(spu_context* c, uint32_t ch, u128 v) { (void)c; mode(); s_ch = (s_ch ^ v._u32[0] ^ (uint64_t)ch << 40) * 0x100000001B3ull + 1; s_chn++; }
+u128 spu_rdch(spu_context* c, uint32_t ch) { u128 r; (void)c; (void)ch; mode(); for (int i = 0; i < 4; i++) r._u32[i] = (uint32_t)(0x3F800000u + s_chn * 0x10001u * (unsigned)(i + 1)); s_chn++; return r; }
 uint32_t spu_rchcnt(spu_context* c, uint32_t ch) { (void)c; (void)ch; abort(); }
 void spu_stop(spu_context* c) { (void)c; abort(); }
 void spu_halt(spu_context* c) { (void)c; abort(); }
@@ -242,16 +248,17 @@ int main(int argc, char** argv) {
         memset(ls0, 0, sizeof ls0); memcpy(ls0 + 0x3000, g_text, g_text_n);
         const int mode = k % 3;         /* tame floats, everything, everything with addresses */
         for (uint32_t a = 0xFF00; a < 0x16000; a += 4) { uint32_t w = __builtin_bswap32(word(mode ? (int)(rr() >> 33) % 8 : 4 + (int)(rr() >> 33) % 3)); memcpy(ls0 + a, &w, 4); }
+        uint64_t ch0 = 0;
         for (int v = 0; v < 2; v++) {
             memset(c, 0, sizeof *c); c->ls = c->ls_store; memcpy(c->ls, ls0, SPU_LS_SIZE);
             c->gpr[0] = spu_link(0x100); c->gpr[1] = spu_splat_u32(0x3C000); c->host_depth = 1; c->pc = 0x3000; g_spu_regions = v;
             for (int i = 2; i < 128; i++) for (int j = 0; j < 4; j++) c->gpr[i]._u32[j] = 0xC0DE0000u + (uint32_t)i;
-            _mm_setcsr(0x1F80);
+            _mm_setcsr(0x1F80); s_ch = s_chn = 0;
             if (v) { if (!PRE(region_hook_03000)(c)) { puts("the region did not run"); return 2; } if (g_spu_trampoline_fn) spu_drain_call(c, 0x100); }
             else { PRE(spu_func_00003000)(c); spu_drain_call(c, 0x100); }
             if (_mm_getcsr() & 0xE040) { puts("MXCSR was not put back"); return 2; }
             if ((c->pc & SPU_LS_MASK) != 0x100) { printf("ended at %X\n", c->pc); return 2; }
-            if (!v) memcpy(ls1, c->ls, SPU_LS_SIZE);
+            if (!v) { memcpy(ls1, c->ls, SPU_LS_SIZE); ch0 = s_ch; } else if (ch0 != s_ch) { bad++; printf("run %d: other channel writes\n", k); }
         }
         if (memcmp(ls1, c->ls, SPU_LS_SIZE)) { if (bad++ < 3) for (uint32_t a = 0; a < SPU_LS_SIZE; a += 4) if (memcmp(ls1 + a, c->ls + a, 4)) {
             printf("run %d: LS %05X: %02X%02X%02X%02X, region %02X%02X%02X%02X\n", k, a, ls1[a], ls1[a+1], ls1[a+2], ls1[a+3], c->ls[a], c->ls[a+1], c->ls[a+2], c->ls[a+3]); break; } }

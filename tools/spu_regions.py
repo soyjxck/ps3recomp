@@ -548,7 +548,9 @@ def term_live(t):
 
 
 class Program:
-    def __init__(self, img, entries, indirect):
+    def __init__(self, img, entries, indirect, abi=False):
+        self.abi = abi
+        self.dead = {}                  # callee: the registers a call of it leaves without a value (find_dead)
         self.img = img
         self.indirect = indirect
         self.entries = set(entries)
@@ -607,6 +609,113 @@ class Program:
             u |= self.summary(t)[0]
         return u, ALLR, frozenset()
 
+    def find_dead(self):
+        """--abi: after a call, the scratch registers (2 and 3 to 79) that the callee may have written hold nothing,
+        but for the ones it may return a value in: 3 and on, as far as it writes them on every path. A callee that is
+        not called through r0 is left alone (a helper with rules of its own)."""
+        self.dead = {}
+        if not self.abi:
+            return
+        odd = set()
+        for f in self.funcs.values():
+            for b in f.blocks.values():
+                for o in b.ops:
+                    if o.kind == "call" and o.d != 0:
+                        odd.add(o.imm)
+        scratch = frozenset([2]) | frozenset(range(3, 80))
+        # ret: what a function may return, 3 and on: the registers that hold a value it (or the callee whose result it
+        # passes on) made, on every path to a return
+        ret = {e: frozenset(range(3, 80)) for e in self.funcs}
+        changed = True
+        while changed:
+            changed = False
+            for e, f in self.funcs.items():
+                din = {s: None for s in f.blocks}
+                din[f.entry] = frozenset()
+                work = [f.entry]
+
+                def walk(b, d):
+                    for o in b.ops:
+                        if o.kind in ("call", "icall"):
+                            may = self.summary(o.imm)[1] if o.kind == "call" else ALLR
+                            d -= may & scratch
+                            d |= ret.get(o.imm, frozenset()) if o.kind == "call" else frozenset(range(3, 13))
+                        elif o.d is not None:
+                            d.add(o.d)
+                    if b.term[0] == "tail":
+                        d -= self.summary(b.term[1])[1] & scratch
+                        d |= ret.get(b.term[1], frozenset())
+                    return d
+                while work:
+                    q = work.pop()
+                    d = walk(f.blocks[q], set(din[q]))
+                    for t in f.blocks[q].succ:
+                        n = frozenset(d) if din[t] is None else din[t] & d
+                        if n != din[t]:
+                            din[t] = n
+                            work.append(t)
+                ex = None
+                for q, b in f.blocks.items():
+                    if din[q] is not None and b.term[0] in ("ret", "cret", "tail"):
+                        d = walk(b, set(din[q]))
+                        ex = d if ex is None else ex & d
+                ex = ex if ex is not None else set(range(3, 80))
+                k = 3
+                while k < 80 and k in ex:
+                    k += 1
+                n = frozenset(range(3, k))
+                if n != ret[e]:
+                    ret[e] = n
+                    changed = True
+        for e, f in self.funcs.items():
+            if e not in odd:
+                self.dead[e] = frozenset(r for r in f.may & scratch if r not in ret[e])
+        self.dead[None] = frozenset([2]) | frozenset(range(13, 80))
+
+    def reads_of_dead(self):
+        """Where a register that a call left without a value is read before it is written: [(call, register, reader)]."""
+        out = []
+        for f in self.funcs.values():
+            for s, b in f.blocks.items():
+                for k, o in enumerate(b.ops):
+                    if o.kind not in ("call", "icall"):
+                        continue
+                    dead = self.dead_after(o)
+                    live = self.out_live(f, b, f.lin, f.lo)
+                    for q in reversed(b.ops[k + 1:]):
+                        live = self.before(q, live)
+                    for r in lregs(live & lmask(dead)):
+                        # the first reader down some path
+                        seen, st, hit = set(), [(s, k + 1)], None
+                        while st and hit is None:
+                            t, i = st.pop()
+                            c = f.blocks[t]
+                            stop = False
+                            for q in c.ops[i:]:
+                                if q.kind in ("call", "icall"):
+                                    if r in self.dead_after(q) or (q.kind == "call" and r in self.summary(q.imm)[2]):
+                                        stop = True
+                                        break
+                                    if q.kind == "call" and lget(self.summary(q.imm)[0], r):
+                                        hit = q.addr
+                                        break
+                                elif r in q.src:
+                                    hit = q.addr
+                                    break
+                                if q.d == r:
+                                    stop = True
+                                    break
+                            if hit is None and not stop:
+                                for n in c.succ:
+                                    if n not in seen:
+                                        seen.add(n)
+                                        st.append((n, 0))
+                        out.append((o.addr, o.imm, r, hit))
+        return out
+
+    def dead_after(self, o):
+        return self.dead.get(o.imm if o.kind == "call" else None, frozenset())
+
     def before(self, o, live, whole=None):
         """Liveness before one op, from liveness after it. `whole`: the set that says which results are wanted at all,
         when `live` is only part of it."""
@@ -620,7 +729,7 @@ class Program:
             return live
         if k == "call" or k == "icall":
             u, ma, mu = self.summary(o.imm) if k == "call" else self.isummary()
-            live = (live & ~lmask(mu)) | u
+            live = (live & ~lmask(mu | self.dead_after(o))) | u
             live &= ~lm(o.d)
             if k == "icall":
                 live |= lm(o.src[0], 1)
@@ -764,6 +873,7 @@ class Program:
                 if ex != f.must:
                     f.must = ex
                     changed = True
+        self.find_dead()
         # what a function reads depends on which of its results are wanted, and that on what its callers read: together
         for e in self.bad:
             for t in self.scan_calls(e):
@@ -791,10 +901,10 @@ class Program:
                         need(b.term[1], f.lo)
                     for o in reversed(b.ops):
                         if o.kind == "call":
-                            need(o.imm, live)
+                            need(o.imm, live & ~lmask(self.dead_after(o)))
                         elif o.kind == "icall":
                             for t in self.indirect:
-                                need(t, live)
+                                need(t, live & ~lmask(self.dead_after(o)))
                         live = self.before(o, live)
 
     def const_flow(self, f):
@@ -964,7 +1074,7 @@ class Emit:
             live = self.p.out_live(f, b, f.lin, f.lo)
             for o in reversed(b.ops):
                 if o.kind in ("call", "icall"):
-                    self.after[o.addr] = live
+                    self.after[o.addr] = live & ~lmask(self.p.dead_after(o))
                 live = self.p.before(o, live)
 
     # ---- what the locals must hold
@@ -1106,8 +1216,21 @@ class Emit:
             self.cur[r] = v
         return v
 
+    def rn(self):
+        """The caller's rounding, for a runtime call. It stays until something needs the other one (rz)."""
+        if not self.near:
+            self.out("spr_csr(csr);")
+            self.near = True
+
+    def rz(self):
+        if self.near:
+            self.out("spr_csr(SPR_CSR_RZ);")
+            self.near = False
+
     def stmt(self, ctype, fast, slow=None, deps=(), fp=False):
         """A new C variable; returns (name, depends on unchecked results)."""
+        if fp:
+            self.rz()
         t = self.tmp()
         dep = fp or any(d.dep for d in deps)
         self.out("%s %s = %s;" % (ctype, t, fast))
@@ -1347,6 +1470,7 @@ class Emit:
         if o.imm is not None:
             args.append(str(o.imm))
         if n in ROUNDED:
+            self.rz()
             self.sure(*src)
             return self.define("spr_%s(csr, %s)" % (n, ", ".join(args)))
         wm = n in WMASK or (n in ("nor", "and", "or", "xor", "andc", "orc", "nand", "eqv") and all(v.wm for v in src))
@@ -1366,6 +1490,7 @@ class Emit:
         self.loc_block(s, rec)
         self.cur, self.pend, self.mags, self.deps, self.lds = {}, [], {}, [], []
         self.bconst = dict(f.cin[s])
+        self.near = False
         self.lines.append("  {")
         for k, o in enumerate(b.ops):
             if o.kind in ("op", "ld"):
@@ -1417,12 +1542,14 @@ class Emit:
                     self.out("ctx->%s;" % STAGE[o.name].format(w))
                 else:
                     self.store_clears(None, 0)
-                    self.out("spr_csr(csr); spu_wrch(ctx, %s, spr_u(spr_s(%s))); spr_csr(SPR_CSR_RZ);" % (o.name, w))
+                    self.rn()
+                    self.out("spu_wrch(ctx, %s, spr_u(spr_s(%s)));" % (o.name, w))
             elif o.kind in ("rdch", "rchcnt"):
                 self.store_clears(None, 0)
                 t = self.tmp()
                 e = "spu_rdch(ctx, %s)" % o.name if o.kind == "rdch" else "spu_pref_u32(spu_rchcnt(ctx, %s))" % o.name
-                self.out("spr_csr(csr); V %s = spr_v(%s); spr_csr(SPR_CSR_RZ);" % (t, e))
+                self.rn()
+                self.out("V %s = spr_v(%s);" % (t, e))
                 self.cur[o.d] = Val(t)
             else:
                 self.call(s, k, o, rec[k])
@@ -1433,6 +1560,7 @@ class Emit:
         return "if (SPR_UNLIKELY(%sregion_%05X(ctx, ls, csr) != 0x%05Xu)) spr_drain(ctx, csr, 0x%05Xu);" % (self.img.prefix, t, ret, ret)
 
     def call(self, s, k, o, live_after):
+        self.rz()
         ret = (o.addr + 4) & 0x3FFFC
         tg = None
         if o.kind == "icall":
@@ -1462,11 +1590,14 @@ class Emit:
                         self.out("case 0x%05X: %s break;" % (g, self.direct(g, ret)))
             self.out("default: " + outside(ied + "ctx->pc = %s; " % tg, "spu_indirect_branch(ctx)") + " }")
         # a register the callee may have changed comes back from the context
+        dead = self.p.dead_after(o)
         for r in sorted(self.call_of(o)[1]):
             self.cur.pop(r, None)
             self.bconst.pop(r, None)
             n = lget(live_after, r)
-            if n == 1:
+            if n and r in dead:
+                self.cur[r] = Val(const=(0, 0, 0, 0))       # read on a path that does not happen
+            elif n == 1:
                 t = self.tmp()
                 self.out("uint32_t %s = ctx->gpr[%d]._u32[0];" % (t, r))
                 self.cur[r] = Val(sl={0: t})
@@ -1509,6 +1640,7 @@ class Emit:
             self.out("%s = %s;" % (name, n))
 
     def finish(self, s, b, nxt):
+        self.rz()
         t = b.term
         k = t[0]
 
@@ -1585,6 +1717,8 @@ def main():
     ap.add_argument("--extra-funcs", default="", help="function entries reached through pointers")
     ap.add_argument("--only", default="", help="compile only these functions")
     ap.add_argument("--skip", default="", help="leave these functions to the lifted code")
+    ap.add_argument("--abi", action="store_true",
+                    help="the program's calls follow the SPU ABI: a scratch register holds nothing after a call but a returned value")
     ap.add_argument("--report")
     a = ap.parse_args()
 
@@ -1603,7 +1737,7 @@ def main():
             entry = int.from_bytes(buf[0x18:0x1C], "big")
         finally:
             sys.stdout, sys.stderr = so, se
-    prog = Program(img, [entry] + [x for x in extra if x in img.ins], set(extra))
+    prog = Program(img, [entry] + [x for x in extra if x in img.ins], set(extra), a.abi)
     emit = set(prog.funcs)
     if a.only:
         emit &= set(xs(a.only))
@@ -1654,6 +1788,11 @@ def main():
     print("%s: %d functions compiled, %d left to the lifted code" % (a.output, len(emit), len(prog.bad)))
     for e, w in sorted(prog.bad.items()):
         print("  0x%05X: %s" % (e, w))
+    if a.abi:
+        odd = prog.reads_of_dead()
+        print("  registers read after a call that leaves nothing in them: %d (made zero there)" % len(odd))
+        for c, t, r, h in odd:
+            print("    call at 0x%05X of %s, r%d, read at %s" % (c, "0x%05X" % t if t else "a pointer", r, "0x%05X" % h if h else "?"))
     if a.report:
         fs = prog.funcs
         json.dump({"functions": {"%05X" % e: {"ops": sum(len(b.ops) for b in fs[e].blocks.values()), "blocks": len(fs[e].blocks),
