@@ -561,6 +561,24 @@ static mfc_engine* mfc_for(spu_context* ctx)
     return &slot->mfc;
 }
 
+/* The engine of the context whose own thread asks. Remembered in the context,
+ * with the registry's generation read BEFORE the lookup: a removal afterwards
+ * leaves a newer generation, so a remembered engine is never used past one
+ * (the generation's other rules are above). A thread-local does the same for
+ * mfc_for; it costs a call per access on some hosts. */
+static inline mfc_engine* spu_ctx_mfc(spu_context* ctx)
+{
+    const uint64_t generation = atomic_load_explicit(&s_mfc_cache_generation, memory_order_acquire);
+    if (__builtin_expect(ctx->mfc_seen != NULL && ctx->mfc_seen_gen == generation, 1))
+        return (mfc_engine*)ctx->mfc_seen;
+    mfc_engine* engine = mfc_for(ctx);
+    if (spu_mfc_cache_enabled() && generation != UINT64_MAX) {
+        ctx->mfc_seen = engine;
+        ctx->mfc_seen_gen = generation;
+    }
+    return engine;
+}
+
 void spu_mfc_release(spu_context* ctx)
 {
     if (!ctx) return;
@@ -1120,15 +1138,18 @@ void spu_wrch(spu_context* ctx, uint32_t channel, u128 value)
     case MFC_Size:      ctx->mfc_size = v;        return;
     case MFC_TagID:     ctx->mfc_tag = v & 0x1F;  return;
     case MFC_WrTagMask: ctx->mfc_tag_mask = v;    return;
+    case MFC_Cmd:
+        /* Plain GETs and PUTs first (spu_dma.h); atomic line ops
+         * (GETLLAR/PUTLLC/...) need real reservation semantics, not the plain
+         * GET/PUT the DMA engine would do. */
+        if (((v & ~7u) != MFC_GET_CMD && (v & ~7u) != MFC_PUT_CMD) && spu_mfc_atomic(ctx, v)) return;
+        mfc_submit(spu_ctx_mfc(ctx), ctx, v);
+        return;
     default: break;
     }
 
     if (channel_is_mfc(channel)) {
-        /* Atomic line ops (GETLLAR/PUTLLC/...) need real reservation semantics,
-         * not the plain GET/PUT the DMA engine would do. */
-        if (channel == MFC_Cmd && spu_mfc_atomic(ctx, v))
-            return;
-        mfc_channel_write(mfc_for(ctx), ctx, channel, v);
+        mfc_channel_write(spu_ctx_mfc(ctx), ctx, channel, v);
         /* MFC tag-status-update EVENT producer (channel-stall milestone). Our
          * DMA completes synchronously, so the instant the program arms tag
          * notification (MFC_WrTagUpdate with a non-zero mode = any/all), the
@@ -1400,7 +1421,7 @@ u128 spu_rdch(spu_context* ctx, uint32_t channel)
             (unsigned long long)s_c[8],(unsigned long long)s_c[9]); } }
 
     if (channel_is_mfc(channel)) {
-        v = mfc_channel_read(mfc_for(ctx), ctx, channel);
+        v = mfc_channel_read(NULL, ctx, channel);   /* what it reads is all in the context */
         return spu_make_preferred_u32(v);
     }
 
@@ -2039,6 +2060,20 @@ static atomic_int s_ovl_has_sig;
 static uint32_t s_ovl_ea_set[SPU_OVL_EA_SET];
 static uint8_t s_ovl_ea_used[SPU_OVL_EA_SET];
 static unsigned spu_ovl_ea_slot(uint32_t ea) { return (ea * 0x9E3779B1u) >> 23; }
+/* What a GET tests inline (spu_dma.h), brought up to date before the source
+ * count publishes the source. */
+static void spu_ovl_filter_ea(uint32_t ea)
+{
+    __atomic_fetch_or(&g_spu_ovl_ea_bloom, spu_ovl_bloom_bit(ea), __ATOMIC_RELAXED);
+    __atomic_store_n(&g_spu_ovl_n, s_ovl_src_count + 1, __ATOMIC_RELEASE);
+}
+static void spu_ovl_filter_sig(const uint8_t* sig)
+{
+    uint32_t first;
+    memcpy(&first, sig, 4);
+    __atomic_fetch_or(&g_spu_ovl_sig_bloom, spu_ovl_bloom_bit(first), __ATOMIC_RELAXED);
+    __atomic_store_n(&g_spu_ovl_n, s_ovl_src_count + 1, __ATOMIC_RELEASE);
+}
 static void spu_ovl_ea_add(uint32_t ea)
 {
     for (unsigned i = spu_ovl_ea_slot(ea), n = 0; n < SPU_OVL_EA_SET; ++n, i = (i + 1) & (SPU_OVL_EA_SET - 1)) {
@@ -2064,6 +2099,7 @@ void spu_overlay_register_source(uint32_t content_ea, int image_id)
 {
     if (s_ovl_src_count < SPU_OVL_SRC_MAX) {
         spu_ovl_ea_add(content_ea);
+        spu_ovl_filter_ea(content_ea);
         s_ovl_src[s_ovl_src_count].src_ea = content_ea;
         s_ovl_src[s_ovl_src_count].image_id = image_id;
         s_ovl_src[s_ovl_src_count].has_sig = 0;
@@ -2261,6 +2297,7 @@ void spu_overlay_register_sig(const uint8_t sig[16], int image_id)
         s_ovl_src[s_ovl_src_count].image_id = image_id;
         memcpy(s_ovl_src[s_ovl_src_count].sig, sig, 16);
         s_ovl_src[s_ovl_src_count].has_sig = 1;
+        spu_ovl_filter_sig(sig);
         atomic_store_explicit(&s_ovl_has_sig, 1, memory_order_release);
         __atomic_store_n(&s_ovl_src_count, s_ovl_src_count + 1, __ATOMIC_RELEASE);
     }

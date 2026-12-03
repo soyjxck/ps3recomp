@@ -18,6 +18,7 @@
 #include "spu_context.h"
 #include "../../include/ps3emu/log_first.h"
 #include "spu_coherency.h"
+#include "spu_coh_bitmap.h"
 #include <stdint.h>
 #include <string.h>
 #include <stdlib.h>
@@ -202,12 +203,187 @@ static void spu_put_watch_hit(const spu_context* spu, uint32_t lsa, uint64_t ea,
             cmd & 0xFFu, (uint32_t)ea, lsa & SPU_LS_MASK, size, watch, before, after);
 }
 
+/* ===========================================================================
+ * The short path
+ *
+ * Nearly every transfer is a well-formed GET or PUT between local store and
+ * committed memory, with no diagnostic asking about it. The full path below
+ * tests some thirty switches on the way, which cost more than the copy. The
+ * short path makes the same transfer with the same checks, and leaves anything
+ * out of the ordinary to the full path before it has changed anything: a
+ * malformed or rejected transfer, the SPU threads' local-store window, a page
+ * not known to be committed, a PUT that touches a reserved line, the cri task.
+ *
+ * g_spu_mfc_fast: -1 until the first transfer decides it, 0 the full path
+ * always (SPU_MFC_FAST=0, or any switch that watches transfers is set), 1 the
+ * short path where it applies. May be changed at run time between 0 and 1.
+ * =========================================================================*/
+SPU_GATE int      g_spu_mfc_fast = -1;
+SPU_GATE uint32_t g_spu_dma_rep_limit = 256;   /* SPU_DMA_REPEAT_LIMIT, read with g_spu_mfc_fast */
+
+#if defined(__GNUC__)
+__attribute__((noinline, cold, unused))
+#endif
+static int spu_mfc_fast_init(void)
+{
+    static const char* const watchers[] = {
+        "PS3RECOMP_SPU_PUT_WATCH", "SPU_CMDHIST", "SPU_PUT4_LOG", "SPU_WATCHEA", "SPU_WATCHLSA", "SPU_ROWCOV",
+        "SPU_VRAMPC", "SPU_H2LSRC", "SPU_PUTEA", "SPU_PUTHIST", "SPU_GETHIST", "YDKJ_CRI_CHAIN", "SPU_DMATRACE",
+        "SPU_DMATRACE_ALL", "SPU_DMATRACE_RAW", "SPU_CMDDUMP", "SPU_DMA_WATCH", "SPU_DMA_RANGE", "SPU_DMA_LAX",
+        "SPU_DMACHK", "SPU_MFC_TRACE", "SPU_STACKEA_WATCH", "SPU_DUMP_GET", "SPU_DSP_IMAGE_EA",
+        "LBP_SKIP_NULL_DMA", "SPU_OVL_DIAG", "SPU_SMC_WATCH", "SPU_LS_WATCH", "SPU_LOCKGUARD",
+        "SPU_POISON_DMA_WATCH", "SPU_DMA_REPEAT_LOG", "SPU_DUMP_OVL", "SPU_TAGPROBE",
+    };
+    const char* e = getenv("SPU_DMA_REPEAT_LIMIT");
+    g_spu_dma_rep_limit = e ? (uint32_t)strtoul(e, 0, 0) : 256u;
+    e = getenv("SPU_MFC_FAST");
+    int on = !(e && e[0] == '0');
+#ifdef SPU_DMA_LOG
+    on = 0;
+#endif
+    for (unsigned i = 0; on && i < sizeof watchers / sizeof watchers[0]; i++)
+        if (getenv(watchers[i])) on = 0;
+    g_spu_mfc_fast = on;
+    return on;
+}
+static inline int spu_mfc_fast_on(void)
+{
+    if (__builtin_expect(g_spu_mfc_fast > 0, 1)) return 1;
+    return g_spu_mfc_fast < 0 && spu_mfc_fast_init();
+}
+
+/* What spu_overlay_note_get looks for, in a form a GET can test inline:
+ * g_spu_ovl_n is nonzero once a source has been registered; a bit of
+ * g_spu_ovl_ea_bloom is set for each source address and one of
+ * g_spu_ovl_sig_bloom for the first word of each signature. All of it is in
+ * place before the count that publishes the source, and nothing is ever
+ * cleared, so a GET whose bits are clear matches none. */
+SPU_GATE int      g_spu_ovl_n = 0;
+SPU_GATE uint64_t g_spu_ovl_ea_bloom = 0;
+SPU_GATE uint64_t g_spu_ovl_sig_bloom = 0;
+static inline uint64_t spu_ovl_bloom_bit(uint32_t v) { return 1ull << ((v * 0x9E3779B1u) >> 26); }
+static inline int spu_ovl_get_matters(const spu_context* spu, uint32_t ea, const uint8_t* ls, uint32_t size)
+{
+    if (spu->resident_code[0].image_id | spu->resident_code[1].image_id |
+        spu->resident_code[2].image_id | spu->resident_code[3].image_id) return 1;
+    if (__builtin_expect(__atomic_load_n(&g_spu_ovl_n, __ATOMIC_ACQUIRE) == 0, 1)) return 0;
+    if (g_spu_ovl_ea_bloom & spu_ovl_bloom_bit(ea)) return 1;
+    if (size < 512) return 0;
+    uint32_t first;
+    memcpy(&first, ls, 4);
+    return (g_spu_ovl_sig_bloom & spu_ovl_bloom_bit(first)) != 0;
+}
+
+/* The copy. 1, 2, 4 and 8 bytes are one store each, as the MFC's are. Above
+ * that a size is a multiple of 16 and both ends are 16-byte aligned: whole
+ * quadwords, in line up to the size where the library's copy pays. */
+static inline void mfc_copy(uint8_t* d, const uint8_t* s, uint32_t n)
+{
+    if (n >= 16) {
+        if (n > 512) { memcpy(d, s, n); return; }
+        for (; n >= 64; n -= 64, d += 64, s += 64) {
+            uint64_t a[8];
+            memcpy(a, s, 64);
+            memcpy(d, a, 64);
+        }
+        if (n & 32) { uint64_t a[4]; memcpy(a, s, 32); memcpy(d, a, 32); d += 32; s += 32; }
+        if (n & 16) { uint64_t a[2]; memcpy(a, s, 16); memcpy(d, a, 16); }
+        return;
+    }
+    switch (n) {
+    case 8: { uint64_t v; memcpy(&v, s, 8); memcpy(d, &v, 8); return; }
+    case 4: { uint32_t v; memcpy(&v, s, 4); memcpy(d, &v, 4); return; }
+    case 2: { uint16_t v; memcpy(&v, s, 2); memcpy(d, &v, 2); return; }
+    case 1: *d = *s; return;
+    default: memcpy(d, s, n);
+    }
+}
+
+/* Is any 128-byte line of [ea, ea + size) marked reserved? (size > 0) */
+static inline int spu_coh_span_reserved(uint32_t ea, uint32_t size)
+{
+    const unsigned char* bits = g_spu_coh_bits;
+    if (!bits) return 0;
+    const uint32_t l0 = ea >> SPU_COH_LINE_SHIFT, l1 = (ea + size - 1u) >> SPU_COH_LINE_SHIFT;
+    const uint32_t b0 = l0 >> 3, b1 = l1 >> 3;
+    if (b0 == b1) return (bits[b0] >> (l0 & 7)) & ((2u << (l1 - l0)) - 1u);
+    if (bits[b0] >> (l0 & 7)) return 1;
+    for (uint32_t b = b0 + 1; b < b1; b++) if (bits[b]) return 1;
+    return bits[b1] & ((2u << (l1 & 7)) - 1u);
+}
+
+/* Lines reserved while a PUT copied them without the lock: their holders lose
+ * the reservation (see the PUT half of mfc_do_transfer). */
+#if defined(__GNUC__)
+__attribute__((noinline, cold, unused))
+#endif
+static void mfc_put_notify_late(const spu_context* spu, uint32_t ea, uint32_t size)
+{
+    const uint32_t a1 = (ea + size - 1u) & ~127u;
+    for (uint32_t a = ea & ~127u;; a += 128u) {
+        if (spu_coh_line_reserved(a)) {
+            spu_lockline_lock();
+            spu_coh_notify_write_except(a, spu);
+            spu_lockline_unlock();
+        }
+        if (a == a1) break;
+    }
+}
+
+/* 1: the transfer is done. 0: it is the full path's, nothing has changed. */
+static inline int mfc_move_fast(spu_context* spu, uint32_t lsa, uint32_t ea, uint32_t size, int get)
+{
+    extern uint8_t g_vm_page_bitmap[65536 / 8];
+    if (size - 1u >= 0x4000u || (size >= 16u && (size & 15u)) || ((lsa ^ ea) & 15u)) return 0;
+    lsa &= SPU_LS_MASK;
+    if (lsa + size > SPU_LS_SIZE || ea >= SPU_THREAD_EA_BASE || !vm_base) return 0;
+    const uint32_t p0 = ea >> 16, p1 = (ea + size - 1u) >> 16;
+    if (!((g_vm_page_bitmap[p0 >> 3] >> (p0 & 7)) & (g_vm_page_bitmap[p1 >> 3] >> (p1 & 7)) & 1)) return 0;
+    uint8_t* const ls_ptr = &spu->ls[lsa];
+    uint8_t* const ea_ptr = vm_base + ea;
+    if (get) {
+        if (size > 0x100u && spu->image_id == spu_cri_image()) return 0;
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);   /* see mfc_do_transfer */
+        mfc_copy(ls_ptr, ea_ptr, size);
+        if (__builtin_expect(spu_ovl_get_matters(spu, ea, ls_ptr, size), 0)) {
+            extern void spu_overlay_note_get(spu_context*, uint32_t, const uint8_t*, uint32_t);
+            spu_overlay_note_get(spu, ea, ls_ptr, size);
+        }
+        return 1;
+    }
+    extern uint32_t g_barrier_sync_watch;
+    extern void (*g_spu_put_hook)(uint32_t ea, uint32_t size);
+    if (ea < 0x10000u || g_barrier_sync_watch || spu_coh_span_reserved(ea, size)) return 0;
+    if (ea < 0x40005000u && ea + size > 0x40003000u) return 0;   /* [POISON-DMA] */
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    mfc_copy(ea_ptr, ls_ptr, size);
+    if (__builtin_expect(spu_coh_span_reserved(ea, size), 0)) mfc_put_notify_late(spu, ea, size);
+    if (g_spu_put_hook) g_spu_put_hook(ea, size);
+    return 1;
+}
+
+#if defined(__GNUC__)
+__attribute__((noinline, unused))
+#endif
+static int mfc_do_transfer_full(spu_context* spu, uint32_t lsa, uint64_t ea, uint32_t size, uint32_t cmd);
+
 /*
  * Execute a single DMA transfer between local store and main memory.
  * Returns 0 on success, -1 on error.
  */
 static inline int mfc_do_transfer(spu_context* spu, uint32_t lsa, uint64_t ea,
                                    uint32_t size, uint32_t cmd)
+{
+    const uint32_t op = cmd & ~7u;   /* GET*, PUT* without a class id; lists come here element by element */
+    if ((op == MFC_GET_CMD || op == MFC_PUT_CMD) && spu_mfc_fast_on() &&
+        mfc_move_fast(spu, lsa, (uint32_t)ea, size, op == MFC_GET_CMD))
+        return 0;
+    return mfc_do_transfer_full(spu, lsa, ea, size, cmd);
+}
+
+/* The same with every check and diagnostic. */
+static int mfc_do_transfer_full(spu_context* spu, uint32_t lsa, uint64_t ea,
+                                uint32_t size, uint32_t cmd)
 {
     /* Memory ordering against the PPU threads. On the Cell the MFC sees main
      * memory coherently and the guest's PPU barriers (lwsync/eieio before
@@ -1090,7 +1266,66 @@ static inline void spu_dma_repeat_log_end(const spu_context* spu, uint32_t ea, u
     }
 }
 
+/* List DMAs are rare, and they skip the per-element trace above, so they are
+ * easy to miss entirely while diagnosing a pipeline that never fills. Always
+ * report the issue: the DESTINATION lsa is the value the whole transfer hangs
+ * on. */
+static inline void mfc_list_issue_log(const spu_context* spu, uint32_t cmd, uint32_t lsa, uint64_t ea,
+                                      uint32_t size, uint32_t tag)
+{
+    static int _l = 0;
+    if (PS3_LOG_FIRST(_l, 32))
+        fprintf(stderr, "[mfc-list] ISSUE img=%d cmd=0x%02X dest_lsa=0x%05X "
+                "list\n0x%05X size=0x%X (%u elems) tag=%u\n",
+                spu->image_id, cmd, lsa, (uint32_t)ea & SPU_LS_MASK,
+                size, size / 8, tag);
+}
+
+#if defined(__GNUC__)
+__attribute__((noinline, unused))
+#endif
+static int mfc_submit_full(mfc_engine* mfc, spu_context* spu, uint32_t cmd);
+
+/* Submit and execute one command. Plain GETs, PUTs and their lists take the
+ * short way unless something asks about them (spu_mfc_fast_on); what is left
+ * out here -- the watched address, a policy module's trace, a repeated
+ * transfer -- is the full path's. */
 static inline int mfc_submit(mfc_engine* mfc, spu_context* spu, uint32_t cmd)
+{
+    extern uint32_t g_spu_watchea_dyn;
+    const uint32_t op = cmd & ~7u;
+    if (__builtin_expect((op == MFC_GET_CMD || op == MFC_PUT_CMD) && spu_mfc_fast_on() &&
+                         !g_spu_watchea_dyn && !spu->policy_mode &&
+                         !(spu->mfc_lsa == 0xC00u && spu->image_id == 2), 1)) {
+        const uint32_t lsa = spu->mfc_lsa, ea = spu->mfc_eal, size = spu->mfc_size;
+        const uint32_t bit = 1u << (spu->mfc_tag & 31u);
+        /* the watchdog's count (mfc_submit_full) */
+        if (ea == spu->dma_rep_ea && lsa == spu->dma_rep_lsa) {
+            if (spu->dma_rep_n + 1u >= g_spu_dma_rep_limit) return mfc_submit_full(mfc, spu, cmd);
+            spu->dma_rep_n++;
+        } else {
+            spu->dma_rep_ea = ea; spu->dma_rep_lsa = lsa; spu->dma_rep_n = 0; spu->dma_rep_since = 0;
+        }
+        int rc;
+        if (cmd & 4u) {
+            mfc_list_issue_log(spu, cmd, lsa, ea, size, spu->mfc_tag & 31u);
+            mfc->tag_completed &= ~bit;
+            rc = mfc_do_list_transfer(spu, ea & SPU_LS_MASK, (uint64_t)spu->mfc_eah << 32, size, cmd);
+        } else if (mfc_move_fast(spu, lsa, ea, size, op == MFC_GET_CMD)) {
+            rc = 0;
+        } else {
+            mfc->tag_completed &= ~bit;
+            rc = mfc_do_transfer_full(spu, lsa, ((uint64_t)spu->mfc_eah << 32) | ea, size, cmd);
+        }
+        /* A list parked at a stall-and-notify element keeps its tag open. */
+        if (__builtin_expect(spu->list_stall_mask & bit, 0)) mfc->tag_completed &= ~bit;
+        else                                                  mfc->tag_completed |= bit;
+        return rc;
+    }
+    return mfc_submit_full(mfc, spu, cmd);
+}
+
+static int mfc_submit_full(mfc_engine* mfc, spu_context* spu, uint32_t cmd)
 {
     /* SPU_CMDHIST=1: every MFC command that reaches the engine, by opcode and
      * SPU image. Catches list DMAs (putl/getl) that never reach
@@ -1443,13 +1678,13 @@ static inline int mfc_submit(mfc_engine* mfc, spu_context* spu, uint32_t cmd)
      * count-only rule halted a healthy job and wedged the frame. Halt only once
      * the repeats have also lasted SPU_DMA_REPEAT_SECS (default 30) of wall
      * time. Below that, back off 1 ms per repeat rather than spinning. */
-    /* One thread-local object: every Darwin TLV access is a call, and this
+    /* In the context: a thread-local access is a call on some hosts, and this
      * runs on every MFC command. */
-    { static SPU_THREAD_LOCAL struct { uint32_t last_ea, last_lsa, rep; unsigned long long since; } t_rep;
-#define s_last_ea  t_rep.last_ea
-#define s_last_lsa t_rep.last_lsa
-#define s_rep      t_rep.rep
-#define s_since    t_rep.since
+    {
+#define s_last_ea  spu->dma_rep_ea
+#define s_last_lsa spu->dma_rep_lsa
+#define s_rep      spu->dma_rep_n
+#define s_since    spu->dma_rep_since
       static uint32_t s_limit = 0; static unsigned long long s_secs, s_backoff_ms;
       extern unsigned long long ps3_ms_now(void);
       if (!s_limit) { const char* e = getenv("SPU_DMA_REPEAT_LIMIT");
@@ -1697,15 +1932,7 @@ static inline int mfc_submit(mfc_engine* mfc, spu_context* spu, uint32_t cmd)
      * supplies the low-32 EA; only EAH carries through. Passing `lsa` as the
      * list address read list elements from the transfer DESTINATION. */
     if (mfc_is_list(cmd)) {
-        /* List DMAs are rare, and they skip the per-element trace above, so
-         * they are easy to miss entirely while diagnosing a pipeline that
-         * never fills. Always report the issue: the DESTINATION lsa is the
-         * value the whole transfer hangs on. */
-        { static int _l = 0; if (PS3_LOG_FIRST(_l, 32))
-            fprintf(stderr, "[mfc-list] ISSUE img=%d cmd=0x%02X dest_lsa=0x%05X "
-                    "list\n0x%05X size=0x%X (%u elems) tag=%u\n",
-                    spu->image_id, cmd, lsa, (uint32_t)ea & SPU_LS_MASK,
-                    size, size / 8, tag); }
+        mfc_list_issue_log(spu, cmd, lsa, ea, size, tag);
         rc = mfc_do_list_transfer(spu, (uint32_t)ea & SPU_LS_MASK,
                                   ea & 0xFFFFFFFF00000000ull, size, cmd);
     } else {

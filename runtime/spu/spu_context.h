@@ -471,6 +471,16 @@ typedef struct spu_context {
      * reservation ends on this thread. Owner thread only. */
     uint32_t coh_live_line;
     int coh_live_counted;
+
+    /* The transfer this SPU issued last and how often it has repeated it
+     * (mfc_submit's watchdog). Owner thread only. */
+    uint32_t dma_rep_ea, dma_rep_lsa, dma_rep_n;
+    unsigned long long dma_rep_since;
+
+    /* This context's MFC engine as last looked up, and the registry's
+     * generation then (spu_ctx_mfc, spu_channels.c). Owner thread only. */
+    void*    mfc_seen;
+    uint64_t mfc_seen_gen;
 } spu_context;
 
 /* event_status is written from more than one host thread: the SPU's own
