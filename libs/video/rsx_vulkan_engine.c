@@ -20,7 +20,8 @@
  *   - Completion is a timeline semaphore (the D3D12 fence's twin).
  *   - Shaders: the decompilers' HLSL through glslang (rsx_shader_spirv.cpp),
  *     with the fixed binding plan in rsx_shader_spirv.h; one descriptor set,
- *     its two constant buffers dynamic uniform buffers into the stage.
+ *     its two constant buffers dynamic uniform buffers into the stage. Sets
+ *     are kept from frame to frame, by what is in them (eng_set_get).
  *   - vulkan-1.dll is loaded at run time: a machine without a Vulkan driver
  *     still runs D3D12.
  *   - D3D clip space is kept by a negative viewport height (Vulkan 1.1).
@@ -32,7 +33,8 @@
  * backend too (eng_read_hdr), in scRGB or, where the driver offers no scRGB,
  * HDR10. RSX_VK_STATS=<n>: every n presents (1: 60), the driver calls a frame
  * came to, by name, and the time spent encoding, submitting and waiting
- * (rsx_vulkan_stats.inc).
+ * (rsx_vulkan_stats.inc). RSX_VK_REBIND=1 sets everything on every draw and
+ * writes a descriptor set for each change, as the engine once did.
  *
  * The scene-feedback copies (a draw that samples the target it draws into
  * samples a snapshot of it, copied whole each time; Drakengard 3's Chapter 5
@@ -139,7 +141,6 @@
 #define ENG_UBO_RANGE     16384u      /* both constant blocks; the stage keeps this much slack */
 #define ENG_FRAMES        4
 #define ENG_INFLIGHT      2
-#define ENG_SETS_PER_SLOT 16384u
 #define ENG_QUERIES_PER_SLOT 16384u
 #define ENG_VIS_SLOTS     16384u
 #define ENG_MAX_REPORTS   4096
@@ -256,6 +257,7 @@ typedef struct {
     VkFormat fmt;
     u32 w, h, mips, faces;     /* host pixels */
     u32 gw, gh;                /* guest pixels */
+    u32 vid;                   /* names `view` in a descriptor set's key: never used twice */
     VkImageLayout layout;      /* the owner's */
     int retired;
     VkComponentSwizzle sample_alpha; /* logical alpha's physical component for a view */
@@ -328,12 +330,15 @@ typedef struct {
     u32   vbuf;
     u32   clear_rect[4];
     u32   up_off, up_layer, up_mip, up_w, up_h, up_row_texels, up_rows_texels;
+    u32 bmask;         /* the units bound: bits 0..15 fragment, 16..19 vertex */
+    u32 bind_seq;      /* another number whenever a unit's texture or sampler changed */
 } EngRecord;
 
 typedef struct {
     VkBuffer buf; MemAlloc mem; u8* mapped;
     u8* cpu_copy;      /* optional cached CPU copy of eng_stage_copy writes */
     u32 cap;
+    u32 id;           /* names the buffer in a descriptor set's key: never used twice */
     u32 base, used;   /* in a chain: where it starts in the records' offsets, and its fill */
     u64 fence;        /* the submit that last used it */
     u32 seq;          /* and that submit's number */
@@ -379,7 +384,6 @@ static VkSemaphore s_sem_acq[ENG_FRAMES], s_sem_done[8];
 static VkSemaphore s_timeline; static u64 s_fence_value;
 static VkCommandPool s_pool[ENG_FRAMES]; static VkCommandBuffer s_cmdbuf[ENG_FRAMES]; static u64 s_slot_fence[ENG_FRAMES];
 static VkCommandPool s_aux_pool; static VkCommandBuffer s_aux_cmd;
-static VkDescriptorPool s_dpool[ENG_FRAMES];
 static VkQueryPool s_qpool[ENG_FRAMES]; static VkBuffer s_qbuf[ENG_FRAMES]; static MemAlloc s_qmem[ENG_FRAMES]; static u64* s_qmap[ENG_FRAMES];
 static VkDescriptorSetLayout s_dsl; static VkPipelineLayout s_pl;
 static VkBuffer s_zero_buf; static MemAlloc s_zero_mem;
@@ -484,6 +488,7 @@ static u32 s_vs_cb_seq = ~0u, s_vs_cb_off, s_vs_cb_bytes;
 static u64 s_vis_count[ENG_VIS_SLOTS]; static u32 s_vis_next, s_vis_cur;
 static EngVisReport s_vis_pending[ENG_MAX_REPORTS]; static u32 s_vis_npending;
 static u32 s_q_vis[ENG_QUERIES_PER_SLOT]; static u32 s_q_used;
+static u32 s_q_asked;              /* draws of the submit being built that a query counts */
 #define ENG_Q_SCALED 0x80000000u
 #define ENG_Q_MS_SHIFT 28          /* log2 of an MSAA pass's samples: its count is of samples */
 #define ENG_Q_INDEX 0x0FFFFFFFu
@@ -864,6 +869,7 @@ static u32 eng_obj_add(EngObjKind kind)
     }
     memset(&s_obj[slot], 0, sizeof s_obj[slot]);
     s_obj[slot].kind = kind;
+    { static u32 vid; s_obj[slot].vid = ++vid; }
     return slot + 1;
 }
 
@@ -991,6 +997,7 @@ static int eng_stage_make(EngStage* s, u32 cap)
     if (!s->buf) return 0;
     s->mapped = mem_ptr(&s->mem);
     s->cap = cap;
+    { static u32 id; s->id = ++id; }
     if(s->mapped && eng_stage_cpu_copy_enabled()) s->cpu_copy=(u8*)malloc(cap);
     return s->mapped != NULL;
 }
@@ -2148,21 +2155,42 @@ static void eng_bind_ps_constants(void* user, const void* data, u32 bytes)
     if (!eng_stage_copy(data, bytes, &s_pending.ps_cb_off)) bytes = 0;
     s_pending.ps_cb_bytes = bytes;
 }
+/* The sampler of a unit, from what the unit had last: most draws bind the
+ * samplers of the one before. */
+static struct { rsx_be_sampler_desc d; int aniso, slot; } s_samp_last[RSX_BE_MAX_TEXTURES + RSX_BE_MAX_VERTEX_TEXTURES];
+static int eng_sampler_of(u32 unit, const rsx_be_sampler_desc* d, int aniso_ok)
+{
+    const int aniso = aniso_ok ? eng_aniso() : -1;   /* (never 0, which is nothing had yet) */
+    if (s_samp_last[unit].aniso == aniso && !memcmp(&s_samp_last[unit].d, d, sizeof *d)) return s_samp_last[unit].slot;
+    const int slot = eng_sampler_slot(d, aniso_ok);
+    s_samp_last[unit].d = *d; s_samp_last[unit].aniso = slot >= 0 ? aniso : 0; s_samp_last[unit].slot = slot;
+    return slot;
+}
+/* Units first..first+n-1 from mask: what is not in it is bound to nothing. */
+static void eng_bind_units(u32 first, u32 n, u32* tex, int* samp, const u32* textures,
+                           const rsx_be_sampler_desc* samplers, u32 mask, int aniso)
+{
+    const u32 all = (1u << n) - 1u, was = (s_pending.bmask >> first) & all;
+    mask &= all;
+    int changed = was != mask;
+    for (u32 m = was & ~mask; m; m &= m - 1u) { const u32 u = (u32)__builtin_ctz(m); tex[u] = 0; samp[u] = -1; }
+    for (u32 m = mask; m; m &= m - 1u) {
+        const u32 u = (u32)__builtin_ctz(m);
+        const int s = eng_sampler_of(first + u, &samplers[u], aniso && eng_aniso_tex(textures[u]));
+        if (tex[u] != textures[u] || samp[u] != s) { tex[u] = textures[u]; samp[u] = s; changed = 1; }
+    }
+    s_pending.bmask = (s_pending.bmask & ~(all << first)) | (mask << first);
+    if (changed) s_pending.bind_seq++;
+}
 static void eng_bind_textures(void* user, const u32* textures, const rsx_be_sampler_desc* samplers, u32 mask)
 {
     (void)user;
-    for (u32 u = 0; u < RSX_BE_MAX_TEXTURES; u++) {
-        s_pending.tex[u]  = ((mask >> u) & 1u) ? textures[u] : 0;
-        s_pending.samp[u] = ((mask >> u) & 1u) ? eng_sampler_slot(&samplers[u], eng_aniso_tex(textures[u])) : -1;
-    }
+    eng_bind_units(0, RSX_BE_MAX_TEXTURES, s_pending.tex, s_pending.samp, textures, samplers, mask, 1);
 }
 static void eng_bind_vertex_textures(void* user, const u32* textures, const rsx_be_sampler_desc* samplers, u32 mask)
 {
     (void)user;
-    for (u32 u = 0; u < RSX_BE_MAX_VERTEX_TEXTURES; u++) {
-        s_pending.vtex[u]  = ((mask >> u) & 1u) ? textures[u] : 0;
-        s_pending.vsamp[u] = ((mask >> u) & 1u) ? eng_sampler_slot(&samplers[u], 0) : -1;
-    }
+    eng_bind_units(RSX_BE_MAX_TEXTURES, RSX_BE_MAX_VERTEX_TEXTURES, s_pending.vtex, s_pending.vsamp, textures, samplers, mask, 0);
 }
 static void eng_set_viewport(void* user, float x, float y, float w, float h)
 { (void)user; s_pending.vp[0] = x; s_pending.vp[1] = y; s_pending.vp[2] = w; s_pending.vp[3] = h; }
@@ -2185,6 +2213,7 @@ static void eng_draw(void* user, rsx_topology topology, const void* vertices, u3
     r->vb_off = vb_off; r->stride = stride; r->vertex_count = vertex_count;
     r->ib_off = ib_off; r->index_count = indices ? index_count : 0;
     r->vis = s_vis_cur;
+    if (r->vis) s_q_asked++;
 }
 static void eng_draw_buffer(void* user, rsx_topology topology, u32 buffer, u32 vb_off,
                             u32 vertex_count, u32 stride, u32 ib_off, u32 index_count)
@@ -2198,6 +2227,7 @@ static void eng_draw_buffer(void* user, rsx_topology topology, u32 buffer, u32 v
     r->vb_off = vb_off; r->stride = stride; r->vertex_count = vertex_count;
     r->ib_off = ib_off; r->index_count = index_count;
     r->vis = s_vis_cur;
+    if (r->vis) s_q_asked++;
 }
 static void eng_clear_color(void* user, u32 surface, const float rgba[4])
 {
