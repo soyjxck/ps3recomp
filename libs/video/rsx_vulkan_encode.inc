@@ -1264,6 +1264,7 @@ static DWORD WINAPI eng_encoder_main(LPVOID arg)
         const u32 fed = __atomic_load_n(&s_fed, __ATOMIC_ACQUIRE);
         if (done != fed) {
             const double t0 = s_stats_every ? eng_now_ms() : 0.0;
+            eng_late_copies(__atomic_load_n(&s_late_fed, __ATOMIC_ACQUIRE));
             s_may_split = 1;
             eng_encode_range(done - s_fed_base, fed - s_fed_base, __atomic_load_n(&s_fed_new, __ATOMIC_ACQUIRE));
             s_may_split = 0;
@@ -1310,6 +1311,8 @@ static void eng_encoder_feed(void)
     if (!s_cmd_open) eng_cmd_begin();
     __atomic_store_n(&s_chain_enc, s_chain_n, __ATOMIC_RELEASE);
     __atomic_store_n(&s_fed_new, s_clear_new_n, __ATOMIC_RELEASE);
+    __atomic_store_n(&s_late_fed, s_late_made, __ATOMIC_RELEASE);
+    eng_store_fence();   /* what the walker staged itself: the encoder may hand it to the GPU */
     __atomic_store_n(&s_fed, s_fed_base + s_rec_count, __ATOMIC_SEQ_CST);
     if (__atomic_load_n(&s_enc_sleeps, __ATOMIC_SEQ_CST)) {
         AcquireSRWLockExclusive(&s_enc_lock);
@@ -1350,6 +1353,7 @@ static void eng_submit(u32 present_surface, int wait)
 {
     if (!s_walker_tid) s_walker_tid = GetCurrentThreadId();
     eng_encoder_join();
+    eng_late_copies(s_late_made);
     if (!s_ready) {
         s_rec_count = 0; s_fed_base = s_fed; s_cmd_open = 0;
         eng_stage_submitted(0); s_vis_npending = 0;
@@ -2228,6 +2232,8 @@ static void eng_shutdown(void* user)
     (void)user;
     eng_encoder_stop();
     s_fed_base = s_fed; s_cmd_open = 0;
+    eng_late_copies(s_late_made);
+    free(s_late_ring); s_late_ring = NULL; s_late_on = -1;
     if (s_dev) vkDeviceWaitIdle(s_dev);
     for (u32 i = 0; i < s_obj_count; i++) if (s_obj[i].kind) eng_obj_destroy(&s_obj[i]);
     s_obj_count = s_obj_free_count = s_retired_count = 0;

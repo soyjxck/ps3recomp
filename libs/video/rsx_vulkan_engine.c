@@ -1128,6 +1128,66 @@ static u8* eng_stage_ptr(u32 off)
     return s->mapped + (off - s->base);
 }
 
+/* Into the stage by way of the encoder: a copy in ordinary memory here, the
+ * write to the stage's write-combined memory there (eng_late_copies), before
+ * anything that reads it is handed to the GPU. The vertex constants are some
+ * 8 KB a draw, 7 MB a frame of Drakengard 3's battles. A ring of bytes and
+ * one of copies; with no room in either, or no encoder, the caller writes
+ * the stage itself. RSX_VK_LATE_COPY=0: always. Below ENG_LATE_MIN the write
+ * is as cheap as the copy. */
+#define ENG_LATE_MIN   1024u
+#define ENG_LATE_MAX   (64u << 10)
+#define ENG_LATE_RING  (1u << 20)
+#define ENG_LATE_COPIES 2048u
+typedef struct { u8* dst; u32 src, n, end; } EngLateCopy;
+static u8* s_late_ring; static int s_late_on = -1;
+static u32 s_late_head, s_late_tail;                  /* bytes ever taken (the walker's), ever given back (the encoder's) */
+static EngLateCopy s_late[ENG_LATE_COPIES];
+static u32 s_late_made, s_late_done, s_late_fed;      /* copies ever made, done (the encoder's), fed */
+static int eng_encoder_usable(void);                  /* rsx_vulkan_encode.inc */
+static int eng_late_copy(u8* dst, const void* src, u32 n)
+{
+    if (n < ENG_LATE_MIN || n > ENG_LATE_MAX || !eng_encoder_usable()) return 0;
+    if (s_late_on < 0) {
+        const char* e = getenv("RSX_VK_LATE_COPY");
+        s_late_on = !(e && e[0] == '0') && (s_late_ring = (u8*)malloc(ENG_LATE_RING + 64u)) != NULL;
+    }
+    if (!s_late_on || s_late_made - __atomic_load_n(&s_late_done, __ATOMIC_ACQUIRE) >= ENG_LATE_COPIES) return 0;
+    const u32 take = (n + 63u) & ~63u, at = s_late_head & (ENG_LATE_RING - 1u);
+    const u32 skip = at + take > ENG_LATE_RING ? ENG_LATE_RING - at : 0u;
+    if (s_late_head - __atomic_load_n(&s_late_tail, __ATOMIC_ACQUIRE) + skip + take > ENG_LATE_RING) return 0;
+    const u32 from = skip ? 0u : at;
+    memcpy(s_late_ring + from, src, n);
+    s_late_head += skip + take;
+    EngLateCopy* c = &s_late[s_late_made % ENG_LATE_COPIES];
+    c->dst = dst; c->src = from; c->n = n; c->end = s_late_head;
+    s_late_made++;
+    return 1;
+}
+/* What is written is there for the GPU: write-combined memory keeps a core's
+ * writes to itself until this. */
+static void eng_store_fence(void)
+{
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__)
+    __builtin_ia32_sfence();
+#else
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+#endif
+}
+/* The copies fed up to `upto`, made. The encoder, or the walker while the
+ * encoder is idle. */
+static void eng_late_copies(u32 upto)
+{
+    if (s_late_done == upto) return;
+    for (u32 k = s_late_done; k != upto; k++) {
+        const EngLateCopy* c = &s_late[k % ENG_LATE_COPIES];
+        memcpy(c->dst, s_late_ring + c->src, c->n);
+        __atomic_store_n(&s_late_tail, c->end, __ATOMIC_RELEASE);
+        __atomic_store_n(&s_late_done, k + 1u, __ATOMIC_RELEASE);
+    }
+    eng_store_fence();
+}
+
 static int eng_stage_copy(const void* src, u32 bytes, u32* out_off)
 {
     if (!bytes) { *out_off = 0; return 1; }
@@ -1139,7 +1199,7 @@ static int eng_stage_copy(const void* src, u32 bytes, u32* out_off)
         /* Use this exact byte snapshot for both consumers, even if the
          * caller's source changes while the upload is being prepared. */
         memcpy(eng_stage_ptr(*out_off),copy,bytes);
-    } else memcpy(eng_stage_ptr(*out_off),src,bytes);
+    } else if (!eng_late_copy(eng_stage_ptr(*out_off), src, bytes)) memcpy(eng_stage_ptr(*out_off),src,bytes);
     return 1;
 }
 
@@ -2169,7 +2229,6 @@ static void eng_query_report(void* user, u32 query, u32 report_index)
  * engine's default moves the other's; main.cpp's DOD3_AB=earlysubmit switches
  * it in a run on Linux. */
 int g_vk_submit_every = -1;
-static int eng_encoder_usable(void);   /* rsx_vulkan_encode.inc */
 static void eng_submit_early(void)
 {
     if (g_vk_submit_every < 0) {
