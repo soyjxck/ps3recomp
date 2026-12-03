@@ -105,11 +105,12 @@ def btarget(i):
 
 class Op:
     """One instruction. kind: op, ld, st, rdch, rchcnt, wrch, halt, fence, call, icall, stop"""
-    __slots__ = ("addr", "kind", "name", "d", "src", "imm", "x", "mask", "ins")
+    __slots__ = ("addr", "kind", "name", "d", "src", "imm", "x", "mask", "ins", "dead")
 
     def __init__(self, addr, kind, name="", d=None, src=(), imm=None, x=None):
         self.addr, self.kind, self.name, self.d, self.src, self.imm, self.x = addr, kind, name, d, tuple(src), imm, x
         self.mask = None            # shufb: its mask, when that is a constant
+        self.dead = frozenset()     # a call: the registers it leaves without a value (find_dead)
         self.ins = None             # shufb: "w", "d", "h", "b" when the mask was made by cwd, cdd, chd, cbd in this block
 
 
@@ -541,7 +542,6 @@ def term_live(t):
 class Program:
     def __init__(self, img, entries, indirect, abi=False):
         self.abi = abi
-        self.dead = {}                  # callee: the registers a call of it leaves without a value (find_dead)
         self.img = img
         self.indirect = indirect
         self.entries = set(entries)
@@ -602,9 +602,10 @@ class Program:
 
     def find_dead(self):
         """--abi: after a call, the scratch registers (2 and 3 to 79) that the callee may have written hold nothing,
-        but for the ones it may return a value in: 3 and on, as far as it writes them on every path. A callee that is
-        not called through r0 is left alone (a helper with rules of its own)."""
-        self.dead = {}
+        but for the ones it may return a value in: 3 and on, as far as it writes them on every path, and from 4 on
+        only if an instruction reads it afterwards (that a later call may read it as an argument does not count: a
+        caller sets its arguments). A callee that is not called through r0 is left alone (a helper with rules of its
+        own)."""
         if not self.abi:
             return
         odd = set()
@@ -636,6 +637,9 @@ class Program:
                     if b.term[0] == "tail":
                         d -= self.summary(b.term[1])[1] & scratch
                         d |= ret.get(b.term[1], frozenset())
+                    if b.term[0] == "leave":
+                        d -= scratch
+                        d |= frozenset(range(3, 13))
                     return d
                 while work:
                     q = work.pop()
@@ -647,7 +651,7 @@ class Program:
                             work.append(t)
                 ex = None
                 for q, b in f.blocks.items():
-                    if din[q] is not None and b.term[0] in ("ret", "cret", "tail"):
+                    if din[q] is not None and b.term[0] in ("ret", "cret", "tail", "leave"):
                         d = walk(b, set(din[q]))
                         ex = d if ex is None else ex & d
                 ex = ex if ex is not None else set(range(3, 80))
@@ -658,10 +662,66 @@ class Program:
                 if n != ret[e]:
                     ret[e] = n
                     changed = True
-        for e, f in self.funcs.items():
-            if e not in odd:
-                self.dead[e] = frozenset(r for r in f.may & scratch if r not in ret[e])
-        self.dead[None] = frozenset([2]) | frozenset(range(13, 80))
+        # registers an instruction reads after each call, or after the call of the function this one is in
+        mid = lmask(range(4, 80))
+        slo = {e: 0 for e in self.funcs}
+
+        def back(o, live):
+            if o.kind not in ("call", "icall"):
+                return self.before(o, live)
+            u, ma, mu = self.summary(o.imm) if o.kind == "call" else self.isummary()
+            live = (live & ~lmask(ma & scratch)) | (u & ~mid) | lm(3)
+            live &= ~lm(o.d)
+            return live | lm(o.src[0], 1) if o.kind == "icall" else live
+        after = {}
+        changed = True
+        while changed:
+            changed = False
+            for e, f in self.funcs.items():
+                lin = {q: 0 for q in f.blocks}
+                preds = {q: [] for q in f.blocks}
+                for q, b in f.blocks.items():
+                    for t in b.succ:
+                        preds[t].append(q)
+
+                def out(b):
+                    k = b.term[0]
+                    live = term_live(b.term)
+                    for t in b.succ:
+                        live |= lin[t]
+                    if k in ("ret", "cret", "tail", "leave"):
+                        live |= slo[e]
+                    return live
+                work = sorted(f.blocks, reverse=True)
+                while work:
+                    q = work.pop(0)
+                    live = out(f.blocks[q])
+                    for o in reversed(f.blocks[q].ops):
+                        live = back(o, live)
+                    if live != lin[q]:
+                        lin[q] = live
+                        work += [x for x in preds[q] if x not in work]
+                for q, b in f.blocks.items():
+                    live = out(b)
+                    if b.term[0] == "tail" and slo[e] & ~slo.get(b.term[1], LALL):
+                        slo[b.term[1]] |= slo[e]
+                        changed = True
+                    for o in reversed(b.ops):
+                        if o.kind in ("call", "icall"):
+                            after[o] = live
+                            for t in ([o.imm] if o.kind == "call" else self.indirect):
+                                if t in slo and live & ~slo[t]:
+                                    slo[t] |= live
+                                    changed = True
+                        live = back(o, live)
+        for f in self.funcs.values():
+            for b in f.blocks.values():
+                for o in b.ops:
+                    if o.kind == "call" and o.imm in self.funcs and o.imm not in odd:
+                        o.dead = frozenset(r for r in self.funcs[o.imm].may & scratch
+                                           if r not in ret[o.imm] or (r != 3 and not lget(after[o], r)))
+                    elif o.kind == "icall":
+                        o.dead = frozenset(r for r in scratch if r >= 13 or r == 2 or (r != 3 and not lget(after[o], r)))
 
     def reads_of_dead(self):
         """Where a register that a call left without a value is read before it is written: [(call, register, reader)]."""
@@ -705,7 +765,7 @@ class Program:
         return out
 
     def dead_after(self, o):
-        return self.dead.get(o.imm if o.kind == "call" else None, frozenset())
+        return o.dead
 
     def before(self, o, live, whole=None):
         """Liveness before one op, from liveness after it. `whole`: the set that says which results are wanted at all,
@@ -748,10 +808,15 @@ class Program:
             u, ma, mu = self.summary(b.term[1])
             live |= u | (exit_live & ~lmask(mu))
         if k == "leave":
-            live = LALL
+            live |= self.leave_need(f, exit_live)
         if k == "stop":
             live |= ARGS
         return live | term_live(b.term)
+
+    def leave_need(self, f, exit_live):
+        """What a jump through a pointer may read: anything; under the calling rules what a call may read, and what
+        the function's own caller reads afterwards."""
+        return self.isummary()[0] | exit_live if self.abi else LALL
 
     def entry_use(self, f):
         """The lanes f itself reads of its caller's registers, given f.lin (what is wanted, what only passes through f
@@ -857,7 +922,7 @@ class Program:
                             work.append(t)
                 ex = None
                 for s, b in f.blocks.items():
-                    if din[s] is None or b.term[0] not in ("ret", "cret", "tail"):
+                    if din[s] is None or b.term[0] not in ("ret", "cret", "tail", "leave"):
                         continue
                     d = self.defs(f, b, set(din[s]))
                     ex = d if ex is None else ex & d
@@ -891,6 +956,9 @@ class Program:
                     live = self.out_live(f, b, f.lin, f.lo)
                     if b.term[0] == "tail":
                         need(b.term[1], f.lo)
+                    if b.term[0] == "leave":
+                        for t in self.indirect:
+                            need(t, f.lo)
                     for o in reversed(b.ops):
                         if o.kind == "call":
                             need(o.imm, live & ~lmask(self.dead_after(o)))
@@ -1125,7 +1193,7 @@ class Emit:
             u, ma, mu = self.p.summary(b.term[1])
             need = u | (self.f.lo & ~lmask(mu))
         elif k == "leave":
-            need = LALL
+            need = self.p.leave_need(self.f, self.f.lo)
         elif k == "stop":
             need = ARGS
         else:
@@ -1737,7 +1805,12 @@ class Emit:
             lv = self.canon(self.get(t[1]))
             self.flush(self.end_flush(s))
             self.sure(lv)
-            self.out("ctx->pc = %s; g_spu_trampoline_fn = spu_indirect_branch; return SPR_TRAMP;" % self.scalar(lv))
+            w = self.scalar(lv)
+            self.out("switch (%s & 0x3FFFCu) {" % w)
+            for g in sorted(self.p.indirect):
+                if g in self.opt["emit"]:
+                    self.out("case 0x%05X: return %sregion_%05X(ctx, ls, csr);" % (g, self.img.prefix, g))
+            self.out("default: ctx->pc = %s; g_spu_trampoline_fn = spu_indirect_branch; return SPR_TRAMP; }" % w)
         elif k == "stop":
             self.flush(self.end_flush(s))
             self.out("spr_csr(csr); ctx->stop_code = 0x%Xu; ctx->status = SPU_STATUS_STOPPED_BY_STOP; spu_stop(ctx); "
