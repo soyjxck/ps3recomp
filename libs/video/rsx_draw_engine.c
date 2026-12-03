@@ -4974,10 +4974,22 @@ static void eng_point_row(float row[RSX_VP_POINT_SIZE_ROW_FLOATS])
 
 static void sink_end_impl(void* user, const rsx_dispatch* r);
 /* Timed, for the slow-frame report: how much of a frame the walker spent
- * issuing draws (conversion, hashing, cache, records). */
+ * issuing draws (conversion, hashing, cache, records). Only when one of the
+ * two logs that print it is on: two clock reads a draw are not free. */
+static int eng_draws_timed(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char* e = getenv("RSX_HITCH_LOG");
+        const char* s = getenv("DOD3_STUTTER_MS");
+        on = (e && *e) || (s && *s);
+    }
+    return on;
+}
 static void sink_end(void* user, const rsx_dispatch* r)
 {
-    const double t0 = eng_now_ms();
+    const int timed = eng_draws_timed();
+    const double t0 = timed ? eng_now_ms() : 0.0;
 #ifdef RSX_DRAW_ENGINE_TEXTURE_DECODE_TEST
     /* A within-draw-only memo, as a second baseline for the decode test;
      * normal builds are unchanged. */
@@ -4989,7 +5001,8 @@ static void sink_end(void* user, const rsx_dispatch* r)
     s_draw_open = 1;
     sink_end_impl(user, r);
     s_draw_open = 0;
-    s_fstat.draws++; s_fstat.draw_ms += eng_now_ms() - t0;
+    s_fstat.draws++;
+    if (timed) s_fstat.draw_ms += eng_now_ms() - t0;
     s_frame_draws++;
 }
 /* 2^(ex - 15) for a half float's exponent field 1..30, as the float with that
