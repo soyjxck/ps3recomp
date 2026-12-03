@@ -1011,6 +1011,7 @@ static spu_context* spu_task_ctx(void)
         void* p = NULL;
         if (posix_memalign(&p, 128, sizeof *t_spu_ctx) == 0) t_spu_ctx = (spu_context*)p;
 #endif
+        if (t_spu_ctx) memset(t_spu_ctx, 0, sizeof *t_spu_ctx);   /* its wait objects are kept between tasks */
     }
     return t_spu_ctx;
 }

@@ -62,22 +62,39 @@ static void* wake_producer(void* arg)
     return NULL;
 }
 
-/* A reader tests its predicate and sleeps under ch_wait_lock. Holding that
- * lock stands in for a reader that has just found the mailbox empty: the
- * producer's wake has to come after the reader is asleep (and so can see it),
- * which means it cannot complete while the lock is held. */
+/* A reader tests its predicate and sleeps under ch_wait_lock, with ch_waiting
+ * set before the test. Holding that lock with the flag set stands in for a
+ * reader that has just found the mailbox empty: the producer's wake has to come
+ * after the reader is asleep (and so can see it), which means it cannot
+ * complete while the lock is held. */
 static void test_wake_is_ordered_after_the_waiter(void)
 {
     pthread_t t;
     g_prod_done = 0;
     AcquireSRWLockExclusive((SRWLOCK*)&g_spu.ch_wait_lock);
+    __atomic_store_n(&g_spu.ch_waiting, 1, __ATOMIC_SEQ_CST);
     pthread_create(&t, NULL, wake_producer, NULL);
     Sleep(100);
     CHECK(!__atomic_load_n(&g_prod_done, __ATOMIC_SEQ_CST));
+    __atomic_store_n(&g_spu.ch_waiting, 0, __ATOMIC_SEQ_CST);
     ReleaseSRWLockExclusive((SRWLOCK*)&g_spu.ch_wait_lock);
     pthread_join(t, NULL);
     CHECK(__atomic_load_n(&g_prod_done, __ATOMIC_SEQ_CST));
     (void)spu_channel_read(&g_spu.ch_in_mbox);
+}
+
+/* With nobody waiting a wake touches neither the lock nor the condition
+ * variable: here the lock is held, and off Windows neither object is made. */
+static void test_wake_of_nobody_is_free(void)
+{
+    static spu_context c;
+    spu_context_init(&c, 3);
+    AcquireSRWLockExclusive((SRWLOCK*)&c.ch_wait_lock);
+    void* const lock = c.ch_wait_lock;
+    spu_ch_wake(&c);
+    CHECK(c.ch_wait_cv == NULL);
+    CHECK(c.ch_wait_lock == lock);
+    ReleaseSRWLockExclusive((SRWLOCK*)&c.ch_wait_lock);
 }
 
 /* Ping-pong a mailbox word through a reader that blocks in rdch, writing at
@@ -217,6 +234,7 @@ int main(int argc, char** argv)
     g_spu_force_ch_block = 1;           /* blocking reads, as for a raw SPU */
 
     test_wake_is_ordered_after_the_waiter();
+    test_wake_of_nobody_is_free();
     test_blocking_read_handoff(handoffs);
     test_event_status_is_pending_and_enabled();
     test_srr0_is_a_word_local_store_address();

@@ -477,6 +477,15 @@ typedef struct spu_context {
     uint32_t dma_rep_ea, dma_rep_lsa, dma_rep_n;
     unsigned long long dma_rep_since;
 
+    /* A GETLLAR poll loop (spu_mfc_atomic): the line of the last GETLLAR, how
+     * often in a row it was this line, and how often in a row its content had
+     * not changed. Owner thread only. */
+    uint32_t llar_ea, llar_same, llar_idle;
+
+    /* Nonzero while this context's thread is in, or about to be in, a wait on
+     * ch_wait_cv (spu_ch_wake). */
+    int ch_waiting;
+
     /* This context's MFC engine as last looked up, and the registry's
      * generation then (spu_ctx_mfc, spu_channels.c). Owner thread only. */
     void*    mfc_seen;

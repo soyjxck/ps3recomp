@@ -650,6 +650,46 @@ volatile unsigned g_spu_putllc_sync_hit = 0;
  * completion. Chosen above the context/descriptor we park near the top of LS. */
 #define SPU_JOB_RETURN_LS   0x3FF00u
 
+/* A GETLLAR re-read a line whose content has not changed for the idle-th time
+ * in a row: the SPU waits for another processor to write it. On the SPU that
+ * costs nothing; here it keeps a core busy (Drakengard 3's Edge zlib task
+ * polled its work queue this way, hundreds of thousands of GETLLARs a second).
+ * After 64 such reads the thread sleeps until the line is written: the
+ * reservation of the last GETLLAR is still there, every coherent writer of the
+ * line ends it (spu_coh_notify_write) and wakes this context. Nobody announces
+ * a store some host code makes without the coherence path, so the sleep is
+ * 1 ms at most; and a reservation that is gone already (the loop's own PUTLLC
+ * consumed it) leaves only that timer. SPU_GETLLAR_BACKOFF=0: never sleep.
+ * SPU_GETLLAR_WAKE=0: the timer alone. */
+int g_spu_llar_wake = -1;
+static void spu_llar_poll_wait(spu_context* ctx, uint32_t ea)
+{
+    static int s_bo = -1;
+    if (s_bo < 0) { const char* e = getenv("SPU_GETLLAR_BACKOFF"); s_bo = (e && *e == '0') ? 0 : 1; }
+    if (!s_bo || ctx->llar_idle <= 64) return;
+    if (g_spu_llar_wake < 0) { const char* e = getenv("SPU_GETLLAR_WAKE"); g_spu_llar_wake = !(e && *e == '0'); }
+    /* Under lockstep this thread holds the run token, which a wait would have
+     * to give up first; the timer is as it always was there. */
+    if (g_spu_llar_wake && !g_yz_lockstep_on) {
+        AcquireSRWLockExclusive((SRWLOCK*)&ctx->ch_wait_lock);
+        __atomic_store_n(&ctx->ch_waiting, 1, __ATOMIC_SEQ_CST);
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);   /* against spu_ch_wake's */
+        const int held = __atomic_load_n(&ctx->resv_valid, __ATOMIC_RELAXED) &&
+                         __atomic_load_n(&ctx->resv_ea, __ATOMIC_RELAXED) == ea;
+        if (held && !ctx->stop_request)
+            SleepConditionVariableSRW((CONDITION_VARIABLE*)&ctx->ch_wait_cv,
+                                      (SRWLOCK*)&ctx->ch_wait_lock, 1, 0);
+        __atomic_store_n(&ctx->ch_waiting, 0, __ATOMIC_RELAXED);
+        ReleaseSRWLockExclusive((SRWLOCK*)&ctx->ch_wait_lock);
+        if (held) return;
+    }
+#ifdef _WIN32
+    Sleep(ctx->llar_idle > 1024 ? 1 : 0);
+#else
+    { struct timespec d = { 0, ctx->llar_idle > 1024 ? 200000 : 50000 }; nanosleep(&d, NULL); }
+#endif
+}
+
 /* After an atomic op committed a line and let go of the lock-line lock. */
 static void spu_line_committed(spu_context* ctx, uint32_t line)
 {
@@ -804,31 +844,25 @@ static int spu_mfc_atomic(spu_context* ctx, uint32_t cmd)
          * peer that must WRITE the line waits for it (canersaka ticks the
          * GETLLAR fast+slow paths for exactly this reason). */
         yz_lockstep_tick(ctx);
-        /* Back off a poll loop. A task that re-reads one line whose content has
-         * not changed is waiting for another processor to write it; on the SPU
-         * that costs nothing, here it pins a host core (Drakengard 3's Edge
-         * zlib task polled its work queue this way at 100% of a core, hundreds
-         * of thousands of GETLLARs a second). After 64 unchanged re-reads
-         * sleep 50 us per poll, after 1024, 200 us: a real producer is seen
-         * within that, a spin stops costing. SPU_GETLLAR_BACKOFF=0 disables. */
-        { static SPU_THREAD_LOCAL uint32_t t_pea; static SPU_THREAD_LOCAL unsigned t_pn;
-          static SPU_THREAD_LOCAL uint8_t t_prev[MFC_ATOMIC_LINE];
-          static int s_bo = -1;
-          if (s_bo < 0) { const char* e = getenv("SPU_GETLLAR_BACKOFF"); s_bo = (e && *e == '0') ? 0 : 1; }
-          if (s_bo) {
-              const uint8_t* now = vm_base + ea;
-              if (ea == t_pea && memcmp(now, t_prev, MFC_ATOMIC_LINE) == 0) {
-                  if (++t_pn > 64) {
-                      struct timespec d = { 0, t_pn > 1024 ? 200000 : 50000 };
-#ifdef _WIN32
-                      Sleep(t_pn > 1024 ? 1 : 0);
-#else
-                      nanosleep(&d, NULL);
-#endif
-                  }
-              } else { t_pea = ea; t_pn = 0; }
-              memcpy(t_prev, now, MFC_ATOMIC_LINE);
-          } }
+        /* A poll loop: the line of the GETLLAR before, with the content that
+         * one read (resv_line has no other writer). */
+        if (ea != ctx->llar_ea) {
+            ctx->llar_ea = ea; ctx->llar_same = 0; ctx->llar_idle = 0;
+        } else {
+            /* Re-issued millions of times on one line: an SPU spin-wait that
+             * nobody is releasing (a ticket lock, a counter barrier). Say so
+             * once per line with the line's head, so the stuck word is visible
+             * without a per-function probe. */
+            if (__builtin_expect(++ctx->llar_same == 4000000u, 0)) {
+                const uint8_t* m = vm_base + ea;
+                fprintf(stderr, "[spu-spin] img=%d pc=0x%05X lr=0x%05X GETLLAR ea=0x%08X x4M; line:"
+                                " %02X%02X%02X%02X %02X%02X%02X%02X %02X%02X%02X%02X %02X%02X%02X%02X\n",
+                        ctx->image_id, (unsigned)(ctx->pc & SPU_LS_MASK), ctx->gpr[0]._u32[0] & SPU_LS_MASK, ea,
+                        m[0],m[1],m[2],m[3], m[4],m[5],m[6],m[7], m[8],m[9],m[10],m[11], m[12],m[13],m[14],m[15]);
+            }
+            if (memcmp(vm_base + ea, ctx->resv_line, MFC_ATOMIC_LINE) != 0) ctx->llar_idle = 0;
+            else if (++ctx->llar_idle > 64) spu_llar_poll_wait(ctx, ea);
+        }
         /* A registered holder re-reading an already marked line -- every
          * policy-module poll -- publishes its reservation and copies without
          * the lock; any write the copy misses ends that reservation (see
@@ -877,19 +911,6 @@ static int spu_mfc_atomic(spu_context* ctx, uint32_t cmd)
         if (!llar_fast) { ctx->resv_ea = ea; ctx->resv_valid = 1; }   /* the fast path published it already */
         ctx->atomic_stat = 4;
         ctx->dbg_getllar++;
-        /* A GETLLAR re-issued millions of times on one line is an SPU spin-wait
-         * that nobody is releasing (a ticket lock, a counter barrier). Say so
-         * once per line with the line's head, so the stuck word is visible
-         * without a per-function probe. */
-        { static SPU_THREAD_LOCAL uint32_t t_ea; static SPU_THREAD_LOCAL unsigned long t_n;
-          if (ea != t_ea) { t_ea = ea; t_n = 0; }
-          else if (++t_n == 4000000) {
-              const uint8_t* m = vm_base + ea;
-              fprintf(stderr, "[spu-spin] img=%d pc=0x%05X lr=0x%05X GETLLAR ea=0x%08X x4M; line:"
-                              " %02X%02X%02X%02X %02X%02X%02X%02X %02X%02X%02X%02X %02X%02X%02X%02X\n",
-                      ctx->image_id, (unsigned)(ctx->pc & SPU_LS_MASK), ctx->gpr[0]._u32[0] & SPU_LS_MASK, ea,
-                      m[0],m[1],m[2],m[3], m[4],m[5],m[6],m[7], m[8],m[9],m[10],m[11], m[12],m[13],m[14],m[15]);
-          } }
         if (!llar_fast) spu_lockline_unlock();
         /* SPU_LLARWATCH=<hex EA>: every GETLLAR of that line, with the LSA it
          * used and the first word as it lands in BOTH places.
@@ -1308,6 +1329,14 @@ static int spu_ch_ready(spu_context* ctx, uint32_t channel)
 void spu_ch_wake(spu_context* ctx)
 {
     if (!ctx) return;
+    /* Nearly always nobody waits: a reservation is lost while its SPU runs.
+     * The waiter sets ch_waiting before it tests its predicate, the caller has
+     * made the predicate true before this; with a fence between the two steps
+     * on both sides, either the waiter sees the predicate or this sees the
+     * waiter. (Off Windows the lock and the condition variable are made on
+     * first use, for a context that mostly never needed them.) */
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    if (!__atomic_load_n(&ctx->ch_waiting, __ATOMIC_SEQ_CST)) return;
     /* Pass through the waiter's lock first. spu_ch_wait tests its predicate and
      * goes to sleep under ch_wait_lock, but a producer makes the predicate true
      * outside it. A wake issued between the waiter's test and its sleep found
@@ -1364,9 +1393,12 @@ static void spu_ch_wait(spu_context* ctx, uint32_t channel, const char* op)
                 spu_honour_stop_request(ctx);
             }
             AcquireSRWLockExclusive((SRWLOCK*)&ctx->ch_wait_lock);
-            if (!spu_ch_ready(ctx, channel))
+            __atomic_store_n(&ctx->ch_waiting, 1, __ATOMIC_SEQ_CST);
+            __atomic_thread_fence(__ATOMIC_SEQ_CST);   /* against spu_ch_wake's */
+            if (!spu_ch_ready(ctx, channel) && !ctx->stop_request)
                 SleepConditionVariableSRW((CONDITION_VARIABLE*)&ctx->ch_wait_cv,
                                           (SRWLOCK*)&ctx->ch_wait_lock, 10, 0);
+            __atomic_store_n(&ctx->ch_waiting, 0, __ATOMIC_RELAXED);
             ReleaseSRWLockExclusive((SRWLOCK*)&ctx->ch_wait_lock);
             unsigned long long waited = GetTickCount64() - start;
             if (waited >= next_hb) {

@@ -182,9 +182,15 @@ static inline int32_t spu_run_lifted_job_on(spu_context* ctx,
      * clear everything but it (the init's memset was a quarter of a MB a
      * task, ~1000 Havok tasks a second in Drakengard 3's destruction scene). */
     if (local_store) {
+        /* A kept context keeps its wait objects: off Windows they are made on
+         * first use, and were lost here, a few hundred bytes a task. */
+        void* const wait_cv = in_place ? ctx->ch_wait_cv : NULL;
+        void* const wait_lock = in_place ? ctx->ch_wait_lock : NULL;
         memset(ctx, 0, offsetof(spu_context, ls_store));
         memset((char*)ctx + offsetof(spu_context, ls), 0, sizeof *ctx - offsetof(spu_context, ls));
         ctx->ls     = ctx->ls_store;
+        ctx->ch_wait_cv   = wait_cv;
+        ctx->ch_wait_lock = wait_lock;
         ctx->spu_id = 0;
         ctx->status = SPU_STATUS_STOPPED;
     } else {
@@ -317,7 +323,9 @@ static inline int32_t spu_run_lifted_job_on(spu_context* ctx,
         }
     }
     #undef _LB
-    if (taskset_ctx && getenv("SPURS_TASKSET_TRACE")) {
+    static int s_tst = -1;
+    if (s_tst < 0) s_tst = getenv("SPURS_TASKSET_TRACE") ? 1 : 0;   /* once: a getenv takes a lock */
+    if (taskset_ctx && s_tst) {
         fprintf(stderr, "[taskset] run image=%d r3=%08X %08X %08X %08X "
                 "r4=%08X %08X %08X %08X\n", image_id,
                 ctx->gpr[3]._u32[0], ctx->gpr[3]._u32[1], ctx->gpr[3]._u32[2], ctx->gpr[3]._u32[3],
