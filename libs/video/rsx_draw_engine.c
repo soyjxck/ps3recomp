@@ -42,6 +42,7 @@
 #include "ps3emu/env_cache.h"
 #define getenv(name) ps3_env(name)
 #include "ps3emu/log_first.h"
+#include "ps3emu/endian.h"
 
 /* Guest memory and the RSX offset resolvers, declared the way every backend
  * that reads guest data declares them (rsx_vertex_fetch.h). */
@@ -2161,6 +2162,37 @@ static void eng_method_watch_init(void)
     s_method_watch[M_SCISSOR_HORIZONTAL >> 2] = ENG_MW_COUNT;
     s_method_watch[M_SCISSOR_VERTICAL >> 2] = ENG_MW_COUNT;
     for (u32 i = 0; i < sizeof attr3 / sizeof attr3[0]; i++) s_method_watch[attr3[i] >> 2] = ENG_MW_ATTR3;
+}
+
+/* What a packet's word means to rsx_draw_engine_method_run, by method >> 2:
+ *  - STORE: the store into the register file and nothing more, here or in the
+ *    dispatcher;
+ *  - TEXTURE: the store, and the decode memo above when the value changes;
+ *  - CONST, PROGRAM: the two upload windows (rsx_dispatch_upload_run);
+ *  - BATCH: a draw's vertex or index batch;
+ *  - CALL: rsx_draw_engine_method, as for a word on its own.
+ * RSX_METHOD_RUNS=0 makes every word a CALL. */
+enum { ENG_RUN_STORE = 0, ENG_RUN_TEXTURE, ENG_RUN_CONST, ENG_RUN_PROGRAM, ENG_RUN_BATCH, ENG_RUN_CALL };
+static u8 s_run_class[0x2000u >> 2];
+
+static void eng_run_class_init(void)
+{
+    const char* e = getenv("RSX_METHOD_RUNS");
+    if (e && e[0] == '0') { memset(s_run_class, ENG_RUN_CALL, sizeof s_run_class); return; }
+    for (u32 m = 0; m < 0x2000u; m += 4u) {
+        u8 c = rsx_dispatch_is_store(m) ? ENG_RUN_STORE : ENG_RUN_CALL;
+        if (s_method_watch[m >> 2] == ENG_MW_TEXTURE && c == ENG_RUN_STORE) c = ENG_RUN_TEXTURE;
+        else if (s_method_watch[m >> 2]) c = ENG_RUN_CALL;
+        if (m >= 0x1F00u && m < 0x1F80u) c = ENG_RUN_CONST;
+        if (m >= 0x0B80u && m < 0x0C00u) c = ENG_RUN_PROGRAM;
+        if (m == 0x1814u || m == 0x1824u) c = ENG_RUN_BATCH;
+        s_run_class[m >> 2] = c;
+    }
+    /* What rsx_draw_engine_method itself looks at: occlusion queries and
+     * their fence, and the invalidations RSX_SNAP_STATS counts. */
+    static const u16 own[] = { 0x17C8, 0x1800, 0x1D70, 0x1D84 };
+    for (u32 i = 0; i < sizeof own / sizeof own[0]; i++) s_run_class[own[i] >> 2] = ENG_RUN_CALL;
+    if (getenv("RSX_SNAP_STATS")) s_run_class[0x1FD8u >> 2] = ENG_RUN_CALL;
 }
 
 /* Before the store, so the texture memo can compare with what is there. */
@@ -6060,6 +6092,7 @@ int rsx_draw_engine_init(u32 width, u32 height)
       s_churn_on = e && !strcmp(e, "1");
       eng_churn_reset(s_churn_on ? eng_churn_now_ns() : 0); }
     eng_method_watch_init();
+    eng_run_class_init();
     g.vp_cb = (u8*)calloc(1, ENG_VP_CB_BYTES);
     if (!g.vp_cb) return -1;
     g.vp_cb_valid = 0;
@@ -6179,6 +6212,56 @@ void rsx_draw_engine_method(u32 method, u32 arg)
                 m == 0x17C8u ? "CLEAR_REPORT_VALUE" : m == 0x1800u ? "GET_REPORT" : "ZPASS_ENABLE", arg);
     rsx_dispatch_method(&g.rsx, m, arg);
     if (cap) rsx_capture_method(method, arg);
+}
+
+void rsx_draw_engine_method_run(u32 method, u32 step, u32 count, const u8* be)
+{
+    if (!g.ready) return;
+    /* Driver methods, a run that would leave the register bank, and a capture
+     * (which records method by method, behind the pages it read). */
+    const u32 idx0 = (method & 0x1FFCu) >> 2;
+    if (method >= 0xE000u || g_rsx_capture_on || idx0 + (step ? count : 1u) > (0x2000u >> 2)) {
+        for (u32 i = 0; i < count; i++) {
+            u32 v; memcpy(&v, be + i * 4u, 4);
+            rsx_draw_engine_method(method + i * step, ps3_bswap32(v));
+        }
+        return;
+    }
+    const u32 inc = step ? 1u : 0u;
+    u32 idx = idx0;
+    for (u32 i = 0; i < count;) {
+        u32 v; memcpy(&v, be + i * 4u, 4);
+        v = ps3_bswap32(v);
+        switch (s_run_class[idx]) {
+        case ENG_RUN_STORE:
+            g.rsx.regs[idx] = v;
+            break;
+        case ENG_RUN_TEXTURE:
+            if (g.rsx.regs[idx] != v) {
+                g.decoded_textures_valid &= ~(1u << (idx >= (0x1A00u >> 2) ? (idx - (0x1A00u >> 2)) >> 3 : idx - (0x1840u >> 2)));
+                g.rsx.regs[idx] = v;
+            }
+            break;
+        case ENG_RUN_CONST:
+        case ENG_RUN_PROGRAM: {
+            const u32 room = (s_run_class[idx] == ENG_RUN_CONST ? 0x1F80u >> 2 : 0x0C00u >> 2) - idx;
+            const u32 n = count - i < room ? count - i : room;
+            if (inc && rsx_dispatch_upload_run(&g.rsx, idx << 2, n, be + i * 4u)) {
+                i += n; idx += n;
+                continue;
+            }
+            rsx_dispatch_method(&g.rsx, idx << 2, v);
+            break;
+        }
+        case ENG_RUN_BATCH:
+            rsx_dispatch_method(&g.rsx, idx << 2, v);
+            break;
+        default:
+            rsx_draw_engine_method(idx << 2, v);
+            break;
+        }
+        i++; idx += inc;
+    }
 }
 
 int rsx_draw_engine_upload_window(u32 method, u32 count)
