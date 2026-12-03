@@ -4890,6 +4890,32 @@ static int eng_feedback_shared(const eng_surface* s)
            s->feedback_pass == g.pass_serial;
 }
 
+/* Whether a surface or a zeta may be at this address: a bit a hash of the
+ * address, for all of them, set again when the tables change. No: there is
+ * none. Yes: look. A draw's textures are nearly all "no", and each was looked
+ * for in both tables. */
+static int eng_target_maybe(u32 location, u32 offset)
+{
+    static u64 bits[32];
+    static u32 gen;
+#define ENG_TARGET_BIT(l, o) ((u32)((((u64)(o) << 1 | (l)) * 0x9E3779B97F4A7C15ull) >> 53))
+    if (gen != s_targets_gen) {
+        gen = s_targets_gen;
+        memset(bits, 0, sizeof bits);
+        for (u32 i = 0; i < g.n_surfaces; i++) {
+            const u32 b = ENG_TARGET_BIT(g.surfaces[i].location, g.surfaces[i].offset);
+            bits[b >> 6] |= 1ull << (b & 63u);
+        }
+        for (u32 i = 0; i < g.n_zdepths; i++) {
+            const u32 b = ENG_TARGET_BIT(g.zdepths[i].location, g.zdepths[i].offset);
+            bits[b >> 6] |= 1ull << (b & 63u);
+        }
+    }
+    const u32 b = ENG_TARGET_BIT(location, offset);
+#undef ENG_TARGET_BIT
+    return (int)((bits[b >> 6] >> (b & 63u)) & 1u);
+}
+
 static u32 sink_bind_textures(const u32* target_slots, u32 n_targets,
                               u32 current_zslot,
                               u32 textures[RSX_BE_MAX_TEXTURES],
@@ -4928,7 +4954,8 @@ static u32 sink_bind_textures(const u32* target_slots, u32 n_targets,
         const u32 base_fmt = s_unit[u].base_fmt;
         const int compressed = s_unit[u].compressed;
         int plain = 1;       /* it names no target the engine keeps */
-        for (u32 i = 0; i < g.n_surfaces && !compressed; i++) {
+        const int maybe = eng_slow() || eng_target_maybe(t.location, t.offset);
+        for (u32 i = 0; i < g.n_surfaces && !compressed && maybe; i++) {
             if (!g.surfaces[i].handle || g.surfaces[i].location != t.location ||
                 g.surfaces[i].offset != t.offset)
                 continue;
@@ -4951,7 +4978,7 @@ static u32 sink_bind_textures(const u32* target_slots, u32 n_targets,
                   const u8* vpu; u32 vpn; const u8* fpu = NULL; u32 fpn = 0;
                   const int got = !all && eng_guest_programs(&vpu, &vpn, &fpu, &fpn);
                   if (got && fpu &&
-                      !((rsx_fp_texture_mask(fpu, fpn) >> u) & 1u)) {
+                      !(((s_progs.tex_valid ? s_progs.tex : rsx_fp_texture_mask(fpu, fpn)) >> u) & 1u)) {
                       if (s_snap_stats > 0) s_snap_unused++;
                       unused_own = 1;
                       break;
@@ -5003,7 +5030,7 @@ static u32 sink_bind_textures(const u32* target_slots, u32 n_targets,
          * buffer's bytes as colour (UE3 decodes D24 from A8R8G8B8 with a dot
          * product). Report each (offset, format) once. */
         if (!compressed && base_fmt != RSX_TEX_FMT_DEPTH24_D8 && base_fmt != 0x92u) {
-            for (u32 i = 0; i < g.n_zdepths; i++)
+            for (u32 i = 0; i < g.n_zdepths && maybe; i++)
                 if (g.zdepths[i].location == t.location && g.zdepths[i].offset == t.offset) {
                     plain = 0;
                     g.zdepths[i].last_use = g.frames;
@@ -5513,10 +5540,8 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
     rsx_be_sampler_desc samplers[RSX_BE_MAX_TEXTURES];
     u32 vtextures[RSX_BE_MAX_VERTEX_TEXTURES];
     rsx_be_sampler_desc vsamplers[RSX_BE_MAX_VERTEX_TEXTURES];
-    memset(textures, 0, sizeof textures);
-    memset(samplers, 0, sizeof samplers);
+    memset(textures, 0, sizeof textures);      /* (a sampler is read for a unit in the mask alone) */
     memset(vtextures, 0, sizeof vtextures);
-    memset(vsamplers, 0, sizeof vsamplers);
     const u32 tex_mask = sink_bind_textures(targets, n_targets, zslot,
                                             textures, samplers);
     const u32 vtex_mask = sink_bind_vertex_textures(eng_vtex_mask(), vtextures,
