@@ -752,6 +752,7 @@ static int mem_alloc(const VkMemoryRequirements* req, VkMemoryPropertyFlags want
         for (u32 b = 0; b < s_nblk && !ok; b++) {
             MemBlock* m = &s_blk[b];
             if (!m->mem || m->dedicated || m->type != (u32)type || m->image != image) continue;
+            if (host && !m->mapped) continue;   /* (a device of one kind of memory: a block of copied buffers) */
             VkDeviceSize off;
             if (blk_take(m, req->size, req->alignment ? req->alignment : 1, &off)) {
                 out->block = (int)b; out->off = off; out->size = req->size; ok = 1;
