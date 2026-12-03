@@ -418,6 +418,37 @@ static int eng_helper_set(const EngObj* t0, const EngObj* t1, int smp, u32 fs_id
     return 1;
 }
 
+/* A view of a surface is of the image the surface has now. A target and its
+ * snapshot change images with each other (eng_snap_swap), so a view has two,
+ * and here the right one becomes `view`. A third image -- the surface's, or
+ * its partner's, is a new one -- takes the place of the one longer unused. */
+static struct { VkImageView view; u64 fence; } s_old_view[64]; static u32 s_old_view_n;
+static void eng_view_follow(EngObj* v, const EngObj* o)
+{
+    if (v->iid == o->iid) return;
+    const VkImageView view = v->view; const u32 vid = v->vid, iid = v->iid;
+    v->view = v->view2; v->vid = v->vid2; v->iid = v->iid2;
+    v->view2 = view; v->vid2 = vid; v->iid2 = iid;
+    if (v->iid == o->iid) return;
+    if (v->view && s_old_view_n < 64) {
+        s_old_view[s_old_view_n].view = v->view;
+        s_old_view[s_old_view_n++].fence = s_fence_value + 1;   /* the submit being recorded */
+    }
+    v->view = make_view(o->img, o->fmt, VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_COLOR_BIT, 1, 1, v->map);
+    v->vid = eng_vid();
+    v->iid = o->iid;
+}
+/* Those no submit names any more. Nothing is being encoded. */
+static void eng_views_collect(void)
+{
+    u32 k = 0;
+    for (u32 i = 0; i < s_old_view_n; i++) {
+        if (fence_done(s_old_view[i].fence)) vkDestroyImageView(s_dev, s_old_view[i].view, NULL);
+        else s_old_view[k++] = s_old_view[i];
+    }
+    s_old_view_n = k;
+}
+
 /* ---- encoding ------------------------------------------------------------------------- */
 
 static void eng_vp_sc(const EngRecord* r, int scaled, u32 tw, u32 th, VkViewport* vp, VkRect2D* sc)
@@ -445,7 +476,7 @@ static void eng_vp_sc(const EngRecord* r, int scaled, u32 tw, u32 th, VkViewport
  * to -- the copies asked for a frame, how many of them were not made (the
  * snapshot reused), came to nothing, were made in part and were made whole,
  * and the megapixels copied a frame. */
-static struct { u32 frames, asked, reused, empty, part, whole, narrow; u64 pixels; double t0; } s_snap_stat;
+static struct { u32 frames, asked, reused, empty, part, whole, narrow, swapped, same, draws, kept; u64 pixels; double t0; } s_snap_stat;
 static int eng_snap_stats_enabled(void)
 {
     static int enabled=-1;
@@ -461,9 +492,11 @@ static void eng_snap_stats_frame(void)
     s_snap_stat.frames++;
     if(now-s_snap_stat.t0<1.0) return;
     const double f=s_snap_stat.frames;
-    fprintf(stderr,"[snapshot-stats] %.1f fps; a frame: %.1f copies asked, %.1f reused, %.1f empty, %.1f in part, "
+    fprintf(stderr,"[snapshot-stats] %.1f fps; a frame: %.1f copies asked, %.1f swapped (%.1f copy draws, %.1f behind their own barriers), "
+                   "%.1f with nothing new, %.1f reused, %.1f empty, %.1f in part, "
                    "%.1f whole, %.2f MP copied; %.1f behind the source's own barrier\n",
-            f/(now-s_snap_stat.t0),s_snap_stat.asked/f,s_snap_stat.reused/f,s_snap_stat.empty/f,s_snap_stat.part/f,
+            f/(now-s_snap_stat.t0),s_snap_stat.asked/f,s_snap_stat.swapped/f,s_snap_stat.draws/f,s_snap_stat.kept/f,s_snap_stat.same/f,
+            s_snap_stat.reused/f,s_snap_stat.empty/f,s_snap_stat.part/f,
             s_snap_stat.whole/f,(double)s_snap_stat.pixels/f*1e-6,s_snap_stat.narrow/f);
     memset(&s_snap_stat,0,sizeof s_snap_stat);
     s_snap_stat.t0=now;
@@ -717,6 +750,33 @@ static int eng_split_due(u32 times)
     return s_may_split && g_vk_submit_every > 0 && s_part + 1 < ENG_PARTS && s_part_recs >= (u32)g_vk_submit_every * times;
 }
 
+/* A draw's vertices and indices: in a buffer of their own, or staged. */
+typedef struct { VkBuffer vbuf, ibuf; VkDeviceSize voff, ioff; } EngDrawBuffers;
+static int eng_draw_buffers(const EngRecord* r, EngDrawBuffers* b)
+{
+    if (r->vbuf) { b->vbuf = b->ibuf = s_buf[r->vbuf - 1]; b->voff = r->vb_off; b->ioff = r->ib_off; }
+    else {
+        const EngStage* vst = eng_stage_at(r->vb_off);
+        const EngStage* ist = r->index_count ? eng_stage_at(r->ib_off) : vst;
+        if (!vst || !ist) return 0;
+        b->vbuf = vst->buf; b->voff = r->vb_off - vst->base;
+        b->ibuf = ist->buf; b->ioff = r->ib_off - ist->base;
+    }
+    return b->vbuf != VK_NULL_HANDLE;
+}
+static void eng_draw_call(const EngRecord* r, const EngDrawBuffers* b)
+{
+    if (!r->index_count) { vkCmdDraw(s_cmd, r->vertex_count, 1, 0, 0); return; }
+    if (b->ioff & 3u) {   /* (the stage and the vertex cache align them) */
+        vkCmdBindIndexBuffer(s_cmd, b->ibuf, b->ioff, VK_INDEX_TYPE_UINT32);
+        s_st.ib = VK_NULL_HANDLE;
+        vkCmdDrawIndexed(s_cmd, r->index_count, 1, 0, 0, 0);
+    } else {
+        st_indices(b->ibuf);
+        vkCmdDrawIndexed(s_cmd, r->index_count, 1, (u32)(b->ioff >> 2), 0, 0);
+    }
+}
+
 /* The pass a draw goes into, worked out from its record's targets; pso and
  * whether it has the HDR plane with it. 0: nothing to draw into. */
 typedef struct {
@@ -725,7 +785,8 @@ typedef struct {
     int scaled, ms;
     VkPipeline pso;
 } EngPassOf;
-static int eng_pass_of(const EngRecord* r, EngPassOf* p)
+/* ... its attachments, their size and the depth target. */
+static int eng_pass_targets(const EngRecord* r, EngPassOf* p)
 {
     /* Attachments: target A's size rules, as the D3D12 backend. */
     u32 nrt = 0, tw = 0, th = 0;
@@ -746,17 +807,25 @@ static int eng_pass_of(const EngRecord* r, EngPassOf* p)
     if (!z) { depth = eng_fallback_depth(tw, th); z = eng_owner(depth); if (!z) return 0; }
     if (!nrt) { tw = z->w; th = z->h; }
     else { if (z->w < tw) tw = z->w; if (z->h < th) th = z->h; }
-
-    const int scaled = eng_obj_scaled(nrt ? r->rt[0] : depth);
+    p->z = z; p->nrt = nrt; p->tw = tw; p->th = th; p->depth = depth;
+    p->scaled = eng_obj_scaled(nrt ? r->rt[0] : depth);
+    p->ms = s_ms_n > 1 && real_depth && eng_ms_ok(z) && z->w == tw && z->h == th;
+    return 1;
+}
+static int eng_pass_of(const EngRecord* r, EngPassOf* p)
+{
+    if (!eng_pass_targets(r, p)) return 0;
+    EngObj* const z = p->z;
+    const u32 nrt = p->nrt, tw = p->tw, th = p->th, depth = p->depth;
+    const int scaled = p->scaled;
     /* MSAA: a 3D pass whose attachments are all full-size, with equal sizes. */
-    int ms = s_ms_n > 1 && real_depth && eng_ms_ok(z) && z->w == tw && z->h == th;
+    int ms = p->ms;
     for (u32 k = 0; ms && k < nrt; k++) ms = eng_ms_ok(eng_owner(r->rt[k]));
     if (ms) {
         ms = eng_ms_make(depth);
         for (u32 k = 0; ms && k < nrt; k++) ms = eng_ms_make(r->rt[k]);
     }
-    p->z = z; p->nrt = nrt; p->tw = tw; p->th = th; p->depth = depth;
-    p->scaled = scaled; p->ms = ms;
+    p->ms = ms;
     p->pso = ms ? eng_pso_ms(r->pipeline, topo_class(r->topology))
                 : eng_pso_for(r->pipeline, topo_class(r->topology), !scaled);
     if (!p->pso) return 0;
@@ -823,10 +892,11 @@ static void eng_encode_draw(const EngRecord* r)
         h = 0xD1B54A32D192ED03ull;
         for (u32 m = r->bmask; m; m &= m - 1u) {
             const u32 u = (u32)__builtin_ctz(m);
-            const EngObj* v = eng_obj(u < 16 ? r->tex[u] : r->vtex[u - 16]);
+            EngObj* v = eng_obj(u < 16 ? r->tex[u] : r->vtex[u - 16]);
             EngObj* o = v ? eng_owner(u < 16 ? r->tex[u] : r->vtex[u - 16]) : NULL;
             int hazard = o && z == o;
             for (u32 t = 0; t < nrt; t++) if (p.rto[t] == o) hazard = 1;
+            if (o && v->kind == OBJ_VIEW && v->iid != o->iid) eng_view_follow(v, o);
             if (o && !hazard && v->view) {
                 tex_obj[ntex++] = o;
                 change |= o->layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
@@ -895,32 +965,13 @@ static void eng_encode_draw(const EngRecord* r)
     s_st.has_bind = 1;
 
     /* Vertices and indices: in a buffer of their own, or staged. */
-    VkBuffer vbuf, ibuf; VkDeviceSize voff, ioff;
-    if (r->vbuf) { vbuf = ibuf = s_buf[r->vbuf - 1]; voff = r->vb_off; ioff = r->ib_off; }
-    else {
-        const EngStage* vst = eng_stage_at(r->vb_off);
-        const EngStage* ist = r->index_count ? eng_stage_at(r->ib_off) : vst;
-        if (!vst || !ist) return;
-        vbuf = vst->buf; voff = r->vb_off - vst->base;
-        ibuf = ist->buf; ioff = r->ib_off - ist->base;
-    }
-    if (!vbuf) return;
-    st_vertices(vbuf, voff);
+    EngDrawBuffers b;
+    if (!eng_draw_buffers(r, &b)) return;
+    st_vertices(b.vbuf, b.voff);
     const int query = r->vis && s_q_used < ENG_QUERIES_PER_SLOT;
     s_stats_draws++;
     if (query) vkCmdBeginQuery(s_cmd, s_qpool[s_slot], s_q_used, s_query_precise ? VK_QUERY_CONTROL_PRECISE_BIT : 0);
-    if (r->index_count) {
-        if (ioff & 3u) {   /* (the stage and the vertex cache align them) */
-            vkCmdBindIndexBuffer(s_cmd, ibuf, ioff, VK_INDEX_TYPE_UINT32);
-            s_st.ib = VK_NULL_HANDLE;
-            vkCmdDrawIndexed(s_cmd, r->index_count, 1, 0, 0, 0);
-        } else {
-            st_indices(ibuf);
-            vkCmdDrawIndexed(s_cmd, r->index_count, 1, (u32)(ioff >> 2), 0, 0);
-        }
-    } else {
-        vkCmdDraw(s_cmd, r->vertex_count, 1, 0, 0);
-    }
+    eng_draw_call(r, &b);
     if (query) {
         vkCmdEndQuery(s_cmd, s_qpool[s_slot], s_q_used);
         const u32 lg = !p.ms ? 0u : s_ms_n == 2 ? 1u : s_ms_n == 4 ? 2u : 3u;
@@ -962,7 +1013,9 @@ static void eng_present_pass(VkPipeline pso, u32 src_h, u32 dst_h)
     VkRect2D sc = { { 0, 0 }, { dst->w, dst->h } };
     st_viewport(&vp, &sc, 0);
     st_topology(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
-    const EngObj* t0 = eng_obj(src_h) && eng_obj(src_h)->kind == OBJ_VIEW ? eng_obj(src_h) : src;
+    EngObj* const sv = eng_obj(src_h);
+    if (sv && sv->kind == OBJ_VIEW) eng_view_follow(sv, src);
+    const EngObj* t0 = sv && sv->kind == OBJ_VIEW ? sv : src;
     if (eng_helper_set(t0, t1, ENG_SMP_LINEAR, cb ? ENG_CB_HDR : 0u, cb ? s_slot * 256u : 0u)) vkCmdDraw(s_cmd, 3, 1, 0, 0);
     render_end();
 }
@@ -1007,6 +1060,8 @@ static void eng_encode_depth_resolve(const EngRecord* r)
     render_end();
 }
 
+#include "rsx_vulkan_snapshot_swap.inc"
+
 /* The targets made since the last of these, zeroed (eng_clear_new). */
 static u32 s_clear_done;
 static void eng_encode_new(u32 upto)
@@ -1036,6 +1091,7 @@ static int s_last_color_copy;
 static void eng_encode_begin(void)
 {
     s_last_color_copy = -1;
+    eng_sy_begin();
     eng_snap_channels_prepare();
     s_in_render = 0; s_pass.valid = 0;
     s_clear_done = 0;
@@ -1047,6 +1103,7 @@ static void eng_encode_range(u32 from, u32 to, u32 clear_new)
     for (u32 i = from; i < to; i++) {
         const EngRecord* r = &s_rec[i];
         eng_snap_channels_note_write(r);
+        if (s_sy_n) eng_sy_note(r, i);
         s_part_recs++;
         if (eng_split_due(s_in_render ? 2u : 1u)) eng_split();
         switch (r->kind) {
@@ -1150,6 +1207,7 @@ static void eng_encode_range(u32 from, u32 to, u32 clear_new)
             EngObj* src = eng_owner(r->depth); EngObj* dst = eng_owner(r->resolve_dst);
             if (!src || !dst) break;
             s_snap_stat.asked++;
+            if(eng_snap_swap(r)) break;
             if(eng_snap_channels_can_skip(i,src,dst)) {s_snap_skipped[i]=1;s_ch_skipped++;s_snap_stat.reused++;break;}
             VkRect2D dirty = {{0,0},{src->w < dst->w ? src->w : dst->w,src->h < dst->h ? src->h : dst->h}};
             const u64 whole_px=(u64)dirty.extent.width*dirty.extent.height;
@@ -1208,6 +1266,7 @@ static void eng_encode_range(u32 from, u32 to, u32 clear_new)
             c.extent.depth = 1;
             vkCmdCopyImage(s_cmd, src->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &c);
             eng_snap_channels_mark_copy(src,dst,1);
+            eng_sy_whole(r);
             s_last_color_copy=(int)i;
             s_bar_global = narrow ? 0 : 1;
             break; }
@@ -1261,6 +1320,7 @@ static void eng_cmd_begin(void)
     s_slot = s_submit_seq % ENG_FRAMES;
     fence_wait(s_slot_fence[s_slot]);
     eng_poll_submits();   /* the slot's query results are read before its queries are reset */
+    eng_views_collect();
     vkResetCommandPool(s_dev, s_pool[s_slot], 0);
     s_cmd = s_cmdbuf[s_slot][0];
     s_part = s_part_recs = 0;
@@ -2094,10 +2154,12 @@ static int eng_init_device(void)
     u32 ne = 0; vkEnumerateDeviceExtensionProperties(s_phys, NULL, &ne, NULL);
     VkExtensionProperties* ep = (VkExtensionProperties*)calloc(ne ? ne : 1, sizeof *ep);
     vkEnumerateDeviceExtensionProperties(s_phys, NULL, &ne, ep);
-    const char* dext[4]; u32 ndext = 0;
+    const char* dext[6]; u32 ndext = 0;
     if (!s_headless) dext[ndext++] = VK_KHR_SWAPCHAIN_EXTENSION_NAME;
     s_has_maint5 = has_ext(ep, ne, "VK_KHR_maintenance5");
     if (s_has_maint5) dext[ndext++] = "VK_KHR_maintenance5";   /* point size 1 without the shader writing it */
+    s_has_conservative = has_ext(ep, ne, VK_EXT_CONSERVATIVE_RASTERIZATION_EXTENSION_NAME);
+    if (s_has_conservative) dext[ndext++] = VK_EXT_CONSERVATIVE_RASTERIZATION_EXTENSION_NAME;   /* eng_copy_pso */
     free(ep);
 
     VkPhysicalDeviceVulkan13Features f13 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES };
@@ -2299,10 +2361,13 @@ static void eng_shutdown(void* user)
 {
     (void)user;
     eng_encoder_stop();
+    eng_copy_psos_stop();
     s_fed_base = s_fed; s_cmd_open = 0;
     eng_late_copies(s_late_made);
     free(s_late_ring); s_late_ring = NULL; s_late_on = -1;
     if (s_dev) vkDeviceWaitIdle(s_dev);
+    eng_copy_psos_free();
+    eng_views_collect();
     for (u32 i = 0; i < s_obj_count; i++) if (s_obj[i].kind) eng_obj_destroy(&s_obj[i]);
     s_obj_count = s_obj_free_count = s_retired_count = 0;
     for (u32 i = 0; i < s_pipe_count; i++) {
@@ -2522,6 +2587,7 @@ static void eng_rescale(void)
         mem_free(&o->mem);
         eng_ms_drop(o);   /* made again at its next MSAA pass */
         o->img = img; o->mem = mem; o->w = nw; o->h = nh; o->layout = VK_IMAGE_LAYOUT_UNDEFINED;
+        o->iid = eng_vid();
         if (depth) {
             o->view = make_view(img, o->fmt, VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_DEPTH_BIT, 1, 1, k_identity);
             o->att = make_view(img, o->fmt, VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT, 1, 1, k_identity);
@@ -2534,8 +2600,9 @@ static void eng_rescale(void)
                 EngObj* vo = eng_obj(s_view[v].view);
                 if (!vo) continue;
                 if (vo->view) vkDestroyImageView(s_dev, vo->view, NULL);
-                vo->view = make_view(img, o->fmt, VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_COLOR_BIT, 1, 1,
-                                     eng_mapping(s_view[v].remap, s_view[v].format));
+                if (vo->view2) vkDestroyImageView(s_dev, vo->view2, NULL);
+                vo->view = vo->view2 = VK_NULL_HANDLE;   /* made when it is next used (eng_view_follow) */
+                vo->iid = vo->iid2 = 0;
                 vo->w = nw; vo->h = nh;
             }
         eng_clear_new(h);
