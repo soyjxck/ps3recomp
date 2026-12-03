@@ -127,6 +127,7 @@ typedef struct {
     D3D12_RESOURCE_STATES ms_state;
     int ms_dirty, ms_stale;
     int ms_znewer;              /* a depth twin has passes `res` lacks */
+    u32 zc_flags; float zc_depth; u8 zc_stencil;   /* a clear `res` has not had yet (eng_ms_clear_due) */
     u32 ms_x0, ms_y0, ms_x1, ms_y1;
     /* A display buffer while the scene is drawn smaller than the frame (see
      * "two sizes" below): `out` is the frame at its full size, `res` the
@@ -4371,6 +4372,24 @@ static void eng_ms_refresh(u32 h)
     bar_flush();
     eng_fullscreen_pass(pso, obj_rtv_ms(h), o->w, o->h, obj_srv(h));
 }
+/* A depth target with a twin is two to clear, and a title clears its stencil
+ * before every shadow it draws: at 4K those clears were a seventh of an
+ * explosion's GPU time, half of them of the single-sampled one, which the 3D
+ * passes do not use. Its clear waits (EngObj.zc_flags) until a single-sampled
+ * pass, a depth copy or a texture unit is about to. RSX_MS_LAZY_CLEAR=0: both
+ * at once. */
+int g_rsx_ms_lazy_clear = -1;   /* a host may switch it in a run */
+static void eng_ms_clear_due(u32 h)
+{
+    EngObj* o = eng_obj(h);
+    if (!o || !o->zc_flags) return;
+    const u32 f = o->zc_flags;
+    o->zc_flags = 0;
+    if (!o->res || !o->has_dsv) return;
+    res_transition(o->res, &o->state, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+    bar_flush();
+    CALL(s_list, ClearDepthStencilView, obj_dsv(h), (D3D12_CLEAR_FLAGS)f, o->zc_depth, o->zc_stencil, 0, NULL);
+}
 /* A single-sampled pass bound to a depth target whose twin has the 3D
  * passes' depth -- Drakengard 3 draws a 640x360 pass against its 1280x720
  * depth -- gets the twin's first sample in the target first (depth only:
@@ -4379,6 +4398,7 @@ static void eng_ms_depth_sync(u32 h)
 {
     EngObj* o = eng_obj(h);
     if (!o || !o->ms || !o->ms_znewer || !s_zcopy_ms_pso) return;
+    eng_ms_clear_due(h);   /* (its stencil stays) */
     o->ms_znewer = 0;
     res_transition(o->ms, &o->ms_state, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
     res_transition(o->res, &o->state, D3D12_RESOURCE_STATE_DEPTH_WRITE);
@@ -4511,6 +4531,7 @@ static void eng_ms_apply(int want)
         EngObj* o = &s_obj[i];
         RELEASE(o->ms);
         o->ms_dirty = o->ms_stale = o->ms_znewer = 0;
+        o->zc_flags = 0;   /* (a setting changed: the frame's own clear comes again) */
     }
     s_ms_open_n = 0;
     AcquireSRWLockExclusive(&s_pipe_lock);
@@ -5518,6 +5539,7 @@ static void eng_encode_draw(const EngRecord* r)
             if (o && o->ms) { if (o->ms_dirty) eng_ms_resolve(r->rt[k]); o->ms_stale = 1; }
         }
         if (z->ms && z->ms_znewer) eng_ms_depth_sync(depth);
+        if (z->zc_flags) eng_ms_clear_due((u32)(z - s_obj) + 1);
         for (u32 k = 0; k < nrt; k++) obj_transition(r->rt[k], D3D12_RESOURCE_STATE_RENDER_TARGET);
         obj_transition(depth, D3D12_RESOURCE_STATE_DEPTH_WRITE);
     }
@@ -5540,6 +5562,7 @@ static void eng_encode_draw(const EngRecord* r)
             continue;
         }
         if (o->ms && o->ms_dirty) eng_ms_resolve((u32)(o - s_obj) + 1);
+        if (o->zc_flags) eng_ms_clear_due((u32)(o - s_obj) + 1);
         obj_transition(h, ENG_SHADER_READ);
         srv[u] = obj_srv(h);
     }
@@ -6046,10 +6069,15 @@ static void eng_encode_records(u32 to)
                 z = eng_owner(r->depth);
                 if (!z) break;
             }
-            obj_transition(r->depth, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+            const u32 zh = (u32)(z - s_obj) + 1;
+            if (g_rsx_ms_lazy_clear < 0) { const char* e = getenv("RSX_MS_LAZY_CLEAR"); g_rsx_ms_lazy_clear = !(e && e[0] == '0'); }
+            const int lazy = g_rsx_ms_lazy_clear && z->ms && r->kind == ENG_REC_CLEAR_DS;
+            if (!lazy) {
+                if (z->zc_flags) eng_ms_clear_due(zh);   /* a rectangle after it */
+                obj_transition(r->depth, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+            }
             if (z->ms) res_transition(z->ms, &z->ms_state, D3D12_RESOURCE_STATE_DEPTH_WRITE);
             bar_flush();
-            const u32 zh = (u32)(z - s_obj) + 1;
             if (r->kind == ENG_REC_CLEAR_DS_RECT) {
                 u32 x = r->clear_rect[0], y = r->clear_rect[1], w = r->clear_rect[2], h = r->clear_rect[3];
                 if (x >= z->w || y >= z->h) break;
@@ -6059,7 +6087,12 @@ static void eng_encode_records(u32 to)
                 CALL(s_list, ClearDepthStencilView, obj_dsv(r->depth), f, r->clear_depth, r->clear_stencil, 1, &rc);
                 if (z->ms) CALL(s_list, ClearDepthStencilView, obj_dsv_ms(zh), f, r->clear_depth, r->clear_stencil, 1, &rc);
             } else {
-                CALL(s_list, ClearDepthStencilView, obj_dsv(r->depth), f, r->clear_depth, r->clear_stencil, 0, NULL);
+                if (!lazy) CALL(s_list, ClearDepthStencilView, obj_dsv(r->depth), f, r->clear_depth, r->clear_stencil, 0, NULL);
+                else {
+                    z->zc_flags |= (u32)f;
+                    if (f & D3D12_CLEAR_FLAG_DEPTH) z->zc_depth = r->clear_depth;
+                    if (f & D3D12_CLEAR_FLAG_STENCIL) z->zc_stencil = r->clear_stencil;
+                }
                 if (z->ms) {
                     CALL(s_list, ClearDepthStencilView, obj_dsv_ms(zh), f, r->clear_depth, r->clear_stencil, 0, NULL);
                     if (f == (D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL)) z->ms_stale = 0;
@@ -6097,6 +6130,7 @@ static void eng_encode_records(u32 to)
                 eng_fullscreen_pass(pms, obj_rtv(r->resolve_dst), dst->w, dst->h, obj_srv_ms((u32)(src - s_obj) + 1));
                 break;
             }
+            if (src->zc_flags) eng_ms_clear_due((u32)(src - s_obj) + 1);
             res_transition(src->res, &src->state, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
             res_transition(dst->res, &dst->state, D3D12_RESOURCE_STATE_RENDER_TARGET);
             bar_flush();
@@ -6699,6 +6733,7 @@ static void eng_rescale(void)
         RELEASE(o->ms);   /* made again at its next MSAA pass */
         if (s_plane && s_plane_surface == h) { RELEASE(s_plane); s_plane_w = s_plane_h = s_plane_surface = 0; }
         o->ms_dirty = o->ms_stale = 0;
+        o->zc_flags = 0;
         D3D12_CLEAR_VALUE cv = {0};
         if (o->kind == OBJ_COLOR) {
             cv.Format = o->fmt;
