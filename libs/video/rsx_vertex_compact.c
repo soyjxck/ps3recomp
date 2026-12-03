@@ -436,6 +436,52 @@ static inline const u8* rsx_fa_source(const rsx_vertex_fetch_plan* plan,
     return NULL;
 }
 
+/* The usual case of rsx_vertex_fetch_all: an ordinary per-vertex array whose
+ * whole span was mapped, one loop per format and size, every component read
+ * before any is written. How many vertices were done; the caller does the rest
+ * (a format and size without a loop here, or a vertex outside the span). */
+#define RSX_FA_RUN(READ, X, Y, Z, W)                                           \
+    for (; i < count; i++) {                                                   \
+        const u32 rel = ((refs[i].vertex_id + refs[i].base_index) & 0x000FFFFFu) - first; \
+        if (rel > span) break;                                                 \
+        const u8* s = base + (size_t)rel * stride;                             \
+        READ                                                                   \
+        const float v[4] = { X, Y, Z, W };                                     \
+        memcpy(col + (size_t)i * ostride, v, 16);                              \
+    }                                                                          \
+    break;
+static u32 rsx_fa_run(const rsx_vertex_fetch_attr* fetch, const rsx_vertex_ref* refs, u32 count,
+                      u8* col, u32 ostride, u32 type, u32 n)
+{
+    const u8* const base = fetch->stable_base;
+    const u32 first = fetch->stable_first, span = fetch->stable_last - first;
+    const u32 stride = fetch->stride;
+    u32 i = 0;
+    switch (type * 8u + n) {
+#define F_(c) const float f##c = rsx_fa_f32(rsx_fa_be32(s + (c) * 4u));
+    case RSX_VTX_TYPE_FLOAT * 8 + 1: RSX_FA_RUN(F_(0), f0, 0.0f, 0.0f, 1.0f)
+    case RSX_VTX_TYPE_FLOAT * 8 + 2: RSX_FA_RUN(F_(0) F_(1), f0, f1, 0.0f, 1.0f)
+    case RSX_VTX_TYPE_FLOAT * 8 + 3: RSX_FA_RUN(F_(0) F_(1) F_(2), f0, f1, f2, 1.0f)
+    case RSX_VTX_TYPE_FLOAT * 8 + 4: RSX_FA_RUN(F_(0) F_(1) F_(2) F_(3), f0, f1, f2, f3)
+#undef F_
+#define H_(c) const float f##c = rsx_compact_be_f16(s + (c) * 2u);
+    case RSX_VTX_TYPE_HALF * 8 + 2: RSX_FA_RUN(H_(0) H_(1), f0, f1, 0.0f, 1.0f)
+    case RSX_VTX_TYPE_HALF * 8 + 4: RSX_FA_RUN(H_(0) H_(1) H_(2) H_(3), f0, f1, f2, f3)
+#undef H_
+    case RSX_VTX_TYPE_UNORM8 * 8 + 4:
+        RSX_FA_RUN(, s[0] / 255.0f, s[1] / 255.0f, s[2] / 255.0f, s[3] / 255.0f)
+    case RSX_VTX_TYPE_UINT8 * 8 + 4:
+        RSX_FA_RUN(, (float)s[0], (float)s[1], (float)s[2], (float)s[3])
+#define S_(c) const float f##c = (s16)rsx_fa_be16(s + (c) * 2u) / 32767.0f;
+    case RSX_VTX_TYPE_SNORM16 * 8 + 2: RSX_FA_RUN(S_(0) S_(1), f0, f1, 0.0f, 1.0f)
+    case RSX_VTX_TYPE_SNORM16 * 8 + 4: RSX_FA_RUN(S_(0) S_(1) S_(2) S_(3), f0, f1, f2, f3)
+#undef S_
+    default: break;
+    }
+    return i;
+}
+#undef RSX_FA_RUN
+
 int rsx_vertex_fetch_all(
     const rsx_vertex_fetch_plan* plan, const rsx_vertex_ref* refs, u32 count,
     u8* out)
@@ -458,11 +504,16 @@ int rsx_vertex_fetch_all(
             continue;
         }
         const u32 n = size < 4 ? size : 4;
+        u32 from = 0;
+        if (fetch->stable_base && rsx_vertex_freq_plain(fetch->desc.frequency, (plan->divider_mask >> attr) & 1u))
+            from = rsx_fa_run(fetch, refs, count, col, ostride, type, n);
+        if (from == count)
+            continue;
         /* One loop per format. A source that cannot be read, or a format
          * this engine does not decode, gets the attribute's default -- and
          * fails the draw for ATTR0 -- as in rsx_vertex_fetch_one. */
 #define RSX_FA_LOOP(...)                                                       \
-        for (u32 i = 0; i < count; i++) {                                      \
+        for (u32 i = from; i < count; i++) {                                      \
             float* v = (float*)(col + (size_t)i * ostride);                    \
             const u8* s = rsx_fa_source(plan, fetch, attr, &refs[i]);          \
             if (!s) {                                                          \
@@ -502,7 +553,7 @@ int rsx_vertex_fetch_all(
             break;
         default:
             if (attr == 0) return 0;
-            for (u32 i = 0; i < count; i++)
+            for (u32 i = from; i < count; i++)
                 memcpy(col + (size_t)i * ostride, fetch->default_value, 16);
             break;
         }
