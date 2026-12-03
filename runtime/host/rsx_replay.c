@@ -34,6 +34,9 @@
  *            non-incrementing packet. Guest pages are applied from the
  *            label hook, at semaphore releases put where the stream has
  *            them. Works with and without --bench.
+ *            RSX_REPLAY_AB=1 with --bench: every other pass without the
+ *            walker's whole packets (g_gcm_fifo_packets), the two compared
+ *            at the end -- one process, so one clock, core and GPU state.
  *   --state  with --fifo: without the draws, clears, queries, pages and
  *            flips, which leaves the walker and the register file: the cost
  *            of reading the commands on its own.
@@ -307,6 +310,7 @@ void cellGcm_syscall_iomap(u32 ea, u32 io, u32 size);
 void cellGcm_syscall_set_fifo(u32 put, u32 get);
 void cellGcm_rsx_process_fifo(void);
 extern void (*g_gcm_label_write_hook)(void);
+extern int g_gcm_fifo_packets;
 
 #define FIFO_EA        0x10000000u
 #define FIFO_MAX       0x80000000u
@@ -610,7 +614,11 @@ int main(int argc, char** argv)
         CreateThread(NULL, 0, prof_thread, NULL, 0, NULL);
     }
 #endif
+    const int ab = fifo && bench > 2 && getenv("RSX_REPLAY_AB") != NULL;
+    double* ab_ms[2] = { NULL, NULL }; long ab_n[2] = { 0, 0 };
+    if (ab) for (int k = 0; k < 2; k++) ab_ms[k] = (double*)calloc((size_t)bench, sizeof(double));
     for (long pass = 0; pass < (bench > 0 ? bench : 1); pass++) {
+    if (ab) g_gcm_fifo_packets = (int)(pass & 1);
     if (s_mem) s_mem_pos = 0;
 #ifdef _WIN32
     if (prof) s_prof_on = pass > 0;
@@ -725,11 +733,23 @@ int main(int argc, char** argv)
         fprintf(stderr, "[bench] pass %ld: %ld presents, %llu methods: wall %.3f ms/present, CPU %.3f ms/present "
                 "(page copies %.3f, engine %.3f)\n",
                 pass, presents, methods, dt * 1e3 / np, cpu_ms / np, page_ms / np, (cpu_ms - page_ms) / np);
+        if (ab && pass > 1) ab_ms[pass & 1][ab_n[pass & 1]++] = (cpu_ms - page_ms) / np;
     } else {
         fprintf(stderr, "[replay] %ld presents, %llu methods, %llu pages in %.1f s (%.1f presents/s)\n",
                 presents, methods, pages, dt, dt > 0 ? presents / dt : 0.0);
     }
     }   /* passes */
+    if (ab) {
+        double diff = 0.0, sum[2] = { 0.0, 0.0 }; long pairs = ab_n[0] < ab_n[1] ? ab_n[0] : ab_n[1], better = 0;
+        double lo[2] = { 1e9, 1e9 };
+        for (int k = 0; k < 2; k++)
+            for (long i = 0; i < ab_n[k]; i++) { sum[k] += ab_ms[k][i]; if (ab_ms[k][i] < lo[k]) lo[k] = ab_ms[k][i]; }
+        for (long i = 0; i < pairs; i++) { diff += ab_ms[0][i] - ab_ms[1][i]; better += ab_ms[1][i] < ab_ms[0][i]; }
+        if (pairs)
+            fprintf(stderr, "[bench] packets off %.3f (min %.3f), on %.3f (min %.3f) ms/present; saved %.3f on average, "
+                    "better in %ld of %ld pairs\n", sum[0] / ab_n[0], lo[0], sum[1] / ab_n[1], lo[1], diff / pairs, better, pairs);
+        free(ab_ms[0]); free(ab_ms[1]);
+    }
 #ifdef _WIN32
     if (prof) { s_prof_on = 0; s_prof_stop = 1; Sleep(20); prof_report(); }
 #endif
