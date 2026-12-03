@@ -41,6 +41,7 @@
 #if defined(__PROSPERO__) || defined(PS3RECOMP_PS5_HOST_TEST)
 
 #include "../host_console.h"
+#include "../console_prof.h"
 
 #include <ps5platform/fp.h>
 #include <ps5platform/kernel.h>
@@ -194,6 +195,14 @@ int ps3_console_pump(void) { return 0; }
 
 /* A title's threads run on CPUs 0 to 12, whatever sysconf answers (16). */
 int ps3_console_cpu_count(void) { return 13; }
+
+/* libc's heap and the anonymous mappings: the title's flexible memory. */
+void ps3_console_heap_budget(size_t* left, size_t* all)
+{
+    *left = 0; *all = 0;
+    (void)sceKernelAvailableFlexibleMemorySize(left);
+    (void)sceKernelConfiguredFlexibleMemorySize(all);
+}
 
 /* ---- threads ---------------------------------------------------------------- */
 

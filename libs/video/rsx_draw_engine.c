@@ -29,6 +29,12 @@
 #include <unistd.h>
 #endif
 #include <string.h>
+#if defined(PS3RECOMP_HOST_CONSOLE)
+#include "../../runtime/platform/console_prof.h"
+#endif
+#if defined(PS3RECOMP_HAVE_ZLIB)
+#include <zlib.h>   /* the list built ahead waits packed */
+#endif
 
 /* Environment switches are read where they are used, some of them per call:
  * answer from the pointer-keyed cache (ps3emu/env_cache.h). */
@@ -2733,8 +2739,14 @@ typedef struct eng_pipe_job {
     u32 handle; int done;
     u32 frame;
     int ahead;               /* of the list built ahead: nobody waits for it, the worker frees it */
+    const struct eng_text *tvs, *tps;   /* an `ahead` job's texts, instead of vs and ps */
     struct eng_pipe_job* next;
 } eng_pipe_job;
+/* A list's programs wait packed, each text once: its 1,897 pipelines' texts
+ * whole are more than a console's heap holds. */
+typedef struct eng_text { struct eng_text* next; u64 hash; u32 n, packed; u8 data[]; } eng_text;
+static eng_text* s_texts[1024];
+static size_t s_texts_bytes;
 static pj_mutex_t s_pj_mu = PJ_MUTEX_INIT;
 static pj_cond_t  s_pj_work = PJ_COND_INIT, s_pj_done = PJ_COND_INIT;
 static eng_pipe_job *s_pj_head, *s_pj_tail;
@@ -2767,6 +2779,63 @@ static int eng_pipe_nthreads(void)
     return n;
 }
 
+static const eng_text* eng_text_keep(const char* text)
+{
+    const u32 n = (u32)strlen(text);
+    const u64 hash = eng_fnv1a((const u8*)text, n, 1469598103934665603ull);
+    eng_text** bucket = &s_texts[hash & 1023];
+    for (eng_text* t = *bucket; t; t = t->next) if (t->hash == hash && t->n == n) return t;
+    eng_text* t = NULL;
+#if defined(PS3RECOMP_HAVE_ZLIB)
+    uLongf z = compressBound(n);
+    t = (eng_text*)malloc(sizeof *t + z);
+    if (!t) return NULL;
+    if (compress2(t->data, &z, (const Bytef*)text, n, 1) != Z_OK) { free(t); return NULL; }
+    t->packed = (u32)z;
+    eng_text* less = (eng_text*)realloc(t, sizeof *t + z);
+    if (less) t = less;
+#else
+    t = (eng_text*)malloc(sizeof *t + n);
+    if (!t) return NULL;
+    memcpy(t->data, text, n);
+    t->packed = n;
+#endif
+    t->hash = hash; t->n = n;
+    t->next = *bucket; *bucket = t;
+    s_texts_bytes += sizeof *t + t->packed;
+    return t;
+}
+static char* eng_text_open(const eng_text* t)
+{
+    char* text = (char*)malloc((size_t)t->n + 1);
+    if (!text) return NULL;
+#if defined(PS3RECOMP_HAVE_ZLIB)
+    uLongf n = t->n;
+    if (uncompress((Bytef*)text, &n, t->data, t->packed) != Z_OK || n != t->n) { free(text); return NULL; }
+#else
+    memcpy(text, t->data, t->n);
+#endif
+    text[t->n] = 0;
+    return text;
+}
+/* Room for what nobody has asked for yet: where the heap is a budget (a
+ * console's), its last 96 MiB are the title's. */
+static int eng_heap_room(void)
+{
+#if defined(PS3RECOMP_HOST_CONSOLE)
+    size_t left = 0, all = 0;
+    ps3_console_heap_budget(&left, &all);
+    return !all || left >= ((size_t)96 << 20);
+#else
+    return 1;
+#endif
+}
+static void eng_texts_free(void)   /* when no job names one any more */
+{
+    for (u32 i = 0; i < 1024; i++)
+        while (s_texts[i]) { eng_text* t = s_texts[i]; s_texts[i] = t->next; free(t); }
+    s_texts_bytes = 0;
+}
 static int eng_async_on(void)
 {
     static int on = -1;
@@ -2801,8 +2870,9 @@ static void* eng_pipe_worker(void* arg)
         if (!j) return 0;   /* the end: what was left of the list is dropped (eng_pipe_stop) */
         struct timespec t0, t1;
         timespec_get(&t0, TIME_UTC);
-        const u32 h = g.be->pipeline_create(g.be->user, j->vs, j->ps, &j->rs,
-                                            &j->layout, j->stride, j->rt_fmt, j->rt_count);
+        if (j->ahead && eng_heap_room()) { j->vs = eng_text_open(j->tvs); j->ps = eng_text_open(j->tps); }
+        const u32 h = j->vs && j->ps ? g.be->pipeline_create(g.be->user, j->vs, j->ps, &j->rs,
+                                                             &j->layout, j->stride, j->rt_fmt, j->rt_count) : 0;
         timespec_get(&t1, TIME_UTC);
         const double ms = (double)(t1.tv_sec - t0.tv_sec) * 1e3 + (double)(t1.tv_nsec - t0.tv_nsec) / 1e6;
         if (ms >= 20.0 && !j->ahead)
@@ -2815,6 +2885,7 @@ static void* eng_pipe_worker(void* arg)
             if (h) s_pj_ahead_built++; else s_pj_ahead_failed++;
             const int last = s_pj_ahead_all && s_pj_ahead_built + s_pj_ahead_failed == s_pj_ahead_queued;
             const u32 built = s_pj_ahead_built, queued = s_pj_ahead_queued;
+            if (last) eng_texts_free();
             pj_unlock(&s_pj_mu);
             if (last)
                 fprintf(stderr, "[rsx engine] %u of %u listed pipelines built ahead, %.1f s after the engine came up\n", built,
@@ -2868,11 +2939,14 @@ static int eng_pipe_start_locked(void)
 static int eng_pipe_ahead(const char* vs, const char* ps, const rsx_be_render_state* rs,
                           const rsx_vertex_layout_plan* layout, u32 stride, rsx_be_format rt_fmt, u32 rt_count)
 {
-    eng_pipe_job* j = eng_pipe_job_new(vs, ps, rs, layout, stride, rt_fmt, rt_count);
+    eng_pipe_job* j = (eng_pipe_job*)calloc(1, sizeof *j);
     if (!j) return 0;
+    j->tvs = eng_text_keep(vs); j->tps = eng_text_keep(ps);
+    if (!j->tvs || !j->tps) { free(j); return 0; }
+    j->rs = *rs; j->layout = *layout; j->stride = stride; j->rt_fmt = rt_fmt; j->rt_count = rt_count;
     j->ahead = 1;
     pj_lock(&s_pj_mu);
-    if (!eng_pipe_start_locked()) { pj_unlock(&s_pj_mu); free(j->vs); free(j->ps); free(j); return 0; }
+    if (!eng_pipe_start_locked()) { pj_unlock(&s_pj_mu); free(j); return 0; }
     if (!s_pj_ahead_queued) timespec_get(&s_pj_ahead_t0, TIME_UTC);
     s_pj_ahead_queued++;
     if (s_pj_ahead_tail) s_pj_ahead_tail->next = j; else s_pj_ahead_head = j;
@@ -2931,8 +3005,9 @@ static void eng_pipe_stop(void)
     while (s_pj_ahead_head) {   /* not reached: nobody asked for them */
         eng_pipe_job* j = s_pj_ahead_head;
         s_pj_ahead_head = j->next;
-        free(j->vs); free(j->ps); free(j);
+        free(j);
     }
+    eng_texts_free();
     s_pj_ahead_tail = NULL;
     s_pj_ahead_queued = s_pj_ahead_built = s_pj_ahead_failed = 0;
     s_pj_ahead_all = 0;
@@ -3308,8 +3383,9 @@ static void eng_guest_rebuild(const char* dir, int ahead)
 #endif
         struct timespec t1; timespec_get(&t1, TIME_UTC);
         fprintf(stderr, "[rsx engine] %u of %u listed pipelines decompiled in %.2f s and queued to be built ahead "
-                        "(%u failed, %u with a program missing)\n", queued, lines,
-                (double)(t1.tv_sec - t0.tv_sec) + (double)(t1.tv_nsec - t0.tv_nsec) / 1e9, failed, missing);
+                        "(%u failed, %u with a program missing; %.1f MB of text)\n", queued, lines,
+                (double)(t1.tv_sec - t0.tv_sec) + (double)(t1.tv_nsec - t0.tv_nsec) / 1e9, failed, missing,
+                (double)s_texts_bytes / 1e6);
         return;
     }
     fprintf(stderr, "[rsx engine] guest rebuild: %u pipelines listed, %u built, %u failed, %u with a program missing; "
@@ -5750,6 +5826,9 @@ static void eng_present(u32 buffer_id)
           memset(&s_fstat, 0, sizeof s_fstat);
           { extern double g_jc_walk_ms; extern unsigned g_jc_walks; g_jc_walk_ms = 0; g_jc_walks = 0; }
       } }
+#if defined(PS3RECOMP_HOST_CONSOLE)
+    ps3_console_prof_frame();
+#endif
     /* Every 5 s: presents per second and frame times, worst included -- the
      * numbers a player feels. RSX_FRAMETIME=0 turns the line off. */
     { static int on = -1; static double win_start, last, worst, first; static u32 n, slow;

@@ -7,6 +7,7 @@
 #ifdef PS3RECOMP_HOST_CONSOLE
 
 #include "console_threads.h"
+#include "console_prof.h"
 
 #include <errno.h>
 #include <stdlib.h>
@@ -29,6 +30,7 @@ typedef struct console_thread {
 static void console_thread_done(void* p)
 {
     console_thread* t = (console_thread*)p;
+    ps3_console_prof_thread_end();
     if (t->stack) ps3_console_stack_free(t->stack, t->stack_bytes);
     free(t);
 }
@@ -38,6 +40,7 @@ static void* console_thread_main(void* p)
     console_thread* t = (console_thread*)p;
     void* result = NULL;
     ps3_console_thread_enter();
+    ps3_console_prof_thread_start((void*)(uintptr_t)t->start);
     pthread_cleanup_push(console_thread_done, t);
     result = t->start(t->argument);
     pthread_cleanup_pop(1);
