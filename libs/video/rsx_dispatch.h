@@ -33,6 +33,7 @@ extern "C" {
 #define RSX_DSP_VP_INSTR        544              /* transform program slots  */
 #define RSX_DSP_VP_WORDS        (RSX_DSP_VP_INSTR * 4)
 #define RSX_DSP_NUM_CONSTANTS   512              /* vec4 transform constants */
+#define RSX_DSP_TAIL_CONSTANTS  3                /* rows kept after them     */
 #define RSX_DSP_NUM_VERTEX_ATTR 16
 #define RSX_DSP_NUM_TEXTURES    16               /* fragment texture units   */
 
@@ -122,7 +123,10 @@ typedef struct rsx_dispatch_sink {
 struct rsx_dispatch {
     u32 regs[RSX_DSP_NUM_REGS];       /* register file: regs[method >> 2]   */
     u32 vp[RSX_DSP_VP_WORDS];         /* transform (vertex) program words   */
-    u32 constants[RSX_DSP_NUM_CONSTANTS][4]; /* vec4 f32 bit patterns       */
+    /* vec4 f32 bit patterns, and after them the rows a consumer adds to make
+     * its own constant block (the draw engine's viewport and point size), so
+     * that the block is one piece of memory. No method writes those. */
+    u32 constants[RSX_DSP_NUM_CONSTANTS + RSX_DSP_TAIL_CONSTANTS][4];
 
     rsx_dispatch_sink sink;
 

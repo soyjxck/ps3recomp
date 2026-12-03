@@ -20,7 +20,10 @@
  *            run: the benchmark for walker changes. RSX_REPLAY_PROF=1
  *            (Windows) samples this thread every millisecond during the
  *            steady passes and prints its hottest functions, self and
- *            inclusive, named through the PDB. The bench stands in for the
+ *            inclusive, named through the PDB
+ *            (RSX_REPLAY_PROF_CALLERS=<fn>: that function's callers;
+ *            RSX_REPLAY_PROF_LINES=<fn>: its own samples by source line). The
+ *            bench stands in for the
  *            game's page write-watch, as the game hashes only what was
  *            written: a page record is a write (the capture records a page
  *            only when its bytes changed). RSX_REPLAY_WATCH=0 turns that
@@ -241,6 +244,36 @@ static void prof_report(void)
             fprintf(stderr, "[prof]   %5.1f%%  %s\n", tot ? 100.0 * cl[k].self / tot : 0.0, cl[k].name);
         free(cl);
     }
+    /* RSX_REPLAY_PROF_LINES=<name>: that function's own samples by source
+     * line (an inlined callee's lines are its own file's). */
+    const char* lines = getenv("RSX_REPLAY_PROF_LINES");
+    if (lines && *lines) {
+        ProfFn* ln = (ProfFn*)calloc(4096, sizeof *ln);
+        unsigned nl = 0, tot = 0;
+        for (LONG i = 0; i < n; i++) {
+            SYMBOL_INFO* si = (SYMBOL_INFO*)symbuf; memset(si, 0, sizeof *si);
+            si->SizeOfStruct = sizeof *si; si->MaxNameLen = 255;
+            DWORD64 disp = 0;
+            if (!SymFromAddr(GetCurrentProcess(), s_prof_pc[i][0], &disp, si) || strcmp(si->Name, lines)) continue;
+            IMAGEHLP_LINE64 il; memset(&il, 0, sizeof il); il.SizeOfStruct = sizeof il;
+            DWORD ld = 0;
+            char name[96];
+            if (SymGetLineFromAddr64(GetCurrentProcess(), s_prof_pc[i][0], &ld, &il)) {
+                const char* f = strrchr(il.FileName, '\\');
+                snprintf(name, sizeof name, "%s:%lu", f ? f + 1 : il.FileName, (unsigned long)il.LineNumber);
+            } else snprintf(name, sizeof name, "?");
+            tot++;
+            unsigned k = 0;
+            while (k < nl && strcmp(ln[k].name, name)) k++;
+            if (k == nl) { if (nl == 4096) continue; snprintf(ln[nl].name, sizeof ln[nl].name, "%s", name); nl++; }
+            ln[k].self++;
+        }
+        qsort(ln, nl, sizeof *ln, prof_cmp_self);
+        fprintf(stderr, "[prof] lines of %s (%u samples of %ld):\n", lines, tot, (long)n);
+        for (unsigned k = 0; k < nl && k < 60; k++)
+            fprintf(stderr, "[prof]   %5.1f%%  %s\n", tot ? 100.0 * ln[k].self / tot : 0.0, ln[k].name);
+        free(ln);
+    }
     qsort(fns, nf, sizeof *fns, prof_cmp_self);
     fprintf(stderr, "[prof] %ld on-CPU samples; self:\n", (long)n);
     for (unsigned k = 0; k < nf && k < 40; k++)
@@ -393,7 +426,7 @@ int main(int argc, char** argv)
 #ifdef _WIN32
     const int prof = bench > 1 && getenv("RSX_REPLAY_PROF") != NULL;
     if (prof) {
-        SymSetOptions(SYMOPT_DEFERRED_LOADS | SYMOPT_UNDNAME);
+        SymSetOptions(SYMOPT_DEFERRED_LOADS | SYMOPT_UNDNAME | SYMOPT_LOAD_LINES);
         SymInitialize(GetCurrentProcess(), NULL, TRUE);
         DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &s_prof_target,
                         THREAD_ALL_ACCESS, FALSE, 0);

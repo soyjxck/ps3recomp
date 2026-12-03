@@ -174,6 +174,34 @@ int rsx_fp_collect_constants(
  * constant count or -1 where rsx_fp_collect_constants would. */
 int rsx_fp_scan(const u8* ucode, u32 max_bytes, rsx_fp_constant_block* out, u64* key, u32* tex);
 
+/* A program seen before, by its instruction words: what rsx_fp_program_size
+ * and rsx_fp_scan say about it, kept. */
+typedef struct rsx_fp_program {
+    u64 key;              /* rsx_fp_scan's                                    */
+    u32 size, count;      /* rsx_fp_program_size's; its inline constants      */
+    u32 tex;              /* rsx_fp_scan's mask, ~0u for one with a branch    */
+    u32 id;               /* 1, 2, 3... in the order first seen               */
+    struct rsx_fp_program* next;
+    const u64* want;      /* size / 8 words: the instructions, 0 in a constant */
+    const u64* mask;      /* all ones for an instruction, 0 in a constant      */
+    const u16* const_at;  /* each constant's 16-byte slot                      */
+} rsx_fp_program;
+
+/* The program at `ucode`, with its inline constants collected into `out` as
+ * rsx_fp_scan collects them. A title keeps its programs in memory and patches
+ * the constants in place, or copies a program into a ring for every draw, so
+ * neither the address nor the bytes as a whole say which program this is: a
+ * likely one is guessed (the last draw's, the last one at this address
+ * `where`, one that begins the same way) and every instruction word is then
+ * compared, so a program rewritten in any way is never taken for the old one.
+ * An unknown program is scanned and kept. NULL for one this does not take (no
+ * end, not aligned to 64 bytes as the RSX wants, or the table is full): the
+ * caller scans it. One thread at a time. */
+const rsx_fp_program* rsx_fp_program_known(const u8* ucode, u32 max_bytes, u64 where,
+                                           rsx_fp_constant_block* out);
+/* Drop every program kept. */
+void rsx_fp_programs_forget(void);
+
 /* Canonical structural fragment-program hash. Instruction bytes and their
  * order are hashed; inline CONST payload bytes are skipped. Returns zero for
  * malformed input. */
