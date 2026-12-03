@@ -1415,22 +1415,27 @@ class Emit:
             v.canon = self.define("spr_canon(%s)" % self.vec(v), deps=(v,), wm=v.wm)
         return v.canon
 
-    def watch(self, v, lanes):
-        """The group check must see these lanes' magnitudes."""
+    def watch(self, v, lanes, table=None):
+        """The group check must see these lanes' magnitudes: results in mags, compares' operands in magc."""
         n = self.vec(v)
-        self.mags[n] = self.mags.get(n, 0) | lanes
+        table = self.mags if table is None else table
+        table[n] = table.get(n, 0) | lanes
 
     def commit(self):
-        if self.mags:
-            by = {}
-            for n, l in self.mags.items():
-                by.setdefault(l, []).append(n)
+        if self.mags or self.magc:
             parts = []
-            for l, ns in by.items():
-                e = "spr_mag(%s)" % ns[0]
-                for m in ns[1:]:
-                    e = "spr_max(%s, spr_mag(%s))" % (e, m)
-                parts.append("spr_bad(%s)" % e if l == 15 else "(spr_bad(%s) & %d)" % (e, l))
+            for table, f in ((self.mags, "spr_bad"), (self.magc, "spr_badc")):
+                by = {}
+                for n, l in table.items():
+                    if table is self.magc:
+                        l &= ~self.mags.get(n, 0)           # a result's own test covers it
+                    if l:
+                        by.setdefault(l, []).append(n)
+                for l, ns in by.items():
+                    e = "spr_mag(%s)" % ns[0]
+                    for m in ns[1:]:
+                        e = "spr_max(%s, spr_mag(%s))" % (e, m)
+                    parts.append("%s(%s)" % (f, e) if l == 15 else "(%s(%s) & %d)" % (f, e, l))
             self.out("if (SPR_UNLIKELY(%s)) {" % " | ".join(parts))
             self.out("    SPR_SLOW;")
             if self.near:                                   # the exact forms use the host's operations too
@@ -1442,7 +1447,7 @@ class Emit:
             self.out("}")
         for v in self.deps:
             v.dep = False
-        self.pend, self.mags, self.deps = [], {}, []
+        self.pend, self.mags, self.magc, self.deps = [], {}, {}, []
 
     def sure(self, *vs):
         """These values leave: check what they were computed from."""
@@ -1486,15 +1491,15 @@ class Emit:
             return src[0]
         if n in FP:
             a = ", ".join(self.fvec(v) for v in src)
-            v = self.define("spr_%s(%s)" % (n, a), "spr_x_%s(%s)" % (n, a), src, fp=True, mz=True)
+            v = self.define("spr_%s(%s)" % (n, a), "spr_r_%s(%s)" % (n, a), src, fp=True, mz=True)
             self.watch(v, d)
             return v
         if n in FCMP:
             for v in src:
-                if v.const is None or any((w & 0x7FFFFFFF) >= 0x7F7FFFFF for k, w in enumerate(v.const) if d >> k & 1):
-                    self.watch(v, d)
+                if v.const is None or any((w & 0x7FFFFFFF) >= 0x7F800000 for k, w in enumerate(v.const) if d >> k & 1):
+                    self.watch(v, d, self.magc)
             a = ", ".join(self.fvec(v) for v in src)
-            return self.define("spr_%s(%s)" % (n, a), "spr_x_%s(%s)" % (n, a), src, fp=True, wm=True)
+            return self.define("spr_%s(%s)" % (n, a), "spr_r_%s(%s)" % (n, a), src, fp=True, wm=True)
         need = [k for k in range(4) if d >> k & 1]
         if n in ("rotqbyi", "shlqbyi", "rotqmbyi") and (o.imm & 3) == 0:
             v = src[0]
@@ -1597,7 +1602,7 @@ class Emit:
         rec = {}
         self.bs = s
         self.loc_block(s, rec)
-        self.cur, self.pend, self.mags, self.deps, self.lds = {}, [], {}, [], []
+        self.cur, self.pend, self.mags, self.magc, self.deps, self.lds = {}, [], {}, {}, [], []
         self.bconst = dict(f.cin[s])
         self.near = False
         self.lines.append("  {")

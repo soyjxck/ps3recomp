@@ -123,6 +123,11 @@ SPR_I int spr_bad(V m) {
     const V k = _mm_set1_epi32((int)SPR_LIM);
     return _mm_movemask_ps(_mm_castsi128_ps(_mm_cmpeq_epi32(_mm_max_epu32(m, k), m)));
 }
+/* the same for a compare's operands: FLT_MAX itself compares as it should, what is beyond it (biased exponent 255) does not */
+SPR_I int spr_badc(V m) {
+    const V k = _mm_set1_epi32((int)0xFF000000u);
+    return _mm_movemask_ps(_mm_castsi128_ps(_mm_cmpeq_epi32(_mm_max_epu32(m, k), m)));
+}
 SPR_I V spr_canon(V r) { return _mm_andnot_si128(_mm_cmpeq_epi32(_mm_add_epi32(r, r), _mm_setzero_si128()), r); }
 SPR_I V spr_fa(V a, V b) { return spr_i(_mm_add_ps(spr_f(a), spr_f(b))); }
 SPR_I V spr_fs(V a, V b) { return spr_i(_mm_sub_ps(spr_f(a), spr_f(b))); }
@@ -149,12 +154,20 @@ SPR_I V spr_fcmeq(V a, V b) { return spr_k(spr_i(_mm_cmpeq_ps(spr_f(spr_abs(a)),
     if (!m) return f; \
     const u128 a = spr_u(a_), b = spr_u(b_), c = spr_u(c_); u128 r = spr_u(f); \
     for (int i = 0; i < 4; i++) if (m >> i & 1) { const uint32_t x = a._u32[i], y = b._u32[i], z = c._u32[i]; r._u32[i] = (expr); } return spr_v(r); }
-#define SPR_XC(name, expr) SPR_COLD V spr_x_##name(V a_, V b_) { const int m = spr_bad(spr_max(spr_mag(a_), spr_mag(b_))); const V f = spr_##name(a_, b_); \
+#define SPR_XC(name, expr) SPR_COLD V spr_x_##name(V a_, V b_) { const int m = spr_badc(spr_max(spr_mag(a_), spr_mag(b_))); const V f = spr_##name(a_, b_); \
     if (!m) return f; \
     const u128 a = spr_u(a_), b = spr_u(b_); u128 r = spr_u(f); \
     for (int i = 0; i < 4; i++) if (m >> i & 1) { const uint32_t x = a._u32[i], y = b._u32[i]; r._u32[i] = (expr); } return spr_v(r); }
-SPR_X2(fa, spu__fa_lane(x, y))
-SPR_X2(fs, spu__fa_lane(x, y ^ 0x80000000u))
+/* A sum of two terms more than 26 binades apart is the larger one (same signs), or the next value toward zero from it
+ * (the exact sum lies between the two, and truncation takes the lower). */
+SPR_I uint32_t spr_sum_lane(uint32_t x, uint32_t y) {
+    const uint32_t ex = (x >> 23) & 0xFFu, ey = (y >> 23) & 0xFFu;
+    if (ex > ey + 26u && ey) return x - ((x ^ y) >> 31);
+    if (ey > ex + 26u && ex) return y - ((x ^ y) >> 31);
+    return spu__fa_lane(x, y);
+}
+SPR_X2(fa, spr_sum_lane(x, y))
+SPR_X2(fs, spr_sum_lane(x, y ^ 0x80000000u))
 SPR_X2(fm, spu__fm_lane(x, y))
 SPR_X3(fma,  spu__fma_lane(x, y, z, 0, 0))
 SPR_X3(fms,  spu__fma_lane(x, y, z, 0, 0x80000000u))
@@ -163,6 +176,12 @@ SPR_XC(fcgt,  spu__sf_key(x) >  spu__sf_key(y) ? 0xFFFFFFFFu : 0u)
 SPR_XC(fceq,  spu__sf_key(x) == spu__sf_key(y) ? 0xFFFFFFFFu : 0u)
 SPR_XC(fcmgt, spu__sf_mag(x) >  spu__sf_mag(y) ? 0xFFFFFFFFu : 0u)
 SPR_XC(fcmeq, spu__sf_mag(x) == spu__sf_mag(y) ? 0xFFFFFFFFu : 0u)
+
+/* in a stretch that is computed again: each operation checked by itself, the exact form only where it is needed */
+#define SPR_R2(n) SPR_I V spr_r_##n(V a, V b) { const V r = spr_##n(a, b); return SPR_UNLIKELY(spr_bad(spr_mag(r))) ? spr_x_##n(a, b) : r; }
+#define SPR_R3(n) SPR_I V spr_r_##n(V a, V b, V c) { const V r = spr_##n(a, b, c); return SPR_UNLIKELY(spr_bad(spr_mag(r))) ? spr_x_##n(a, b, c) : r; }
+#define SPR_RC(n) SPR_I V spr_r_##n(V a, V b) { return SPR_UNLIKELY(spr_badc(spr_max(spr_mag(a), spr_mag(b)))) ? spr_x_##n(a, b) : spr_##n(a, b); }
+SPR_R2(fa) SPR_R2(fs) SPR_R2(fm) SPR_R3(fma) SPR_R3(fms) SPR_R3(fnms) SPR_RC(fcgt) SPR_RC(fceq) SPR_RC(fcmgt) SPR_RC(fcmeq)
 
 /* ---- everything else: spu_helpers.h, which does not depend on the rounding mode ---- */
 #define SPR_H1(n) SPR_I V spr_##n(V a) { return spr_v(spu_##n(spr_u(a))); }

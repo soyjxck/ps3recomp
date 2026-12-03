@@ -43,9 +43,10 @@ static void cmp(const char* name, V got, u128 want, u128 a, u128 b, u128 c)
             printf("%s lane %d: %08X %08X %08X -> %08X, want %08X\n", name, i, a._u32[i], b._u32[i], c._u32[i], g._u32[i], want._u32[i]);
     }
 }
-#define FP2(op) do { V f = spr_##op(spr_v(a), spr_v(b)); if (spr_bad(spr_mag(f))) { slow++; f = spr_x_##op(spr_v(a), spr_v(b)); } cmp(#op, spr_canon(f), spu_##op##_ref(a, b), a, b, a); } while (0)
+#define FP2(op) do { V f = spr_##op(spr_v(a), spr_v(b)); if (spr_bad(spr_mag(f))) { slow++; f = spr_x_##op(spr_v(a), spr_v(b)); } cmp(#op, spr_canon(f), spu_##op##_ref(a, b), a, b, a); cmp("r_" #op, spr_canon(spr_r_##op(spr_v(a), spr_v(b))), spu_##op##_ref(a, b), a, b, a); \
+    cmp("x_" #op, spr_canon(spr_x_##op(spr_v(a), spr_v(b))), spu_##op##_ref(a, b), a, b, a); } while (0)
 #define FP3(op) do { V f = spr_##op(spr_v(a), spr_v(b), spr_v(c)); if (spr_bad(spr_mag(f))) { slow++; f = spr_x_##op(spr_v(a), spr_v(b), spr_v(c)); } cmp(#op, spr_canon(f), spu_##op##_ref(a, b, c), a, b, c); } while (0)
-#define FC2(op) do { V f = spr_##op(spr_v(a), spr_v(b)); if (spr_bad(spr_max(spr_mag(spr_v(a)), spr_mag(spr_v(b))))) f = spr_x_##op(spr_v(a), spr_v(b)); cmp(#op, f, spu_##op##_ref(a, b), a, b, a); } while (0)
+#define FC2(op) do { V f = spr_##op(spr_v(a), spr_v(b)); if (spr_badc(spr_max(spr_mag(spr_v(a)), spr_mag(spr_v(b))))) f = spr_x_##op(spr_v(a), spr_v(b)); cmp(#op, f, spu_##op##_ref(a, b), a, b, a); } while (0)
 #define I2(op) cmp(#op, spr_##op(spr_v(a), spr_v(b)), spu_##op(a, b), a, b, a)
 #define II(op, i) cmp(#op, spr_##op(spr_v(a), i), spu_##op(a, i), a, spu_splat_u32((uint32_t)(i)), a)
 #define I1(op) cmp(#op, spr_##op(spr_v(a)), spu_##op(a), a, a, a)
