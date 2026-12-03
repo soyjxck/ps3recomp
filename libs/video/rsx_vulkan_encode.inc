@@ -476,7 +476,7 @@ static void eng_vp_sc(const EngRecord* r, int scaled, u32 tw, u32 th, VkViewport
  * to -- the copies asked for a frame, how many of them were not made (the
  * snapshot reused), came to nothing, were made in part and were made whole,
  * and the megapixels copied a frame. */
-static struct { u32 frames, asked, reused, empty, part, whole, narrow; u64 pixels; double t0; } s_snap_stat;
+static struct { u32 frames, asked, reused, empty, part, whole, narrow, swapped, same, draws, kept; u64 pixels; double t0; } s_snap_stat;
 static int eng_snap_stats_enabled(void)
 {
     static int enabled=-1;
@@ -492,9 +492,11 @@ static void eng_snap_stats_frame(void)
     s_snap_stat.frames++;
     if(now-s_snap_stat.t0<1.0) return;
     const double f=s_snap_stat.frames;
-    fprintf(stderr,"[snapshot-stats] %.1f fps; a frame: %.1f copies asked, %.1f reused, %.1f empty, %.1f in part, "
+    fprintf(stderr,"[snapshot-stats] %.1f fps; a frame: %.1f copies asked, %.1f swapped (%.1f copy draws, %.1f behind their own barriers), "
+                   "%.1f with nothing new, %.1f reused, %.1f empty, %.1f in part, "
                    "%.1f whole, %.2f MP copied; %.1f behind the source's own barrier\n",
-            f/(now-s_snap_stat.t0),s_snap_stat.asked/f,s_snap_stat.reused/f,s_snap_stat.empty/f,s_snap_stat.part/f,
+            f/(now-s_snap_stat.t0),s_snap_stat.asked/f,s_snap_stat.swapped/f,s_snap_stat.draws/f,s_snap_stat.kept/f,s_snap_stat.same/f,
+            s_snap_stat.reused/f,s_snap_stat.empty/f,s_snap_stat.part/f,
             s_snap_stat.whole/f,(double)s_snap_stat.pixels/f*1e-6,s_snap_stat.narrow/f);
     memset(&s_snap_stat,0,sizeof s_snap_stat);
     s_snap_stat.t0=now;
@@ -1058,6 +1060,8 @@ static void eng_encode_depth_resolve(const EngRecord* r)
     render_end();
 }
 
+#include "rsx_vulkan_snapshot_swap.inc"
+
 /* The targets made since the last of these, zeroed (eng_clear_new). */
 static u32 s_clear_done;
 static void eng_encode_new(u32 upto)
@@ -1087,6 +1091,7 @@ static int s_last_color_copy;
 static void eng_encode_begin(void)
 {
     s_last_color_copy = -1;
+    eng_sy_begin();
     eng_snap_channels_prepare();
     s_in_render = 0; s_pass.valid = 0;
     s_clear_done = 0;
@@ -1098,6 +1103,7 @@ static void eng_encode_range(u32 from, u32 to, u32 clear_new)
     for (u32 i = from; i < to; i++) {
         const EngRecord* r = &s_rec[i];
         eng_snap_channels_note_write(r);
+        if (s_sy_n) eng_sy_note(r, i);
         s_part_recs++;
         if (eng_split_due(s_in_render ? 2u : 1u)) eng_split();
         switch (r->kind) {
@@ -1201,6 +1207,7 @@ static void eng_encode_range(u32 from, u32 to, u32 clear_new)
             EngObj* src = eng_owner(r->depth); EngObj* dst = eng_owner(r->resolve_dst);
             if (!src || !dst) break;
             s_snap_stat.asked++;
+            if(eng_snap_swap(r)) break;
             if(eng_snap_channels_can_skip(i,src,dst)) {s_snap_skipped[i]=1;s_ch_skipped++;s_snap_stat.reused++;break;}
             VkRect2D dirty = {{0,0},{src->w < dst->w ? src->w : dst->w,src->h < dst->h ? src->h : dst->h}};
             const u64 whole_px=(u64)dirty.extent.width*dirty.extent.height;
@@ -1259,6 +1266,7 @@ static void eng_encode_range(u32 from, u32 to, u32 clear_new)
             c.extent.depth = 1;
             vkCmdCopyImage(s_cmd, src->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &c);
             eng_snap_channels_mark_copy(src,dst,1);
+            eng_sy_whole(r);
             s_last_color_copy=(int)i;
             s_bar_global = narrow ? 0 : 1;
             break; }
@@ -2146,10 +2154,12 @@ static int eng_init_device(void)
     u32 ne = 0; vkEnumerateDeviceExtensionProperties(s_phys, NULL, &ne, NULL);
     VkExtensionProperties* ep = (VkExtensionProperties*)calloc(ne ? ne : 1, sizeof *ep);
     vkEnumerateDeviceExtensionProperties(s_phys, NULL, &ne, ep);
-    const char* dext[4]; u32 ndext = 0;
+    const char* dext[6]; u32 ndext = 0;
     if (!s_headless) dext[ndext++] = VK_KHR_SWAPCHAIN_EXTENSION_NAME;
     s_has_maint5 = has_ext(ep, ne, "VK_KHR_maintenance5");
     if (s_has_maint5) dext[ndext++] = "VK_KHR_maintenance5";   /* point size 1 without the shader writing it */
+    s_has_conservative = has_ext(ep, ne, VK_EXT_CONSERVATIVE_RASTERIZATION_EXTENSION_NAME);
+    if (s_has_conservative) dext[ndext++] = VK_EXT_CONSERVATIVE_RASTERIZATION_EXTENSION_NAME;   /* eng_copy_pso */
     free(ep);
 
     VkPhysicalDeviceVulkan13Features f13 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES };
@@ -2351,10 +2361,12 @@ static void eng_shutdown(void* user)
 {
     (void)user;
     eng_encoder_stop();
+    eng_copy_psos_stop();
     s_fed_base = s_fed; s_cmd_open = 0;
     eng_late_copies(s_late_made);
     free(s_late_ring); s_late_ring = NULL; s_late_on = -1;
     if (s_dev) vkDeviceWaitIdle(s_dev);
+    eng_copy_psos_free();
     eng_views_collect();
     for (u32 i = 0; i < s_obj_count; i++) if (s_obj[i].kind) eng_obj_destroy(&s_obj[i]);
     s_obj_count = s_obj_free_count = s_retired_count = 0;
