@@ -654,6 +654,33 @@ static VkPipeline eng_pso_plane(u32 pipeline, int cls, int unscaled)
     return p->psoh[cls];
 }
 
+/* The encoder, RSX_VK_SUBMIT_EVERY records after the last time: what is
+ * recorded goes to the GPU, and the submit goes on in another command buffer.
+ * Nothing waits for it and nothing signals: the submit's own signal, when it
+ * is made, stands behind all that was handed over before it. Where a pass
+ * ends by itself, or in the middle of one that has gone on as long again. */
+static u32 s_part, s_part_recs; static int s_may_split;
+static void eng_split(void)
+{
+    render_end();
+    bar_flush();
+    vkEndCommandBuffer(s_cmd);
+    VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
+    si.commandBufferCount = 1; si.pCommandBuffers = &s_cmd;
+    const VkResult r = vkQueueSubmit(s_queue, 1, &si, VK_NULL_HANDLE);
+    if (r != VK_SUCCESS) { static int n = 0; if (n < 8 && ++n) fprintf(stderr, "[rsx engine/vulkan] early submit failed: %d\n", (int)r); }
+    s_cmd = s_cmdbuf[s_slot][++s_part];
+    VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    vkBeginCommandBuffer(s_cmd, &bi);
+    st_reset();
+    s_part_recs = 0;
+}
+static int eng_split_due(u32 times)
+{
+    return s_may_split && g_vk_submit_every > 0 && s_part + 1 < ENG_PARTS && s_part_recs >= (u32)g_vk_submit_every * times;
+}
+
 /* The pass a draw goes into, worked out from its record's targets; pso and
  * whether it has the HDR plane with it. 0: nothing to draw into. */
 typedef struct {
@@ -794,6 +821,7 @@ static void eng_encode_draw(const EngRecord* r)
     }
     if (!same || change) {
         render_end();
+        if (eng_split_due(1)) eng_split();
         for (u32 t = 0; t < nrt; t++) obj_layout(p.rto[t], VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
         if (p.plane) obj_layout(eng_obj(s_plane_obj), VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
         obj_layout(z, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
@@ -983,6 +1011,8 @@ static void eng_encode_range(u32 from, u32 to, u32 clear_new)
     for (u32 i = from; i < to; i++) {
         const EngRecord* r = &s_rec[i];
         eng_snap_channels_note_write(r);
+        s_part_recs++;
+        if (eng_split_due(s_in_render ? 2u : 1u)) eng_split();
         switch (r->kind) {
         case ENG_REC_DRAW:
             eng_encode_draw(r);
@@ -1188,7 +1218,8 @@ static void eng_cmd_begin(void)
     fence_wait(s_slot_fence[s_slot]);
     eng_poll_submits();   /* the slot's query results are read before its queries are reset */
     vkResetCommandPool(s_dev, s_pool[s_slot], 0);
-    s_cmd = s_cmdbuf[s_slot];
+    s_cmd = s_cmdbuf[s_slot][0];
+    s_part = s_part_recs = 0;
     VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     vkBeginCommandBuffer(s_cmd, &bi);
@@ -1224,15 +1255,6 @@ static volatile LONG s_enc_sleeps, s_enc_quit;
 static SRWLOCK s_enc_lock = SRWLOCK_INIT;
 static CONDITION_VARIABLE s_enc_cond = CONDITION_VARIABLE_INIT;
 
-static void eng_pause(void)
-{
-#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__)
-    __builtin_ia32_pause();
-#elif defined(__aarch64__)
-    __asm__ __volatile__("yield");
-#endif
-}
-
 static DWORD WINAPI eng_encoder_main(LPVOID arg)
 {
     (void)arg;
@@ -1242,7 +1264,9 @@ static DWORD WINAPI eng_encoder_main(LPVOID arg)
         const u32 fed = __atomic_load_n(&s_fed, __ATOMIC_ACQUIRE);
         if (done != fed) {
             const double t0 = s_stats_every ? eng_now_ms() : 0.0;
+            s_may_split = 1;
             eng_encode_range(done - s_fed_base, fed - s_fed_base, __atomic_load_n(&s_fed_new, __ATOMIC_ACQUIRE));
+            s_may_split = 0;
             if (s_stats_every) s_stats_thread += eng_now_ms() - t0;
             __atomic_store_n(&s_encoded, fed, __ATOMIC_RELEASE);
             spins = 0;
@@ -2061,8 +2085,8 @@ static int eng_init_device(void)
     for (int i = 0; i < ENG_FRAMES; i++) {
         VKCHECK(vkCreateCommandPool(s_dev, &cpi, NULL, &s_pool[i]), "command pool");
         VkCommandBufferAllocateInfo ai = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO };
-        ai.commandPool = s_pool[i]; ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY; ai.commandBufferCount = 1;
-        VKCHECK(vkAllocateCommandBuffers(s_dev, &ai, &s_cmdbuf[i]), "command buffer");
+        ai.commandPool = s_pool[i]; ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY; ai.commandBufferCount = ENG_PARTS;
+        VKCHECK(vkAllocateCommandBuffers(s_dev, &ai, s_cmdbuf[i]), "command buffer");
         VKCHECK(vkCreateQueryPool(s_dev, &qpi, NULL, &s_qpool[i]), "query pool");
         s_qbuf[i] = make_buffer((VkDeviceSize)ENG_QUERIES_PER_SLOT * 8u, VK_BUFFER_USAGE_TRANSFER_DST_BIT, HOST_MEM, &s_qmem[i]);
         if (!s_qbuf[i]) return -1;

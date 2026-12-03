@@ -145,6 +145,7 @@
 #define ENG_STAGE_CHUNK   (16u << 20)
 #define ENG_UBO_RANGE     16384u      /* both constant blocks; the stage keeps this much slack */
 #define ENG_FRAMES        4
+#define ENG_PARTS         16u         /* command buffers a submit may be handed over in (eng_split) */
 #define ENG_INFLIGHT      2
 #define ENG_QUERIES_PER_SLOT 16384u
 #define ENG_VIS_SLOTS     16384u
@@ -389,7 +390,7 @@ static VkFormat s_swap_fmt; static VkExtent2D s_swap_ext;
 static VkImageLayout s_swap_layout[8];
 static VkSemaphore s_sem_acq[ENG_FRAMES], s_sem_done[8];
 static VkSemaphore s_timeline; static u64 s_fence_value;
-static VkCommandPool s_pool[ENG_FRAMES]; static VkCommandBuffer s_cmdbuf[ENG_FRAMES]; static u64 s_slot_fence[ENG_FRAMES];
+static VkCommandPool s_pool[ENG_FRAMES]; static VkCommandBuffer s_cmdbuf[ENG_FRAMES][ENG_PARTS]; static u64 s_slot_fence[ENG_FRAMES];
 static VkCommandPool s_aux_pool; static VkCommandBuffer s_aux_cmd;
 static VkQueryPool s_qpool[ENG_FRAMES]; static VkBuffer s_qbuf[ENG_FRAMES]; static MemAlloc s_qmem[ENG_FRAMES]; static u64* s_qmap[ENG_FRAMES];
 static VkDescriptorSetLayout s_dsl; static VkPipelineLayout s_pl;
@@ -821,20 +822,61 @@ static int fence_done(u64 v)
     vkGetSemaphoreCounterValue(s_dev, s_timeline, &cur);
     return cur >= v;
 }
+/* RSX_VK_FENCE_POLL=<us>: how long a wait looks at the timeline again and
+ * again before it sleeps between looks, fifty microseconds at a time, rather
+ * than leave the wait to the driver. 0: the driver's wait alone, the default
+ * where it wakes as the GPU is done. On a console the default is 2000: a
+ * driver there has no interrupt to wait for, and the PlayStation 5's sleeps a
+ * millisecond at a time once it has looked for 1.5 ms, so what the GPU needs
+ * 2 ms for cost 2.5 or more at every query fence. */
+#ifdef PS3RECOMP_VULKAN_ENGINE_CONSOLE
+#define ENG_FENCE_POLL_US 2000
+#else
+#define ENG_FENCE_POLL_US 0
+#endif
+static void eng_pause(void)
+{
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__)
+    __builtin_ia32_pause();
+#elif defined(__aarch64__)
+    __asm__ __volatile__("yield");
+#endif
+}
+static int fence_poll(u64 v, LARGE_INTEGER q0, LARGE_INTEGER qf)
+{
+    static int us = -1;
+    if (us < 0) { const char* e = getenv("RSX_VK_FENCE_POLL"); us = e && *e ? atoi(e) : ENG_FENCE_POLL_US; }
+    if (us <= 0) return 0;
+    for (;;) {
+        if (fence_done(v)) return 1;
+        LARGE_INTEGER q; QueryPerformanceCounter(&q);
+        const double t = (double)(q.QuadPart - q0.QuadPart) * 1e6 / (double)qf.QuadPart;
+        if (t > 1e6) return 0;               /* a second: the wait that knows a lost device */
+        if (t < (double)us) { for (int k = 0; k < 16; k++) eng_pause(); continue; }
+#ifdef _WIN32
+        Sleep(0);
+#else
+        { struct timespec ts = { 0, 50000 }; nanosleep(&ts, NULL); }
+#endif
+    }
+}
+static void fence_waited(LARGE_INTEGER q0, LARGE_INTEGER qf)
+{
+    LARGE_INTEGER q1; QueryPerformanceCounter(&q1);
+    const double ms = (double)(q1.QuadPart - q0.QuadPart) * 1000.0 / (double)qf.QuadPart;
+    g_rsx_frame_gpu_wait_ms += ms;
+    s_stats_wait += ms;
+}
 static void fence_wait(u64 v)
 {
     if (fence_done(v)) return;
-    LARGE_INTEGER qf, q0, q1; QueryPerformanceFrequency(&qf); QueryPerformanceCounter(&q0);
+    LARGE_INTEGER qf, q0; QueryPerformanceFrequency(&qf); QueryPerformanceCounter(&q0);
+    if (fence_poll(v, q0, qf)) { fence_waited(q0, qf); return; }
     VkSemaphoreWaitInfo wi = { VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO };
     wi.semaphoreCount = 1; wi.pSemaphores = &s_timeline; wi.pValues = &v;
     for (int tries = 0; tries < 5; tries++) {
         const VkResult r = vkWaitSemaphores(s_dev, &wi, 2000000000ull);
-        if (r == VK_SUCCESS) {
-            QueryPerformanceCounter(&q1);
-            g_rsx_frame_gpu_wait_ms += (double)(q1.QuadPart - q0.QuadPart) * 1000.0 / (double)qf.QuadPart;
-            s_stats_wait += (double)(q1.QuadPart - q0.QuadPart) * 1000.0 / (double)qf.QuadPart;
-            return;
-        }
+        if (r == VK_SUCCESS) { fence_waited(q0, qf); return; }
         fprintf(stderr, "[rsx engine/vulkan] submit %llu stuck %ds (result %d)\n", (unsigned long long)v, 2 * (tries + 1), (int)r);
         if (r == VK_ERROR_DEVICE_LOST) { s_ready = 0; return; }
     }
@@ -2115,22 +2157,26 @@ static void eng_query_report(void* user, u32 query, u32 report_index)
 /* RSX_VK_SUBMIT_EVERY=<n> (default 0, off): hand the GPU what is recorded
  * every n records, so it runs the frame while the walker records the rest --
  * the D3D12 engine's eng_submit_early (RSX_SUBMIT_EVERY, on at 256 there: 95
- * -> 109 fps in Drakengard 3's heaviest parts). Off here: on a Steam Deck
- * (RADV, a GPU about half busy) 256 measured -0.04 +/- 2.20 fps over 24
- * pairs in the chapter 1 battle, with twice the frames over 25 ms. Made where
- * a draw begins, before anything of it is staged: a submit closes the stage
- * chain, and the vertex constants' reuse (eng_reuse_vs_constants) sees the
- * new submit and stages them again. Its own setting, apart from D3D12's, so
- * neither engine's default moves the other's; main.cpp's DOD3_AB=earlysubmit
- * switches it in a run on Linux. */
+ * -> 109 fps in Drakengard 3's heaviest parts). The encoder does it
+ * (eng_split): the walker has no part in it. Without the encoder (MSAA, HDR,
+ * RSX_VK_ENCODER=0) the walker makes the submit itself, where a draw begins,
+ * before anything of it is staged: a submit closes the stage chain, and the
+ * vertex constants' reuse (eng_reuse_vs_constants) sees the new submit and
+ * stages them again. Off here: on a Steam Deck (RADV, a GPU about half busy)
+ * the walker's submits at 256 measured -0.04 +/- 2.20 fps over 24 pairs in
+ * the chapter 1 battle, with twice the frames over 25 ms; the encoder's have
+ * not been measured there. Its own setting, apart from D3D12's, so neither
+ * engine's default moves the other's; main.cpp's DOD3_AB=earlysubmit switches
+ * it in a run on Linux. */
 int g_vk_submit_every = -1;
+static int eng_encoder_usable(void);   /* rsx_vulkan_encode.inc */
 static void eng_submit_early(void)
 {
     if (g_vk_submit_every < 0) {
         const char* e = getenv("RSX_VK_SUBMIT_EVERY");
         g_vk_submit_every = e ? atoi(e) : 0;
     }
-    if (g_vk_submit_every <= 0 || s_rec_count < (u32)g_vk_submit_every) return;
+    if (g_vk_submit_every <= 0 || s_rec_count < (u32)g_vk_submit_every || eng_encoder_usable()) return;
     eng_submit(0, 0);
 }
 
