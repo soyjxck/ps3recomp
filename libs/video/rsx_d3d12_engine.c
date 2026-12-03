@@ -775,8 +775,9 @@ static ID3D12Resource* make_texture(DXGI_FORMAT fmt, u32 w, u32 h, u32 mips, u32
  * RSX_GPU_HEAP=0, as before; RSX_VB_HEAP=upload|gpu|copy sets it by hand.
  *
  * What a submit stages (constants, other vertices) stays in the PC's memory.
- * RSX_STAGE_HEAP=gpu puts it in the card's: 0.1 to 0.2 ms less of the GPU's
- * frame, and 0.3 to 1 ms more of the walker's, which writes it. */
+ * RSX_STAGE_HEAP=gpu puts it in the card's: 0.1 to 0.5 ms less of the GPU's
+ * frame, 0 to 0.3 ms more of the walker's, which writes it, and the frame as
+ * a whole about the same. */
 enum { VB_HOST, VB_GPU, VB_COPY };
 #define ENG_HEAP_GPU_UPLOAD ((D3D12_HEAP_TYPE)5)   /* D3D12_HEAP_TYPE_GPU_UPLOAD, not in older headers */
 static int s_vb_where = VB_HOST, s_stage_gpu;
