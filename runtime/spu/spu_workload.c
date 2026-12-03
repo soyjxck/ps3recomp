@@ -23,6 +23,7 @@
 #include <string.h>
 #include "ps3emu/log_first.h"
 #include "ps3emu/ps3_env_once.h"   /* ps3_env_once: each switch looked up once */
+#include "ps3emu/ps3_ftrace.h"     /* PS3_FTRACE timeline */
 
 /* Environment switches are read where they are used, some of them per call:
  * answer from the pointer-keyed cache (ps3emu/env_cache.h). */
@@ -489,7 +490,7 @@ typedef struct {
     uint32_t            taskset_ea;   /* captured race-free at dispatch (globals get clobbered) */
     uint32_t            taskid;
     long                ticket;       /* creation-order turn in a serial taskset, -1 = none */
-    uint64_t            t_submit;     /* SPU_TASK_STATS: when CreateTask handed it over */
+    uint64_t            t_submit;     /* SPU_TASK_STATS, PS3_FTRACE: when CreateTask handed it over */
 } spu_async_job;
 
 /* ---- Single-SPU tasksets: tasks run one at a time, in creation order ------
@@ -1031,9 +1032,25 @@ static void spu_task_ls_put(uint8_t* ls)
     }
 }
 
+/* PS3_FTRACE: this host thread's number in the timeline. */
+#ifdef _WIN32
+static __declspec(thread) uint32_t t_spu_ft_no;
+#else
+static _Thread_local uint32_t t_spu_ft_no;
+#endif
+uint32_t spu_ft_thread(void)
+{
+    static volatile LONG next;
+    if (!t_spu_ft_no) t_spu_ft_no = (uint32_t)InterlockedIncrement(&next);
+    return t_spu_ft_no;
+}
+
 static void spu_async_run(spu_async_job* j)
 {
     const uint64_t t_begin = j->t_submit ? spu_wl_now_ns() : 0;
+    uint64_t t_ran = 0;                                   /* PS3_FTRACE: the run's end */
+    const uint32_t ft_img = (uint32_t)j->image_id;
+    const uint32_t ft_task = (j->taskset_ea & 0xFFFFu) << 16 | (j->taskid & 0xFFFFu);
     spu_taskset_mark(j->taskset_ea, j->taskid, 1);
     /* Persistent per-taskset LS: acquire (+serialize) the taskset's LS, or fall
      * back to a fresh per-dispatch LS when disabled / no taskset. */
@@ -1334,8 +1351,19 @@ static void spu_async_run(spu_async_job* j)
                        : spu_run_lifted_job_abi(j->fn, ls, j->args_ea, j->image_id,
                                                 1, j->have_r3 ? j->r3 : 0, 0);
             g_spu_job_ls_discard = 0;
-            if (j->t_submit) spu_task_stats_add(j->image_id, j->taskset_ea, j->t_submit, t_begin, t_loaded, t_turn,
-                                                t_entry, spu_wl_now_ns());
+            if (j->t_submit) {
+                t_ran = spu_wl_now_ns();
+                if (spu_task_stats_on())
+                    spu_task_stats_add(j->image_id, j->taskset_ea, j->t_submit, t_begin, t_loaded, t_turn,
+                                       t_entry, t_ran);
+                if (PS3_FT_ON()) {
+                    const uint32_t me = spu_ft_thread();
+                    ps3_ft_span(PS3_FT_TASK_PICKUP, me, ft_img, ft_task, j->t_submit, t_begin);
+                    ps3_ft_span(PS3_FT_TASK_LOAD, me, ft_img, ft_task, t_begin, t_turn);
+                    ps3_ft_span(PS3_FT_TASK_TURN, me, ft_img, ft_task, t_turn, t_entry);
+                    ps3_ft_span(PS3_FT_TASK_RUN, me, ft_img, ft_task, t_entry, t_ran);
+                }
+            }
             /* YDKJ_CRI_RESUME: a real SPURS task is PERSISTENT -- on yield (num=0)
              * the kernel re-enters it when work is signaled. Our HLE runs it once,
              * so it polls the (concurrently PPU-updated) eaContext, finds no work,
@@ -1397,6 +1425,8 @@ static void spu_async_run(spu_async_job* j)
          * per-dispatch LS is freed. */
         if (!ts_slot) spu_task_ls_put(ls);
     }
+    if (t_ran && PS3_FT_ON())
+        ps3_ft_span(PS3_FT_TASK_AFTER, spu_ft_thread(), ft_img, ft_task, t_ran, spu_wl_now_ns());
     if (ts_slot) {
 #ifdef _WIN32
         ReleaseSRWLockExclusive(&ts_slot->lock);
@@ -2229,6 +2259,7 @@ int spu_taskset_wait_signal(uint32_t taskset_ea, uint32_t taskId)
         }
     }
     unsigned secs = 0;
+    const uint64_t ft_t0 = PS3_FT_ON() ? ps3_ft_now() : 0;
     /* LBP_WS_DRAIN=<secs>: EXPERIMENT (general work-drained approximation).
      * A task ENTERING WAIT_SIGNAL has drained the work dispatched to it. In our
      * one-shot SPU model the producer task ran to completion already, so the
@@ -2281,6 +2312,7 @@ int spu_taskset_wait_signal(uint32_t taskset_ea, uint32_t taskId)
         fprintf(stderr, "[spu_workload] task %u (taskset 0x%08X) WS_DRAIN resume "
                 "after %us (no signal)\n", taskId, taskset_ea, secs); fflush(stderr); }
     spu_serial_acquire();       /* resume: re-take the serial lock */
+    if (ft_t0) ps3_ft_span(PS3_FT_TASK_WAIT, spu_ft_thread(), taskset_ea, taskId, ft_t0, ps3_ft_now());
     { extern unsigned long long ps3_ms_now(void);
       s_wait_exit_ms = ps3_ms_now(); }   /* stamp for the next entry's ran= */
     return 0;
@@ -2354,7 +2386,7 @@ int spu_workload_dispatch_task(const uint8_t* image, uint32_t image_size,
      * marked by the scan (s_ts_held makes this a no-op there). */
     spu_taskset_mark(j->taskset_ea, j->taskid, 1);
     j->ticket = serial_ts_take_ticket(taskset_ea);   /* on the creating thread: creation order */
-    j->t_submit = spu_task_stats_on() ? spu_wl_now_ns() : 0;
+    j->t_submit = spu_task_stats_on() || PS3_FT_ON() ? spu_wl_now_ns() : 0;
     /* Capture the SPURS task r3 NOW (PPU thread, synchronous) from the game's
      * descriptor at eaContext+0x10 = {0x40-marker handle, workload EAs}; the
      * async SPU thread reading it later would race the PPU stack. word1 is

@@ -632,6 +632,18 @@ volatile unsigned g_spu_putllc_sync_hit = 0;
  * completion. Chosen above the context/descriptor we park near the top of LS. */
 #define SPU_JOB_RETURN_LS   0x3FF00u
 
+/* After an atomic op committed a line and let go of the lock-line lock. */
+static void spu_line_committed(spu_context* ctx, uint32_t line)
+{
+    if (PS3_FT_ON()) {
+        const uint64_t t = ps3_ft_now();
+        ps3_ft_span(PS3_FT_SPU_COMMIT, (uint32_t)((uintptr_t)ctx >> 8), line, (uint32_t)ctx->image_id, t, t);
+    }
+    spu_taskset_line_committed(line);
+    if (g_spu_line_commit_hook)  g_spu_line_commit_hook(line);
+    if (g_spu_line_commit_hook2) g_spu_line_commit_hook2(line);
+}
+
 /* Returns 1 if `cmd` is an atomic line op and was handled here, else 0. */
 static int spu_mfc_atomic(spu_context* ctx, uint32_t cmd)
 {
@@ -1040,11 +1052,7 @@ static int spu_mfc_atomic(spu_context* ctx, uint32_t cmd)
         ctx->resv_valid = 0;                           /* reservation consumed */
         spu_coh_live_end(ctx);
         spu_lockline_unlock();
-        if (ctx->atomic_stat == 0) {
-            spu_taskset_line_committed(ea & ~127u);
-            if (g_spu_line_commit_hook)  g_spu_line_commit_hook(ea & ~127u);
-            if (g_spu_line_commit_hook2) g_spu_line_commit_hook2(ea & ~127u);
-        }
+        if (ctx->atomic_stat == 0) spu_line_committed(ctx, ea & ~127u);
         return 1;
 
     case MFC_PUTLLUC_CMD:
@@ -1062,9 +1070,7 @@ static int spu_mfc_atomic(spu_context* ctx, uint32_t cmd)
         ctx->resv_valid = 0; ctx->atomic_stat = 2;   /* PUTLLUC complete */
         spu_coh_live_end(ctx);
         spu_lockline_unlock();
-        spu_taskset_line_committed(ea & ~127u);
-        if (g_spu_line_commit_hook)  g_spu_line_commit_hook(ea & ~127u);
-        if (g_spu_line_commit_hook2) g_spu_line_commit_hook2(ea & ~127u);
+        spu_line_committed(ctx, ea & ~127u);
         return 1;
 
     default:

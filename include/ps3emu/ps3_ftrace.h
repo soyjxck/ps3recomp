@@ -58,6 +58,17 @@ enum ps3_ft_kind {
                               * complete; who = render passes, a = depth resolves | colour copies << 16,
                               * b = 1 present / 0 flush */
     PS3_FT_HLE         = 15, /* who = PPU tid, a = NID, b = guest lr: an HLE import call */
+    /* A SPURS task's life, for the chain PPU -> task -> task -> PPU. These and
+     * the next two are kept whatever their length: they are the links. */
+    PS3_FT_TASK_PICKUP = 16, /* CreateTask's hand-over until a host thread has it; who = host
+                              * thread's number, a = image, b = taskset's low 16 bits << 16 | task */
+    PS3_FT_TASK_LOAD   = 17, /* local store, program and task context made ready; same fields */
+    PS3_FT_TASK_TURN   = 18, /* waited its turn (start order, maxContention); same fields */
+    PS3_FT_TASK_RUN    = 19, /* the task's code; same fields */
+    PS3_FT_TASK_AFTER  = 20, /* after the run until the host thread is idle again; same fields */
+    PS3_FT_TASK_WAIT   = 21, /* WAIT_SIGNAL; who = host thread, a = taskset, b = task */
+    PS3_FT_SPU_COMMIT  = 22, /* instant: a PUTLLC/PUTLLUC committed; who = its context's address >> 8,
+                              * a = line, b = image */
 };
 
 /* selectany (a COMDAT "any": one definition kept, every object sees the same
