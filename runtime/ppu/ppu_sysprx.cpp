@@ -12,6 +12,7 @@
  */
 #define PPU_NO_INLINE_LOADS   /* declares its own out-of-line vm_read* below */
 #include "ppu_recomp.h"     /* ppu_context */
+#include "ppu_vm_fast.h"    /* the lock words, read and written inline in the fast forms */
 #include "ps3emu/nid.h"     /* ps3_compute_nid */
 #include <stdint.h>
 #include <stdio.h>
@@ -430,21 +431,30 @@ static int sys_lwmutex_lock_fast(ppu_context* ctx)
     struct LwmSlot* sl = lwm_slot(lwm);
     if (!sl || lwm_trace()) return 0;
     const uint32_t self = LWM_SELF(ctx);
-    if (vm_read32(lwm + LWM_OWNER) == self && vm_read32(lwm + LWM_RECUR) > 0)
-        vm_write32(lwm + LWM_RECUR, vm_read32(lwm + LWM_RECUR) + 1);
+    if (vm_fast_read32(lwm + LWM_OWNER) == self && vm_fast_read32(lwm + LWM_RECUR) > 0)
+        vm_fast_write32(lwm + LWM_RECUR, vm_fast_read32(lwm + LWM_RECUR) + 1);
     else if (lwm_try(sl)) {
-        vm_write32(lwm + LWM_OWNER, self);
-        vm_write32(lwm + LWM_RECUR, 1);
+        vm_fast_write32(lwm + LWM_OWNER, self);
+        vm_fast_write32(lwm + LWM_RECUR, 1);
     } else
         return 0;
     ctx->gpr[3] = 0;
     return 1;
 }
-static void sys_lwmutex_unlock(ppu_context* ctx);
+/* As sys_lwmutex_unlock below, with nothing but the work. */
 static int sys_lwmutex_unlock_fast(ppu_context* ctx)
 {
     if (lwm_trace()) return 0;
-    sys_lwmutex_unlock(ctx);
+    const uint32_t lwm = (uint32_t)ctx->gpr[3];
+    const uint32_t rc = vm_fast_read32(lwm + LWM_RECUR);
+    if (rc > 1) {
+        vm_fast_write32(lwm + LWM_RECUR, rc - 1);
+    } else {
+        vm_fast_write32(lwm + LWM_RECUR, 0);
+        vm_fast_write32(lwm + LWM_OWNER, 0);
+        if (struct LwmSlot* sl = lwm_slot(lwm)) lwm_release(sl);
+    }
+    ctx->gpr[3] = 0;
     return 1;
 }
 static void sys_lwmutex_trylock(ppu_context* ctx)
