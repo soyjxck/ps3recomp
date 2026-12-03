@@ -406,6 +406,8 @@ static ID3D12Resource* s_offscreen;              /* headless present target */
 static ID3D12Fence* s_fence; static HANDLE s_fence_event; static u64 s_fence_value;
 static ID3D12CommandAllocator* s_alloc[ENG_FRAMES]; static u64 s_alloc_fence[ENG_FRAMES];
 static ID3D12GraphicsCommandList* s_list; static int s_list_open; static u32 s_slot;
+static ID3D12CommandAllocator* s_calloc[ENG_FRAMES]; static u64 s_calloc_fence[ENG_FRAMES];   /* eng_copy_list */
+static ID3D12GraphicsCommandList* s_clist;
 static ID3D12DescriptorHeap* s_srv_cpu;          /* ENG_MAX_OBJECTS + 1 */
 static ID3D12DescriptorHeap* s_rtv_cpu;
 static ID3D12DescriptorHeap* s_dsv_cpu;
@@ -487,10 +489,13 @@ static u32 s_submit_seq;
  * Without the encoder thread there is one batch, both. See "the encoder
  * thread". */
 #define ENG_BATCHES 4
+#define ENG_MAX_COPIES 4096
 typedef struct {
     EngRecord* rec;                    /* [ENG_MAX_RECORDS] */
     int chain[ENG_STAGE_POOL];         /* the stage chunks, */
     volatile LONG chain_n;             /* and how many */
+    struct { u32 page, off, from, bytes; } copy[ENG_MAX_COPIES];   /* stage -> vertex page, before the list */
+    volatile LONG copy_n;
     u64 fence;                         /* what the submit signals; known from the start */
     u32 seq;                           /* s_submit_seq while it was recorded */
     int wait;                          /* the walker waits for it (RSX_GPU_TIME) */
@@ -754,6 +759,56 @@ static ID3D12Resource* make_texture(DXGI_FORMAT fmt, u32 w, u32 h, u32 mips, u32
         return NULL;
     }
     return r;
+}
+
+/* ---- where the GPU reads from ------------------------------------------------
+ *
+ * The vertex buffers the engine keeps across frames and everything a submit
+ * stages (constants, other vertices) used to be in UPLOAD heaps, which are
+ * the PC's memory: the card read every draw's vertices over PCIe, 10 to
+ * 40 MB a frame, and its pipeline stood still for them -- in a heavy scene of
+ * Drakengard 3 six sevenths of the GPU's frame, whatever the resolution, and
+ * most of what the walker waited for at the query fence. Now they are in the
+ * card's own memory: written there directly where the device has GPU upload
+ * heaps (resizable BAR and a runtime that knows them), else, for the vertex
+ * buffers, copied there once, by a list executed before the batch's own
+ * (eng_copy_list). On a device that shares the PC's memory, and with
+ * RSX_GPU_HEAP=0, as before. RSX_VB_HEAP=upload|gpu|copy and
+ * RSX_STAGE_HEAP=upload|gpu set the two by hand. */
+enum { VB_HOST, VB_GPU, VB_COPY };
+#define ENG_HEAP_GPU_UPLOAD ((D3D12_HEAP_TYPE)5)   /* D3D12_HEAP_TYPE_GPU_UPLOAD, not in older headers */
+static int s_vb_where = VB_HOST, s_stage_gpu;
+
+static void eng_where_init(void)
+{
+    struct { BOOL depth_bias, gpu_upload; } o16 = {0};   /* D3D12_FEATURE_D3D12_OPTIONS16 */
+    D3D12_FEATURE_DATA_ARCHITECTURE arch = {0};
+    const int up = SUCCEEDED(CALL(s_dev, CheckFeatureSupport, (D3D12_FEATURE)45, &o16, sizeof o16)) && o16.gpu_upload;
+    const int uma = SUCCEEDED(CALL(s_dev, CheckFeatureSupport, D3D12_FEATURE_ARCHITECTURE, &arch, sizeof arch)) && arch.UMA;
+    const char* e = getenv("RSX_GPU_HEAP");
+    const int on = !(e && *e == '0') && !uma;
+    s_vb_where = !on ? VB_HOST : up ? VB_GPU : VB_COPY;
+    s_stage_gpu = on && up;
+    e = getenv("RSX_VB_HEAP");
+    if (e && *e) s_vb_where = *e == 'g' && up ? VB_GPU : *e == 'c' ? VB_COPY : *e == 'u' ? VB_HOST : s_vb_where;
+    e = getenv("RSX_STAGE_HEAP");
+    if (e && *e) s_stage_gpu = *e == 'g' && up;
+    fprintf(stderr, "[rsx engine/d3d12] GPU upload heaps %s%s: vertex buffers %s, staging %s\n", up ? "yes" : "no",
+            uma ? ", shared memory" : "", s_vb_where == VB_GPU ? "in the card's memory" : s_vb_where == VB_COPY ? "copied to the card's memory"
+            : "in the PC's memory", s_stage_gpu ? "in the card's memory" : "in the PC's memory");
+}
+/* A buffer the CPU writes and the GPU reads; *gpu: in the card's memory, and
+ * cleared if it could not be. */
+static ID3D12Resource* make_write_buffer(u64 bytes, int* gpu)
+{
+    if (*gpu) {
+        ID3D12Resource* r = make_buffer(ENG_HEAP_GPU_UPLOAD, bytes, D3D12_RESOURCE_STATE_COMMON);
+        if (r) return r;
+        static int n = 0;
+        if (n < 4 && ++n) fprintf(stderr, "[rsx engine/d3d12] no GPU upload heap of %llu bytes: the PC's memory instead\n", (unsigned long long)bytes);
+        *gpu = 0;
+    }
+    return make_buffer(D3D12_HEAP_TYPE_UPLOAD, bytes, D3D12_RESOURCE_STATE_GENERIC_READ);
 }
 
 /* ---- memory blocks ----------------------------------------------------------
@@ -1124,7 +1179,8 @@ static int eng_stage_pick(u32 need)
     u32 cap = ENG_STAGE_CHUNK;
     while (cap < need) cap *= 2u;
     EngStage* s = &s_stage[empty];
-    s->res = make_buffer(D3D12_HEAP_TYPE_UPLOAD, cap, D3D12_RESOURCE_STATE_GENERIC_READ);
+    int gpu = s_stage_gpu && cap <= ENG_STAGE_CHUNK;   /* (a level load's large ones are no draw's) */
+    s->res = make_write_buffer(cap, &gpu);
     if (!s->res) return -1;
     D3D12_RANGE nr = {0, 0};
     if (FAILED(CALL(s->res, Map, 0, &nr, (void**)&s->mapped))) { RELEASE(s->res); return -1; }
@@ -1278,10 +1334,15 @@ static u32 vb_page_take(u32 size, u32* off)
     }
     if (empty < 0) return 0;
     VbPage* pg = &s_vpage[empty];
-    pg->res = make_buffer(D3D12_HEAP_TYPE_UPLOAD, VB_PAGE_BYTES, D3D12_RESOURCE_STATE_GENERIC_READ);
-    if (!pg->res) return 0;
-    D3D12_RANGE nr = {0, 0};
-    if (FAILED(CALL(pg->res, Map, 0, &nr, (void**)&pg->mapped))) { RELEASE(pg->res); return 0; }
+    pg->mapped = NULL;
+    if (s_vb_where == VB_COPY) pg->res = make_buffer(D3D12_HEAP_TYPE_DEFAULT, VB_PAGE_BYTES, D3D12_RESOURCE_STATE_COMMON);
+    if (!pg->res) {
+        int gpu = s_vb_where == VB_GPU;
+        pg->res = make_write_buffer(VB_PAGE_BYTES, &gpu);
+        if (!pg->res) return 0;
+        D3D12_RANGE nr = {0, 0};
+        if (FAILED(CALL(pg->res, Map, 0, &nr, (void**)&pg->mapped))) { RELEASE(pg->res); return 0; }
+    }
     pg->va = CALL0(pg->res, GetGPUVirtualAddress);
     mem_fresh(&pg->m, VB_PAGE_BYTES);
     if (!mem_take(&pg->m, size, 256, &o)) return 0;
@@ -1297,10 +1358,26 @@ static void vb_page_done(u32 page, u32 off, u32 size)
     if (pg->m.live) return;
     for (u32 i = 0; i < VB_PAGES; i++)
         if (&s_vpage[i] != pg && s_vpage[i].res && !s_vpage[i].m.live) {
-            CALL(pg->res, Unmap, 0, NULL); RELEASE(pg->res);
+            if (pg->mapped) CALL(pg->res, Unmap, 0, NULL);
+            RELEASE(pg->res);
             pg->mapped = NULL; pg->m.nfr = 0;
             break;
         }
+}
+
+/* Data for a page the CPU does not write: staged, and copied there before
+ * the batch's draws. A new range is named by no draw yet submitted, so one
+ * copy before the list is in time for all of the batch's. */
+static int eng_page_copy(u32 page, u32 off, const void* data, u32 bytes)
+{
+    u32 from;
+    if (s_wb->copy_n >= ENG_MAX_COPIES || !eng_stage_copy(data, bytes, &from)) return 0;
+    /* (the stage may have submitted: the batch is asked after it) */
+    const LONG n = s_wb->copy_n;
+    if (n >= ENG_MAX_COPIES) return 0;
+    s_wb->copy[n].page = page; s_wb->copy[n].off = off; s_wb->copy[n].from = from; s_wb->copy[n].bytes = bytes;
+    WriteRelease(&s_wb->copy_n, n + 1);
+    return 1;
 }
 
 static u32 eng_buffer_wrap(void* user, void* data, u32 bytes)
@@ -1315,9 +1392,12 @@ static u32 eng_buffer_wrap(void* user, void* data, u32 bytes)
      * upload-heap memory and, ownership being ours, freed here. */
     const u32 size = (bytes + 4095u) & ~4095u;
     u32 off = 0;
-    const u32 page = g_eng_vb_pages && size <= VB_PAGE_BYTES / 2 ? vb_page_take(size, &off) : 0;
+    u32 page = g_eng_vb_pages && size <= VB_PAGE_BYTES / 2 ? vb_page_take(size, &off) : 0;
     if (page) {
-        memcpy(s_vpage[page - 1].mapped + off, data, bytes);
+        if (s_vpage[page - 1].mapped) memcpy(s_vpage[page - 1].mapped + off, data, bytes);
+        else if (!eng_page_copy(page, off, data, bytes)) { vb_page_done(page, off, size); page = 0; off = 0; }
+    }
+    if (page) {
         _aligned_free(data);
         s_stat_buf++;
         if (s_buf_free_count) s_buf_free_count--; else s_buf_count++;
@@ -2357,6 +2437,7 @@ static int eng_init_device(u32 width, u32 height)
                 s_copy_relaxed ? "yes" : "no", s_copy_strict_test ? " (held to the strict rule: RSX_D3D12_STRICT_COPY)" : "",
                 s_stage_align);
     }
+    eng_where_init();
     D3D12_COMMAND_QUEUE_DESC qd = {0}; qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
     if (FAILED(CALL(s_dev, CreateCommandQueue, &qd, &IID_ID3D12CommandQueue, (void**)&s_queue))) { RELEASE(factory); return -1; }
 
@@ -2610,14 +2691,15 @@ static void eng_shutdown(void* user)
     for (u32 i = 0; i < s_buf_count; i++) { if (s_buf_page[i]) s_buf[i] = NULL; else RELEASE(s_buf[i]); }
     memset(s_buf_page, 0, sizeof s_buf_page);
     for (u32 i = 0; i < VB_PAGES; i++) {
-        if (s_vpage[i].res) { CALL(s_vpage[i].res, Unmap, 0, NULL); RELEASE(s_vpage[i].res); }
+        if (s_vpage[i].mapped) CALL(s_vpage[i].res, Unmap, 0, NULL);
+        RELEASE(s_vpage[i].res);
         free(s_vpage[i].m.fr); memset(&s_vpage[i], 0, sizeof s_vpage[i]);
     }
     for (u32 i = 0; i < s_buf_pool_n; i++) RELEASE(s_buf_pool[i].res);
     s_buf_pool_n = 0; s_buf_pool_bytes = 0;
     s_buf_count = s_buf_free_count = s_buf_ret_n = 0; memset(s_buf_retired, 0, sizeof s_buf_retired);
     for (int i = 0; i < ENG_STAGE_POOL; i++) eng_stage_free(&s_stage[i]);
-    for (int i = 0; i < ENG_BATCHES; i++) s_batch[i].chain_n = 0;
+    for (int i = 0; i < ENG_BATCHES; i++) s_batch[i].chain_n = s_batch[i].copy_n = 0;
     for (int i = 0; i < ENG_MAX_SUBMITS; i++) { free(s_sub[i].q_vis); free(s_sub[i].reports); memset(&s_sub[i], 0, sizeof s_sub[i]); }
     s_vs_cb_seq = ~0u; s_vis_npending = 0; s_fallback_n = 0;
     for (u32 i = 0; i < s_snap_pool_n; i++) RELEASE(s_snap_pool[i].res);
@@ -5710,6 +5792,7 @@ enum { ENG_SY_MAX = 8, ENG_SY_DRAWS = 16 };
 static struct {
     int begun;        /* its list is open */
     u32 at;           /* records encoded */
+    u32 copied;       /* and copies made */
     u64 pass_key;
     /* Per target with a snapshot: whether the snapshot was brought up to date
      * earlier in this submit, and the draws into the target since. */
@@ -5722,7 +5805,7 @@ static void eng_encode_begin(void)
     s_slot = s_eb->seq % ENG_FRAMES;
     fence_wait(s_alloc_fence[s_slot]);
     eng_list_begin();
-    s_enc.begun = 1; s_enc.at = 0; s_enc.nsy = 0; s_enc.pass_key = ~0ull;
+    s_enc.begun = 1; s_enc.at = 0; s_enc.copied = 0; s_enc.nsy = 0; s_enc.pass_key = ~0ull;
 }
 
 /* The batch's records up to `to`. */
@@ -5942,6 +6025,47 @@ static void eng_encode_end(void)
 
 /* ---- submit ---------------------------------------------------------------- */
 
+/* The batch's copies into the vertex pages, those not made yet, as a list of
+ * their own to execute before the open one; NULL if there are none. Pages are
+ * buffers: they decay to the common state after every execute, so the first
+ * copy needs no barrier and the list ends with the one to what draws read. */
+static ID3D12GraphicsCommandList* eng_copy_list(void)
+{
+    const u32 n = (u32)ReadAcquire(&s_eb->copy_n);
+    if (s_enc.copied >= n) return NULL;
+    /* (a second one in this slot: after a flush, which waited) */
+    fence_wait(s_calloc_fence[s_slot]);
+    if (!s_calloc[s_slot] &&
+        FAILED(CALL(s_dev, CreateCommandAllocator, D3D12_COMMAND_LIST_TYPE_DIRECT, &IID_ID3D12CommandAllocator, (void**)&s_calloc[s_slot])))
+        return NULL;
+    CALL0(s_calloc[s_slot], Reset);
+    if (!s_clist) {
+        if (FAILED(CALL(s_dev, CreateCommandList, 0, D3D12_COMMAND_LIST_TYPE_DIRECT, s_calloc[s_slot], NULL,
+                        &IID_ID3D12GraphicsCommandList, (void**)&s_clist))) { s_clist = NULL; return NULL; }
+    } else CALL(s_clist, Reset, s_calloc[s_slot], NULL);
+    u64 touched = 0;
+    for (; s_enc.copied < n; s_enc.copied++) {
+        const u32 k = s_enc.copied, pg = s_eb->copy[k].page - 1;
+        const EngStage* st = eng_stage_at(s_eb->copy[k].from);
+        if (!st || !s_vpage[pg].res) continue;
+        CALL(s_clist, CopyBufferRegion, s_vpage[pg].res, s_eb->copy[k].off, st->res, s_eb->copy[k].from - st->base, s_eb->copy[k].bytes);
+        touched |= (u64)1 << pg;
+    }
+    D3D12_RESOURCE_BARRIER bar[VB_PAGES]; u32 nb = 0;
+    for (u32 pg = 0; pg < VB_PAGES; pg++) {
+        if (!((touched >> pg) & 1u)) continue;
+        memset(&bar[nb], 0, sizeof bar[nb]);
+        bar[nb].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        bar[nb].Transition.pResource = s_vpage[pg].res;
+        bar[nb].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        bar[nb].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+        bar[nb].Transition.StateAfter = D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER | D3D12_RESOURCE_STATE_INDEX_BUFFER;
+        nb++;
+    }
+    if (nb) CALL(s_clist, ResourceBarrier, nb, bar);
+    return SUCCEEDED(CALL0(s_clist, Close)) ? s_clist : NULL;
+}
+
 /* Close and execute the open list; signal the batch's fence (0: the list
  * goes on in another, and it is a value between). Rings and queries of the
  * list are the caller's to account for. */
@@ -5962,20 +6086,23 @@ static u64 eng_submit_list(u64 batch_fence)
     if (SUCCEEDED(hr) && s_list_bad_copy && s_copy_strict_test) hr = E_INVALIDARG;   /* as a runtime without the relaxation fails it */
     s_list_bad_copy = 0;
     s_list_open = 0;
+    int copies = 0;
     if (FAILED(hr)) {
         fprintf(stderr, "[rsx engine/d3d12] command list Close failed: 0x%08lX (removed 0x%08lX)\n",
                 (long)hr, (long)CALL0(s_dev, GetDeviceRemovedReason));
         s_ready = 0;
     } else {
-        ID3D12CommandList* lists[1] = { (ID3D12CommandList*)s_list };
+        ID3D12CommandList* lists[2] = { (ID3D12CommandList*)eng_copy_list(), (ID3D12CommandList*)s_list };
+        copies = lists[0] != NULL;
         if (s_tsheap) QueryPerformanceCounter(&s_ts_slot[s_slot].cpu_exec);
-        CALL(s_queue, ExecuteCommandLists, 1, lists);
+        CALL(s_queue, ExecuteCommandLists, copies ? 2u : 1u, copies ? lists : lists + 1);
     }
     u64 f = batch_fence;
     if (f) { CALL(s_queue, Signal, s_fence, f); s_fence_exec = f; s_fence_sub = 0; }
     else f = fence_signal();
     if (FAILED(hr)) return f;
     s_alloc_fence[s_slot] = f;
+    if (copies) s_calloc_fence[s_slot] = f;
     if (s_tsheap) { s_ts_slot[s_slot].fence = f; s_ts_slot[s_slot].kind = s_submit_kind; }
     return f;
 }
@@ -6182,7 +6309,7 @@ static void eng_batch_open(void)
         s_enc_on = want && eng_enc_start();
         if (s_enc_on != want) g_rsx_encode_thread = 0;
         s_wbi = 0; s_ebi = 0; s_eb = &s_batch[0];
-        for (u32 i = 0; i < ENG_BATCHES; i++) { s_batch[i].pub = s_batch[i].closed = 0; s_batch[i].chain_n = 0; }
+        for (u32 i = 0; i < ENG_BATCHES; i++) { s_batch[i].pub = s_batch[i].closed = 0; s_batch[i].chain_n = s_batch[i].copy_n = 0; }
         fprintf(stderr, "[RSX d3d12] encoder thread %s\n", s_enc_on ? "on" : "off");
     }
     while (s_enc_on) {   /* a free one */
@@ -6191,7 +6318,7 @@ static void eng_batch_open(void)
         if (!spin_while_equal(&s_ebi, have)) SwitchToThread();
     }
     s_wb = &s_batch[s_enc_on ? (u32)s_wbi % ENG_BATCHES : 0];
-    s_wb->chain_n = 0;
+    s_wb->chain_n = 0; s_wb->copy_n = 0;
     s_wb->fence = s_fence_value + ENG_FENCE_STEP;
     s_wb->seq = s_submit_seq;
     s_wb->sub = NULL; s_wb->wait = 0;
@@ -6673,7 +6800,7 @@ static void eng_submit(u32 present_surface, int wait)
     if (!s_ready) {
         eng_enc_drain();
         s_wb->pub = 0; s_pub_at = 0; s_enc.at = 0;
-        s_rec_count = 0; eng_stage_submitted(0); s_wb->chain_n = 0; s_vis_npending = 0;
+        s_rec_count = 0; eng_stage_submitted(0); s_wb->chain_n = s_wb->copy_n = 0; s_vis_npending = 0;
         return;
     }
     if (s_fs_restore && present_surface) eng_fullscreen_restore();
@@ -7163,7 +7290,11 @@ static void eng_release_device(void)
     RELEASE(s_helper_vs_blob); RELEASE(s_helper_blit_blob);
     RELEASE(s_rootsig); RELEASE(s_helper_rootsig);
     RELEASE(s_qheap); RELEASE(s_qread); RELEASE(s_tsheap); RELEASE(s_tsread); RELEASE(s_pheap); RELEASE(s_pread);
-    for (u32 i = 0; i < ENG_FRAMES; i++) { RELEASE(s_smp_gpu[i]); RELEASE(s_alloc[i]); s_alloc_fence[i] = 0; }
+    for (u32 i = 0; i < ENG_FRAMES; i++) {
+        RELEASE(s_smp_gpu[i]); RELEASE(s_alloc[i]); s_alloc_fence[i] = 0;
+        RELEASE(s_calloc[i]); s_calloc_fence[i] = 0;
+    }
+    RELEASE(s_clist);
     RELEASE(s_srv_gpu); RELEASE(s_srv_cpu); RELEASE(s_rtv_cpu); RELEASE(s_dsv_cpu); RELEASE(s_smp_cpu);
     RELEASE(s_rtv_ms); RELEASE(s_dsv_ms); RELEASE(s_srv_ms);
     RELEASE(s_rtv_out); RELEASE(s_srv_out);
