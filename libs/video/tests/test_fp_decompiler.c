@@ -88,6 +88,107 @@ static void check_true(const char* test, int cond)
 #define CTRL_32BIT  0x40u
 #define CTRL_16BIT  0x00u
 
+/* rsx_fp_program_known against rsx_fp_program_size and rsx_fp_scan over
+ * programs that a title rewrites in place: constants patched, an instruction
+ * word changed, another program copied over the address, a program ended
+ * earlier or run on into what lies behind it. */
+static u32 s_rng = 0x2545F491u;
+static u32 rnd(void)
+{
+    s_rng ^= s_rng << 13; s_rng ^= s_rng >> 17; s_rng ^= s_rng << 5;
+    return s_rng;
+}
+#define KNOWN_SLOTS 24
+#define KNOWN_BYTES 4096u
+static _Alignas(64) u8 s_known[KNOWN_SLOTS][KNOWN_BYTES];
+static u8 s_known_base[6][KNOWN_BYTES];
+static rsx_fp_constant_block s_known_a, s_known_b;
+
+static u32 known_constant_word(void)
+{
+    static const u32 odd[] = { 0x7FC00000u, 0x7F800000u, 0xFF800000u, 0x7F7FFFFFu, 0x7F61B1E6u, 0x7F61B1E7u, 0x80000000u, 1u };
+    const u32 r = rnd();
+    return (r & 7u) ? rnd() & 0x7F7FFFFFu : odd[(r >> 8) % 8u];
+}
+/* `n` instructions of random words; every second one or so takes a constant. */
+static void known_make(u8* p, u32 n, u32 seed_words)
+{
+    u32 off = 0;
+    for (u32 i = 0; i < n; i++) {
+        u32 w[4];
+        for (u32 k = 0; k < 4; k++) w[k] = i < 3 ? seed_words * (i * 4u + k + 1u) : rnd();   /* the same start for some */
+        w[0] = (w[0] & ~1u) | (i + 1u == n);
+        for (u32 k = 1; k < 4; k++) w[k] = (w[k] & ~3u) | (rnd() & 1u);                       /* no constant */
+        const int has = i && (rnd() & 1u);
+        if (has) w[1u + rnd() % 3u] = (w[2] & ~3u) | 2u;
+        for (u32 k = 0; k < 4; k++) put_word(p + off + k * 4u, w[k]);
+        off += 16u;
+        if (has) {
+            for (u32 k = 0; k < 4; k++) put_word(p + off + k * 4u, known_constant_word());
+            off += 16u;
+        }
+    }
+}
+static int known_agrees(const u8* p, u64 where)
+{
+    u64 key = 0; u32 tex = ~0u;
+    const u32 size = rsx_fp_program_size(p, KNOWN_BYTES);
+    const int count = size ? rsx_fp_scan(p, size, &s_known_a, &key, &tex) : -1;
+    const rsx_fp_program* k = rsx_fp_program_known(p, KNOWN_BYTES, where, &s_known_b);
+    if (count < 0) return k == NULL;
+    return k && k->size == size && k->key == key && k->tex == tex && k->count == (u32)count &&
+           s_known_b.count == (u32)count &&
+           !memcmp(s_known_a.values, s_known_b.values, (size_t)count * 16u);
+}
+static void test_known_programs(void)
+{
+    u32 bad = 0, ended = 0;
+    for (u32 b = 0; b < 6; b++) known_make(s_known_base[b], 3u + b * 11u, b < 3 ? 0x01020304u : 0x0F1E2D3Cu * (b + 1u));
+    for (u32 s = 0; s < KNOWN_SLOTS; s++) memcpy(s_known[s], s_known_base[s % 6u], KNOWN_BYTES);
+    for (u32 i = 0; i < 60000u; i++) {
+        const u32 s = rnd() % KNOWN_SLOTS;
+        u8* p = s_known[s];
+        const u32 size = rsx_fp_program_size(p, KNOWN_BYTES);
+        const u32 at = size ? (rnd() % (size / 16u)) * 16u : 0u;
+        switch (rnd() % 8u) {
+        case 0: case 1:                             /* the program, its constants new */
+            memcpy(p, s_known_base[rnd() % 6u], KNOWN_BYTES);
+            /* fall through */
+        case 2: case 3: {                           /* a constant patched in place */
+            u32 off = 0;
+            while (off + 16u <= size) {
+                const u32 w1 = rsx_fp_read_word(p + off + 4), w2 = rsx_fp_read_word(p + off + 8), w3 = rsx_fp_read_word(p + off + 12);
+                off += 16u;
+                if ((w1 & 3u) == 2u || (w2 & 3u) == 2u || (w3 & 3u) == 2u) {
+                    if (rnd() & 1u) put_word(p + off + (rnd() & 3u) * 4u, known_constant_word());
+                    off += 16u;
+                }
+            }
+            break; }
+        case 4:                                     /* one bit of it, anywhere */
+            p[at + rnd() % 16u] ^= (u8)(1u << (rnd() & 7u));
+            break;
+        case 5:                                     /* ended here */
+            put_word(p + at, rsx_fp_read_word(p + at) | 1u);
+            break;
+        case 6:                                     /* or not ended, into what is behind it */
+            if (!(rnd() & 3u)) put_word(p + at, rsx_fp_read_word(p + at) & ~1u);
+            break;
+        default:                                    /* the same again */
+            break;
+        }
+        ended += !rsx_fp_program_size(p, KNOWN_BYTES);
+        bad += !known_agrees(p, s * KNOWN_BYTES);
+        if (!rsx_fp_program_size(p, KNOWN_BYTES)) memcpy(p, s_known_base[s % 6u], KNOWN_BYTES);
+        if (i == 30000u) rsx_fp_programs_forget();
+    }
+    rsx_fp_programs_forget();
+    printf("known programs: %u without an end, %u wrong\n", ended, bad);
+    check_true("known_programs_agree_with_the_scan", bad == 0);
+    check_true("known_programs_unaligned_left_to_the_scan",
+               rsx_fp_program_known(s_known[0] + 16, KNOWN_BYTES - 16u, 0, &s_known_b) == NULL);
+}
+
 int main(void)
 {
     char hlsl[16384];
@@ -632,6 +733,8 @@ int main(void)
         check("txd_ddx", hlsl, "ddx((h[1]).xyzw)");
         check("txd_gamma_wrap", hlsl, "rsx_texop4(rsx_tex[4].SampleGrad(");
     }
+
+    test_known_programs();
 
     printf("\n===========================================\n");
     printf("Results: %d passed, %d failed\n", g_pass, g_fail);

@@ -1281,6 +1281,123 @@ static void test_tiled_fetches(void)
     engine_down();
 }
 
+/* ---- programs rewritten where they lie ------------------------------------ */
+
+/* What a draw keeps about its programs (rsx_fp_program_known, eng_vp_known,
+ * the pipeline lookup) is dropped when the title changes them: a constant
+ * patched in place is the next draw's constant and no new pipeline, an
+ * instruction patched in place is another pipeline and back again the old one,
+ * and so is a vertex program uploaded over the last. */
+static u8 g_ps_block[64];
+static u32 g_ps_block_bytes;
+static void patched_bind_ps(void* u, const void* d, u32 n)
+{
+    (void)u;
+    memset(g_ps_block, 0, sizeof g_ps_block);
+    memcpy(g_ps_block, d, n < sizeof g_ps_block ? n : sizeof g_ps_block);
+    g_ps_block_bytes = n;
+}
+static void patched_vp(u32 out, int second)
+{
+    u8 vp[32];
+    rsx_test_vp_mov_out(vp, 0, RSX_TEST_VP_SWZ_IDENT, 0, 0);
+    rsx_test_vp_mov_out(vp + 16, 0, second ? RSX_TEST_VP_SWZ(1, 0, 2, 3) : RSX_TEST_VP_SWZ_IDENT, out, 1);
+    m(0x1E9C, 0);
+    for (u32 i = 0; i < 8; i++) { u32 w; memcpy(&w, vp + i * 4, 4); m(0xB80 + i * 4, w); }
+    m(0x1EA0, 0);
+}
+static int patched_constant_is(float want)
+{
+    float got; memcpy(&got, g_ps_block, 4);
+    return g_ps_block_bytes == 32u && got == want;
+}
+static void test_patched_programs(void)
+{
+    printf("-- programs rewritten in place\n");
+    /* 64-byte aligned on the host too, as guest memory is in a real one */
+    u32 fp = 0x00048000u;
+    fp += (u32)(-(uintptr_t)(vm_base + fp) & 63u);
+    u8* const p = vm_base + fp;
+    rsx_draw_backend be = g_stub_backend;
+    be.bind_ps_constants = patched_bind_ps;
+    engine_up_with(&be);
+    patched_vp(1, 0);
+    /* MOV r0, {constant}; END */
+    const u32 w0 = RSX_TEST_FP_OPC(RSX_TEST_FP_OP_MOV) | RSX_TEST_FP_MASK_XYZW | RSX_TEST_FP_INSRC(1) | RSX_TEST_FP_END;
+    const u32 from_const = 2u | RSX_TEST_FP_SWZ_IDENT, from_input = RSX_TEST_FP_SRC_INPUT | RSX_TEST_FP_SWZ_IDENT;
+    u32 k;
+    rsx_test_fp_instr(p, w0, from_const);
+    const float one = 1.0f, two = 2.0f, three = 3.0f;
+    memset(p + 16, 0, 16);
+    memcpy(&k, &one, 4); rsx_test_fp_put_word(p + 16, k);
+    m(0x08E4, fp | 2u);
+    m(0x1D60, 0x40u);
+    draw_triangle();
+    const u32 first = stub.bound_pipeline;
+    CHECK(stub.n_draw == 1 && stub.n_pipeline_create == 1 && patched_constant_is(1.0f), "a program with a constant draws");
+    draw_triangle();
+    CHECK(stub.n_draw == 2 && stub.n_pipeline_create == 1 && stub.bound_pipeline == first, "and again, the same pipeline");
+    memcpy(&k, &two, 4); rsx_test_fp_put_word(p + 16, k);
+    draw_triangle();
+    CHECK(stub.n_pipeline_create == 1 && stub.bound_pipeline == first && patched_constant_is(2.0f),
+          "a constant patched in place reaches the next draw, and is no new pipeline");
+    rsx_test_fp_instr(p, w0, from_input);
+    draw_triangle();
+    const u32 second = stub.bound_pipeline;
+    CHECK(stub.n_pipeline_create == 2 && second != first && patched_constant_is(0.0f),
+          "an instruction patched in place is another pipeline, without the constant");
+    draw_triangle();
+    CHECK(stub.n_pipeline_create == 2 && stub.bound_pipeline == second, "which the next draw keeps");
+    rsx_test_fp_instr(p, w0, from_const);
+    memcpy(&k, &three, 4); rsx_test_fp_put_word(p + 16, k);
+    draw_triangle();
+    CHECK(stub.n_pipeline_create == 2 && stub.bound_pipeline == first && patched_constant_is(3.0f),
+          "patched back, the first pipeline again with its new constant");
+
+    patched_vp(1, 1);
+    draw_triangle();
+    const u32 third = stub.bound_pipeline;
+    CHECK(stub.n_pipeline_create == 3 && third != first, "another vertex program over the last is another pipeline");
+    patched_vp(1, 0);
+    draw_triangle();
+    CHECK(stub.n_pipeline_create == 3 && stub.bound_pipeline == first, "the first one uploaded again is the first pipeline");
+    {   /* one word of it */
+        u8 vp[16];
+        rsx_test_vp_mov_out(vp, 0, RSX_TEST_VP_SWZ(1, 0, 2, 3), 1, 1);
+        u32 w; memcpy(&w, vp + 4, 4);
+        u8 old[16]; rsx_test_vp_mov_out(old, 0, RSX_TEST_VP_SWZ_IDENT, 1, 1);
+        u32 a[4], b[4]; memcpy(a, vp, 16); memcpy(b, old, 16);
+        m(0x1E9C, 1);
+        for (u32 i = 0; i < 4; i++) m(0xB80 + i * 4, a[i]);
+        draw_triangle();
+        CHECK(stub.n_pipeline_create == 3 && stub.bound_pipeline == third, "one instruction uploaded over it: the program it makes");
+        m(0x1E9C, 1);
+        for (u32 i = 0; i < 4; i++) m(0xB80 + i * 4, b[i]);
+        draw_triangle();
+        CHECK(stub.n_pipeline_create == 3 && stub.bound_pipeline == first, "and back");
+    }
+
+    /* Render state and a unit's registers between draws: each change is
+     * another pipeline, each change back the old one. */
+    m(0x0310, 1u);                                         /* blend on */
+    draw_triangle();
+    const u32 blended = stub.bound_pipeline;
+    CHECK(stub.n_pipeline_create == 4 && blended != first, "blending on is another pipeline");
+    m(0x0308, 0x204u);                                     /* alpha func, no test enabled */
+    m(0x030C, 0x80u);                                      /* alpha reference */
+    draw_triangle();
+    const int with_func = stub.n_pipeline_create;
+    m(0x030C, 0x40u);
+    draw_triangle();
+    CHECK(stub.n_pipeline_create == with_func, "another alpha reference is no new pipeline");
+    m(0x0310, 0u);
+    m(0x0308, 0u);
+    draw_triangle();
+    CHECK(stub.n_pipeline_create == with_func && stub.bound_pipeline == first, "blending off again is the first pipeline");
+    m(0x08E4, 0);
+    engine_down();
+}
+
 /* ---- indexed draws: big-endian index runs, restart sentinels ------------ */
 
 #define IDX_OFFSET 0x00030000u
@@ -2084,6 +2201,7 @@ int main(int argc, char** argv)
     test_queued_flip_buffer();
     test_tiled_texture();
     test_tiled_fetches();
+    test_patched_programs();
     test_inline_array();
     test_current_color();
     test_depth_clear_value();
