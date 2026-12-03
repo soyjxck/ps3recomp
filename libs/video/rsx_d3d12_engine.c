@@ -975,6 +975,7 @@ static void sync_stats_add(int line, double ms)
 }
 
 extern double g_rsx_frame_gpu_wait_ms;   /* rsx_draw_engine.c: blocking GPU waits since the last present */
+static volatile u64 s_fence_exec;        /* the last batch executed (see fence_signal) */
 static void fence_wait_at(u64 v, int line)
 {
     if (!v || CALL0(s_fence, GetCompletedValue) >= v) return;
@@ -997,6 +998,9 @@ static void fence_wait_at(u64 v, int line)
             return;
         }
         HRESULT rr = CALL0(s_dev, GetDeviceRemovedReason);
+        /* Not submitted yet: the encoder is at it (a first frame's pipeline
+         * states can be many seconds of driver compiles). */
+        if (!enc && s_enc_on && s_ready && rr == S_OK && v > s_fence_exec) { tries--; continue; }
         fprintf(stderr, "[rsx engine/d3d12] fence %llu stuck %ds (completed %llu, removed=0x%08lX)\n",
                 (unsigned long long)v, 2 * (tries + 1),
                 (unsigned long long)CALL0(s_fence, GetCompletedValue), (long)rr);
@@ -1011,7 +1015,7 @@ static int fence_done(u64 v) { return !v || CALL0(s_fence, GetCompletedValue) >=
  * for an idle GPU -- made by whoever has the queue (s_fence_exec: the last
  * batch executed). */
 #define ENG_FENCE_STEP ((u64)1 << 20)
-static u64 s_fence_exec; static u32 s_fence_sub;
+static u32 s_fence_sub;
 static u64 fence_signal(void)
 {
     const u64 v = s_fence_exec + ++s_fence_sub;
