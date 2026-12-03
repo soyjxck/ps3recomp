@@ -3496,9 +3496,36 @@ static void obj_transition(u32 handle, D3D12_RESOURCE_STATES to)
 static ID3D12PipelineState* s_cur_pso; static int s_cur_helper_rs;
 static u32 s_cur_rt[RSX_BE_MAX_COLOR_TARGETS], s_cur_nrt, s_cur_depth; static int s_cur_targets_valid;
 static D3D_PRIMITIVE_TOPOLOGY s_cur_topo;
-static D3D12_CPU_DESCRIPTOR_HANDLE s_srv_last_src[ENG_SRV_TABLE]; static D3D12_GPU_DESCRIPTOR_HANDLE s_srv_last_gpu; static int s_srv_last_valid;
+/* The rest of it, for the draws and the snapshot-copy draws alike: what
+ * either sets is kept here, so the other skips it when it is the same.
+ * Everything that binds outside the two clears s_cur_targets_valid (helper
+ * passes, root signature switches, a new list), and the next of them then
+ * forgets all of it (eng_bound_check): every byte 0xFF, which no state it
+ * sets has. s_cur_nrt is the count of a draw's colour targets, or one of
+ * these: a copy draw's snapshot (s_cur_rt[0]), or something else. */
+/* Bumped by every new command list: a caller that took descriptor tables
+ * can tell whether a flush started another list under it. */
+static u32 s_list_gen;
+#define ENG_NRT_COPY  0xFFFFFFFEu
+#define ENG_NRT_OTHER 0xFFFFFFFFu
+static struct {
+    D3D12_VIEWPORT vp; D3D12_RECT sc; u32 sref;
+    D3D12_VERTEX_BUFFER_VIEW vbv; D3D12_INDEX_BUFFER_VIEW ibv;
+    D3D12_GPU_VIRTUAL_ADDRESS cb0, cb4;
+    UINT64 t1, t2, t3, t5;
+} s_bound;
+static int s_bound_ok;
+/* Descriptor tables of the open list, by content: a draw with the same
+ * textures as one before it -- every other one, between the copy draws --
+ * takes that one's table instead of copying the descriptors again. Direct
+ * mapped; `gen` is the list's. The vertex units' tables (all null, mostly)
+ * are apart from the fragment units'. RSX_TABLE_REUSE=0: only the last one. */
+typedef struct { u32 gen; D3D12_GPU_DESCRIPTOR_HANDLE gpu; SIZE_T src[RSX_BE_MAX_TEXTURES]; } EngSrvTab;
+#define ENG_SRV_TABS 256u
+static EngSrvTab s_srv_tab[ENG_SRV_TABS], s_vsrv_tab[16];
+static int s_tab_reuse = -1;
 typedef struct { int slots[ENG_SRV_TABLE]; D3D12_GPU_DESCRIPTOR_HANDLE gpu; } EngSmpTable;
-static EngSmpTable s_smp_tab[ENG_SMP_PER_SLOT / ENG_SRV_TABLE]; static u32 s_smp_ntab;
+static EngSmpTable s_smp_tab[ENG_SMP_PER_SLOT / ENG_SRV_TABLE]; static u32 s_smp_ntab, s_smp_last;
 static ID3D12Resource* s_zero_cb;            /* bound where a draw stages no constants */
 static D3D12_RESOURCE_STATES s_offscreen_state = D3D12_RESOURCE_STATE_RENDER_TARGET;
 
@@ -3506,7 +3533,7 @@ static void eng_reset_bind_state(void)
 {
     s_cur_pso = NULL; s_cur_helper_rs = 0; s_cur_targets_valid = 0;
     s_cur_topo = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
-    s_srv_last_valid = 0; s_smp_ntab = 0;
+    s_smp_ntab = s_smp_last = 0;
     s_srv_used = s_smp_used = 0; s_q_used = 0;
 }
 
@@ -3597,9 +3624,6 @@ static void eng_gpu_time_collect(u32 slot)
     }
 }
 
-/* Bumped by every new command list: a caller that took descriptor tables
- * can tell whether a flush started another list under it. */
-static u32 s_list_gen;
 static void eng_list_begin(void)
 {
     s_list_gen++;
@@ -3666,10 +3690,37 @@ static D3D12_GPU_DESCRIPTOR_HANDLE eng_srv_table(const D3D12_CPU_DESCRIPTOR_HAND
     return gpu_handle(s_srv_gpu, s_srv_step, base);
 }
 
+/* The table of these n descriptors: one made before in this list, or a new
+ * one. tab has 2^bits entries. */
+static D3D12_GPU_DESCRIPTOR_HANDLE eng_srv_table_of(const D3D12_CPU_DESCRIPTOR_HANDLE* src, u32 n, EngSrvTab* tab, u32 bits)
+{
+    u64 h = 0;
+    for (u32 i = 0; i < n; i++) h = (h ^ (u64)src[i].ptr) * 0x9E3779B97F4A7C15ull;
+    EngSrvTab* t = &tab[h >> (64u - bits)];
+    if (t->gen == s_list_gen && memcmp(t->src, src, n * sizeof src[0]) == 0) return t->gpu;
+    const D3D12_GPU_DESCRIPTOR_HANDLE g = eng_srv_table(src, n);   /* (may start another list) */
+    t->gen = s_list_gen; t->gpu = g;
+    memcpy(t->src, src, n * sizeof src[0]);
+    return g;
+}
+/* A draw's fragment units' table, and its vertex units'. */
+static D3D12_GPU_DESCRIPTOR_HANDLE eng_ps_table(const D3D12_CPU_DESCRIPTOR_HANDLE* src)
+{
+    if (s_tab_reuse < 0) { const char* e = getenv("RSX_TABLE_REUSE"); s_tab_reuse = !(e && e[0] == '0'); }
+    if (!s_tab_reuse) return eng_srv_table_of(src, RSX_BE_MAX_TEXTURES, s_srv_tab, 1);
+    return eng_srv_table_of(src, RSX_BE_MAX_TEXTURES, s_srv_tab, 8);
+}
+static D3D12_GPU_DESCRIPTOR_HANDLE eng_vs_table(const D3D12_CPU_DESCRIPTOR_HANDLE* src)
+{
+    return eng_srv_table_of(src, RSX_BE_MAX_VERTEX_TEXTURES, s_vsrv_tab, 4);
+}
+
 static D3D12_GPU_DESCRIPTOR_HANDLE eng_smp_table(const int* slots)
 {
+    if (s_smp_last < s_smp_ntab && memcmp(s_smp_tab[s_smp_last].slots, slots, sizeof(int) * ENG_SRV_TABLE) == 0)
+        return s_smp_tab[s_smp_last].gpu;
     for (u32 i = 0; i < s_smp_ntab; i++)
-        if (memcmp(s_smp_tab[i].slots, slots, sizeof(int) * ENG_SRV_TABLE) == 0) return s_smp_tab[i].gpu;
+        if (memcmp(s_smp_tab[i].slots, slots, sizeof(int) * ENG_SRV_TABLE) == 0) { s_smp_last = i; return s_smp_tab[i].gpu; }
     if (s_smp_used + ENG_SRV_TABLE > ENG_SMP_PER_SLOT) { eng_hard_flush(); }
     const u32 base = s_smp_used;
     s_smp_used += ENG_SRV_TABLE;
@@ -3678,6 +3729,7 @@ static D3D12_GPU_DESCRIPTOR_HANDLE eng_smp_table(const int* slots)
     D3D12_CPU_DESCRIPTOR_HANDLE dst = cpu_handle(s_smp_gpu[s_slot], s_smp_step, base);
     UINT dst_size = ENG_SRV_TABLE;
     CALL(s_dev, CopyDescriptors, 1, &dst, &dst_size, ENG_SRV_TABLE, src, NULL, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
+    s_smp_last = s_smp_ntab;
     EngSmpTable* t = &s_smp_tab[s_smp_ntab++];
     memcpy(t->slots, slots, sizeof t->slots);
     t->gpu = gpu_handle(s_smp_gpu[s_slot], s_smp_step, base);
@@ -3773,10 +3825,51 @@ static int eng_draw_buffers(const EngRecord* r, D3D12_GPU_VIRTUAL_ADDRESS* vb, D
 }
 
 /* A draw's staged constants, or the zeroes where it staged none. */
+static D3D12_GPU_VIRTUAL_ADDRESS s_zero_va;
 static D3D12_GPU_VIRTUAL_ADDRESS eng_cb_va(u32 off, u32 bytes)
 {
     const EngStage* s = bytes ? eng_stage_at(off) : NULL;
-    return s ? s->va + (off - s->base) : CALL0(s_zero_cb, GetGPUVirtualAddress);
+    return s ? s->va + (off - s->base) : s_zero_va;
+}
+
+/* Before anything is bound for a draw or a copy draw. RSX_D3D12_REBIND=1
+ * sets everything every time. */
+static void eng_bound_check(void)
+{
+    static int rebind = -1;
+    if (rebind < 0) rebind = getenv("RSX_D3D12_REBIND") ? 1 : 0;
+    if (s_bound_ok && s_cur_targets_valid && !rebind) return;
+    memset(&s_bound, 0xFF, sizeof s_bound);
+    s_bound_ok = 1;
+}
+static void eng_bind_pso_topo(ID3D12PipelineState* pso, rsx_topology topology)
+{
+    if (pso != s_cur_pso) { CALL(s_list, SetPipelineState, pso); s_cur_pso = pso; s_gt_pso++; }
+    const D3D_PRIMITIVE_TOPOLOGY topo = topo_d3d(topology);
+    if (topo != s_cur_topo) { CALL(s_list, IASetPrimitiveTopology, topo); s_cur_topo = topo; }
+}
+static void eng_bind_vp_sc(const D3D12_VIEWPORT* vp, const D3D12_RECT* sc)
+{
+    if (memcmp(vp, &s_bound.vp, sizeof *vp)) { CALL(s_list, RSSetViewports, 1, vp); s_bound.vp = *vp; }
+    if (memcmp(sc, &s_bound.sc, sizeof *sc)) { CALL(s_list, RSSetScissorRects, 1, sc); s_bound.sc = *sc; }
+}
+static void eng_bind_geometry(const EngRecord* r, D3D12_GPU_VIRTUAL_ADDRESS vb_va, D3D12_GPU_VIRTUAL_ADDRESS ib_va, u32 vleft)
+{
+    D3D12_VERTEX_BUFFER_VIEW vbv = { vb_va, vleft, r->stride };
+    if (vbv.SizeInBytes > (u64)r->vertex_count * r->stride && !r->index_count) vbv.SizeInBytes = r->vertex_count * r->stride;
+    if (memcmp(&vbv, &s_bound.vbv, sizeof vbv)) { CALL(s_list, IASetVertexBuffers, 0, 1, &vbv); s_bound.vbv = vbv; }
+    if (r->index_count) {
+        D3D12_INDEX_BUFFER_VIEW ibv = { ib_va, r->index_count * 4u, DXGI_FORMAT_R32_UINT };
+        if (memcmp(&ibv, &s_bound.ibv, sizeof ibv)) { CALL(s_list, IASetIndexBuffer, &ibv); s_bound.ibv = ibv; }
+    }
+}
+static void eng_bind_cb0(D3D12_GPU_VIRTUAL_ADDRESS va)
+{
+    if (va != s_bound.cb0) { CALL(s_list, SetGraphicsRootConstantBufferView, 0, va); s_bound.cb0 = va; }
+}
+static void eng_bind_table(u32 param, UINT64* have, D3D12_GPU_DESCRIPTOR_HANDLE t)
+{
+    if (t.ptr != *have) { CALL(s_list, SetGraphicsRootDescriptorTable, param, t); *have = t.ptr; }
 }
 
 static void eng_encode_upload(const EngRecord* r)
@@ -4697,7 +4790,7 @@ static void eng_framegen_frame(const int rect[4], DXGI_FORMAT fmt)
     ID3D12DescriptorHeap* heaps[2] = { s_srv_gpu, s_smp_gpu[s_slot] };
     CALL(s_list, SetDescriptorHeaps, 2, heaps);
     CALL(s_list, SetGraphicsRootSignature, s_cur_helper_rs ? s_helper_rootsig : s_rootsig);
-    s_cur_pso = NULL; s_cur_targets_valid = 0; s_srv_last_valid = 0;
+    s_cur_pso = NULL; s_cur_targets_valid = 0;
     s_cur_topo = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
 }
 
@@ -4909,7 +5002,7 @@ static int eng_vendor_upscale(u32 dh, const EngTemporal* t, u32 hdr_in)
         ID3D12DescriptorHeap* heaps[2] = { s_srv_gpu, s_smp_gpu[s_slot] };
         CALL(s_list, SetDescriptorHeaps, 2, heaps);
         CALL(s_list, SetGraphicsRootSignature, s_cur_helper_rs ? s_helper_rootsig : s_rootsig);
-        s_cur_pso = NULL; s_cur_targets_valid = 0; s_srv_last_valid = 0;
+        s_cur_pso = NULL; s_cur_targets_valid = 0;
         s_cur_topo = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
     }
     if (!ran) return 0;
@@ -5157,33 +5250,16 @@ static void eng_encode_draw(const EngRecord* r)
     int smp[ENG_SRV_TABLE];
     for (u32 u = 0; u < RSX_BE_MAX_TEXTURES; u++) smp[u] = r->samp[u];
     for (u32 u = 0; u < RSX_BE_MAX_VERTEX_TEXTURES; u++) smp[RSX_BE_MAX_TEXTURES + u] = r->vsamp[u];
+    D3D12_GPU_DESCRIPTOR_HANDLE vt;
     for (int tries = 0;; tries++) {
         const u32 gen = s_list_gen;
-        if (s_srv_last_valid && memcmp(s_srv_last_src, srv, sizeof srv) == 0) st = s_srv_last_gpu;
-        else {
-            st = eng_srv_table(srv, ENG_SRV_TABLE);
-            memcpy(s_srv_last_src, srv, sizeof srv); s_srv_last_gpu = st; s_srv_last_valid = 1;
-        }
+        st = eng_ps_table(srv);
+        vt = eng_vs_table(srv + RSX_BE_MAX_TEXTURES);
         sm = eng_smp_table(smp);
         if (gen == s_list_gen || tries) break;
     }
-    D3D12_GPU_DESCRIPTOR_HANDLE vt = st; vt.ptr += (UINT64)RSX_BE_MAX_TEXTURES * s_srv_step;
     D3D12_GPU_DESCRIPTOR_HANDLE vsm = sm; vsm.ptr += (UINT64)RSX_BE_MAX_TEXTURES * s_smp_step;
-
-    /* What the previous draw left bound, so a draw sets only what differs.
-     * Everything that binds outside this function clears s_cur_targets_valid
-     * (helper passes, root signature switches, a new list), and that clears
-     * this too. RSX_D3D12_REBIND=1 sets everything on every draw. */
-    static struct {
-        int valid;
-        D3D12_VIEWPORT vp; D3D12_RECT sc; u32 sref;
-        D3D12_VERTEX_BUFFER_VIEW vbv; D3D12_INDEX_BUFFER_VIEW ibv;
-        D3D12_GPU_VIRTUAL_ADDRESS cb0, cb4;
-        UINT64 t1, t2, t3, t5;
-    } b;
-    static int rebind = -1;
-    if (rebind < 0) rebind = getenv("RSX_D3D12_REBIND") ? 1 : 0;
-    if (!s_cur_targets_valid || rebind) b.valid = 0;
+    eng_bound_check();
 
     static int s_cur_ms, s_cur_out;
     int same_targets = s_cur_targets_valid && s_cur_nrt == nrt && s_cur_depth == depth && s_cur_ms == ms && !plane &&
@@ -5202,34 +5278,23 @@ static void eng_encode_draw(const EngRecord* r)
         for (u32 k = 0; k < RSX_BE_MAX_COLOR_TARGETS; k++) s_cur_rt[k] = k < nrt ? r->rt[k] : 0;
         s_cur_nrt = nrt; s_cur_depth = depth; s_cur_targets_valid = 1;
     }
-    if (pso != s_cur_pso) { CALL(s_list, SetPipelineState, pso); s_cur_pso = pso; s_gt_pso++; }
-    const D3D_PRIMITIVE_TOPOLOGY topo = topo_d3d(r->topology);
-    if (topo != s_cur_topo) { CALL(s_list, IASetPrimitiveTopology, topo); s_cur_topo = topo; }
+    eng_bind_pso_topo(pso, r->topology);
 
     D3D12_VIEWPORT vp; D3D12_RECT sc;
     eng_vp_sc(r, factor, tw, th, &vp, &sc);
-    if (!b.valid || memcmp(&vp, &b.vp, sizeof vp)) { CALL(s_list, RSSetViewports, 1, &vp); b.vp = vp; }
-    if (!b.valid || memcmp(&sc, &b.sc, sizeof sc)) { CALL(s_list, RSSetScissorRects, 1, &sc); b.sc = sc; }
-    if (!b.valid || r->stencil_ref != b.sref) { CALL(s_list, OMSetStencilRef, r->stencil_ref); b.sref = r->stencil_ref; }
+    eng_bind_vp_sc(&vp, &sc);
+    if (r->stencil_ref != s_bound.sref) { CALL(s_list, OMSetStencilRef, r->stencil_ref); s_bound.sref = r->stencil_ref; }
 
     D3D12_GPU_VIRTUAL_ADDRESS vb_va, ib_va; u32 vleft;
-    if (!eng_draw_buffers(r, &vb_va, &ib_va, &vleft)) { b.valid = 0; return; }
-    D3D12_VERTEX_BUFFER_VIEW vbv = { vb_va, vleft, r->stride };
-    if (vbv.SizeInBytes > (u64)r->vertex_count * r->stride && !r->index_count) vbv.SizeInBytes = r->vertex_count * r->stride;
-    if (!b.valid || memcmp(&vbv, &b.vbv, sizeof vbv)) { CALL(s_list, IASetVertexBuffers, 0, 1, &vbv); b.vbv = vbv; }
-    if (r->index_count) {
-        D3D12_INDEX_BUFFER_VIEW ibv = { ib_va, r->index_count * 4u, DXGI_FORMAT_R32_UINT };
-        if (!b.valid || memcmp(&ibv, &b.ibv, sizeof ibv)) { CALL(s_list, IASetIndexBuffer, &ibv); b.ibv = ibv; }
-    }
-    const D3D12_GPU_VIRTUAL_ADDRESS cb0 = eng_cb_va(r->vs_cb_off, r->vs_cb_bytes);
+    if (!eng_draw_buffers(r, &vb_va, &ib_va, &vleft)) { s_bound_ok = 0; return; }
+    eng_bind_geometry(r, vb_va, ib_va, vleft);
+    eng_bind_cb0(eng_cb_va(r->vs_cb_off, r->vs_cb_bytes));
     const D3D12_GPU_VIRTUAL_ADDRESS cb4 = eng_cb_va(r->ps_cb_off, r->ps_cb_bytes);
-    if (!b.valid || cb0 != b.cb0) { CALL(s_list, SetGraphicsRootConstantBufferView, 0, cb0); b.cb0 = cb0; }
-    if (!b.valid || cb4 != b.cb4) { CALL(s_list, SetGraphicsRootConstantBufferView, 4, cb4); b.cb4 = cb4; }
-    if (!b.valid || st.ptr != b.t1)  { CALL(s_list, SetGraphicsRootDescriptorTable, 1, st);  b.t1 = st.ptr; }
-    if (!b.valid || vt.ptr != b.t3)  { CALL(s_list, SetGraphicsRootDescriptorTable, 3, vt);  b.t3 = vt.ptr; }
-    if (!b.valid || sm.ptr != b.t2)  { CALL(s_list, SetGraphicsRootDescriptorTable, 2, sm);  b.t2 = sm.ptr; }
-    if (!b.valid || vsm.ptr != b.t5) { CALL(s_list, SetGraphicsRootDescriptorTable, 5, vsm); b.t5 = vsm.ptr; }
-    b.valid = 1;
+    if (cb4 != s_bound.cb4) { CALL(s_list, SetGraphicsRootConstantBufferView, 4, cb4); s_bound.cb4 = cb4; }
+    eng_bind_table(1, &s_bound.t1, st);
+    eng_bind_table(3, &s_bound.t3, vt);
+    eng_bind_table(2, &s_bound.t2, sm);
+    eng_bind_table(5, &s_bound.t5, vsm);
 
     const int query = s_qheap && r->vis && s_q_used < ENG_QUERIES_PER_SLOT;
     const u32 qi = s_slot * ENG_QUERIES_PER_SLOT + s_q_used;
@@ -5267,7 +5332,7 @@ static void eng_encode_draw(const EngRecord* r)
             if (r->index_count) CALL(s_list, DrawIndexedInstanced, r->index_count, 1, 0, 0, 0);
             else                CALL(s_list, DrawInstanced, r->vertex_count, 1, 0, 0);
             /* the next draw sets its own pipeline and targets; the rest it left bound still is */
-            s_cur_pso = NULL; s_cur_nrt = 0xFFFFFFFFu;
+            s_cur_pso = NULL; s_cur_nrt = ENG_NRT_OTHER;
             s_gt_draws++;
         }
     }
@@ -5420,7 +5485,6 @@ static int eng_encode_copy_draw(const EngRecord* r, u32 T, u32 S)
     if (!pso) return 0;
     D3D12_GPU_VIRTUAL_ADDRESS vb_va, ib_va; u32 vleft;
     if (!eng_draw_buffers(r, &vb_va, &ib_va, &vleft)) return 0;
-    /* Tables first: a full descriptor ring flushes the list and rebinds. */
     D3D12_CPU_DESCRIPTOR_HANDLE srv[ENG_SRV_TABLE];
     for (u32 u = 0; u < ENG_SRV_TABLE; u++) srv[u] = obj_srv(0);
     srv[0] = ms ? obj_srv_ms((u32)(t - s_obj) + 1) : obj_srv(T);
@@ -5429,11 +5493,9 @@ static int eng_encode_copy_draw(const EngRecord* r, u32 T, u32 S)
         EngObj* o = eng_owner(r->vtex[u]);
         if (o && o != t && o != sn) { srv[RSX_BE_MAX_TEXTURES + u] = obj_srv(r->vtex[u]); vt_h[u] = r->vtex[u]; }
     }
-    const D3D12_GPU_DESCRIPTOR_HANDLE st = eng_srv_table(srv, ENG_SRV_TABLE);
     int smp[ENG_SRV_TABLE];
     for (u32 u = 0; u < RSX_BE_MAX_TEXTURES; u++) smp[u] = r->samp[u];
     for (u32 u = 0; u < RSX_BE_MAX_VERTEX_TEXTURES; u++) smp[RSX_BE_MAX_TEXTURES + u] = r->vsamp[u];
-    const D3D12_GPU_DESCRIPTOR_HANDLE sm = eng_smp_table(smp);
 
     if (ms) res_transition(t->ms, &t->ms_state, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
     else    res_transition(t->res, &t->state, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
@@ -5441,35 +5503,35 @@ static int eng_encode_copy_draw(const EngRecord* r, u32 T, u32 S)
     for (u32 u = 0; u < RSX_BE_MAX_VERTEX_TEXTURES; u++) if (vt_h[u]) obj_transition(vt_h[u], ENG_SHADER_READ);
     bar_flush();
     eng_use_main_rootsig();
-    const D3D12_CPU_DESCRIPTOR_HANDLE rtv = obj_rtv(S);
-    CALL(s_list, OMSetRenderTargets, 1, &rtv, FALSE, NULL);
-    CALL(s_list, SetPipelineState, pso);
-    CALL(s_list, IASetPrimitiveTopology, topo_d3d(r->topology));
+    /* The tables before what is bound: as eng_encode_draw. */
+    D3D12_GPU_DESCRIPTOR_HANDLE st, vt, sm;
+    for (int tries = 0;; tries++) {
+        const u32 gen = s_list_gen;
+        st = eng_ps_table(srv);
+        vt = eng_vs_table(srv + RSX_BE_MAX_TEXTURES);
+        sm = eng_smp_table(smp);
+        if (gen == s_list_gen || tries) break;
+    }
+    eng_bound_check();
+    if (!s_cur_targets_valid || s_cur_nrt != ENG_NRT_COPY || s_cur_rt[0] != S) {
+        const D3D12_CPU_DESCRIPTOR_HANDLE rtv = obj_rtv(S);
+        CALL(s_list, OMSetRenderTargets, 1, &rtv, FALSE, NULL);
+        s_cur_targets_valid = 1; s_cur_nrt = ENG_NRT_COPY; s_cur_rt[0] = S;
+    }
+    eng_bind_pso_topo(pso, r->topology);
     D3D12_VIEWPORT vp; D3D12_RECT sc;
     eng_vp_sc(r, eng_obj_scaled(T) ? s_scale : 1.0f, t->w, t->h, &vp, &sc);
-    CALL(s_list, RSSetViewports, 1, &vp);
-    CALL(s_list, RSSetScissorRects, 1, &sc);
-    D3D12_VERTEX_BUFFER_VIEW vbv = { vb_va, vleft, r->stride };
-    if (vbv.SizeInBytes > (u64)r->vertex_count * r->stride && !r->index_count) vbv.SizeInBytes = r->vertex_count * r->stride;
-    CALL(s_list, IASetVertexBuffers, 0, 1, &vbv);
-    if (r->index_count) {
-        D3D12_INDEX_BUFFER_VIEW ibv = { ib_va, r->index_count * 4u, DXGI_FORMAT_R32_UINT };
-        CALL(s_list, IASetIndexBuffer, &ibv);
-    }
-    const D3D12_GPU_VIRTUAL_ADDRESS zero_va = CALL0(s_zero_cb, GetGPUVirtualAddress);
-    CALL(s_list, SetGraphicsRootConstantBufferView, 0, eng_cb_va(r->vs_cb_off, r->vs_cb_bytes));
-    CALL(s_list, SetGraphicsRootConstantBufferView, 4, zero_va);
-    D3D12_GPU_DESCRIPTOR_HANDLE vt = st; vt.ptr += (UINT64)RSX_BE_MAX_TEXTURES * s_srv_step;
+    eng_bind_vp_sc(&vp, &sc);
+    eng_bind_geometry(r, vb_va, ib_va, vleft);
+    eng_bind_cb0(eng_cb_va(r->vs_cb_off, r->vs_cb_bytes));
+    if (s_bound.cb4 == ~0ull) { CALL(s_list, SetGraphicsRootConstantBufferView, 4, s_zero_va); s_bound.cb4 = s_zero_va; }
     D3D12_GPU_DESCRIPTOR_HANDLE vsm = sm; vsm.ptr += (UINT64)RSX_BE_MAX_TEXTURES * s_smp_step;
-    CALL(s_list, SetGraphicsRootDescriptorTable, 1, st);
-    CALL(s_list, SetGraphicsRootDescriptorTable, 3, vt);
-    CALL(s_list, SetGraphicsRootDescriptorTable, 2, sm);
-    CALL(s_list, SetGraphicsRootDescriptorTable, 5, vsm);
+    eng_bind_table(1, &s_bound.t1, st);
+    eng_bind_table(3, &s_bound.t3, vt);
+    eng_bind_table(2, &s_bound.t2, sm);
+    eng_bind_table(5, &s_bound.t5, vsm);
     if (r->index_count) CALL(s_list, DrawIndexedInstanced, r->index_count, 1, 0, 0, 0);
     else                CALL(s_list, DrawInstanced, r->vertex_count, 1, 0, 0);
-    /* Everything the draw path caches is stale now. */
-    s_cur_pso = NULL; s_cur_targets_valid = 0; s_srv_last_valid = 0;
-    s_cur_topo = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
     s_snap_copy_draws++;
     return 1;
 }
@@ -6191,7 +6253,7 @@ static void eng_overlay_draw(D3D12_CPU_DESCRIPTOR_HANDLE rtv)
     ID3D12DescriptorHeap* heaps[2] = { s_srv_gpu, s_smp_gpu[s_slot] };
     CALL(s_list, SetDescriptorHeaps, 2, heaps);
     CALL(s_list, SetGraphicsRootSignature, s_cur_helper_rs ? s_helper_rootsig : s_rootsig);
-    s_cur_pso = NULL; s_cur_targets_valid = 0; s_srv_last_valid = 0;
+    s_cur_pso = NULL; s_cur_targets_valid = 0;
     s_cur_topo = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
     if (hdr) {
         res_transition(s_ovl, &s_ovl_state, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
@@ -6731,6 +6793,7 @@ int rsx_d3d12_engine_init(u32 width, u32 height, const char* title)
     if (eng_ms_want() > 1) eng_ms_apply(eng_ms_want());
     s_zero_cb = make_buffer(D3D12_HEAP_TYPE_UPLOAD, 16384, D3D12_RESOURCE_STATE_GENERIC_READ);
     if (s_zero_cb) { void* m = NULL; D3D12_RANGE nr = {0, 0}; if (SUCCEEDED(CALL(s_zero_cb, Map, 0, &nr, &m))) { memset(m, 0, 16384); CALL(s_zero_cb, Unmap, 0, NULL); } }
+    s_zero_va = s_zero_cb ? CALL0(s_zero_cb, GetGPUVirtualAddress) : 0;
     s_ready = 1;
     if (rsx_draw_engine_init(s_width, s_height) != 0) {
         fprintf(stderr, "[RSX d3d12] draw engine init failed\n");
