@@ -38,6 +38,7 @@
 #if defined(__AVX2__) && defined(__FMA__) && defined(__x86_64__) && !defined(SPU_SCALAR_HELPERS) && !defined(PS3RECOMP_NO_SPU_REGIONS)
 #define SPU_REGIONS_OK 1
 #include <immintrin.h>
+#include <cpuid.h>
 
 typedef __m128i V;
 #define SPR_I  static inline __attribute__((always_inline))
@@ -297,8 +298,12 @@ SPU_GATE int g_spu_regions = -1;        /* -1 unread */
 static inline void spu_regions_init(void) {
     const char* e = getenv("PS3_SPU_REGIONS");
     int on = !(e && e[0] == '0' && !e[1]);
-#if SPU_REGIONS_OK && (defined(_WIN32) || defined(__linux__) || defined(__APPLE__)) && defined(__clang__)
-    if (!__builtin_cpu_supports("avx2") || !__builtin_cpu_supports("fma")) on = 0;   /* a build for newer processors on an older one */
+#if SPU_REGIONS_OK
+    /* a build for newer processors on an older one: AVX2, FMA, and a system that saves the wide registers */
+    unsigned a = 0, b = 0, c = 0, d = 0, b7 = 0, lo = 0, hi = 0;
+    if (__get_cpuid(1, &a, &b, &c, &d) && (c >> 12 & 1) && (c >> 27 & 1) && __get_cpuid_count(7, 0, &a, &b7, &d, &d) && (b7 >> 5 & 1))
+        __asm__ volatile("xgetbv" : "=a"(lo), "=d"(hi) : "c"(0));
+    if ((lo & 6u) != 6u) on = 0;
 #endif
     g_spu_regions = on;
 }
