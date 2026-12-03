@@ -107,6 +107,10 @@ typedef struct ppu_context {
     uint64_t reserve_value; /* lwarx/stwcx. reservation value   */
     int      reserve_valid; /* lwarx/stwcx. reservation flag    */
     uint32_t vrsave;        /* VRSAVE (SPR 256): plain state      */
+#ifdef PS3RECOMP_CTX_TRAMPOLINE
+    void   (*trampoline_fn)(void*);  /* pending tail call          */
+    int      dispatch_depth;         /* depth of indirect calls    */
+#endif
 } ppu_context;
 
 /* Memory access helpers (provided by runtime) */
@@ -980,8 +984,13 @@ extern "C" void ps3_indirect_call_to(ppu_context* ctx, uint32_t target);
 extern "C" void ps3_hle_call(unsigned int nid, ppu_context* ctx);
 
 /* Trampoline function pointer for cross-fragment branches (TLS).
- * PPU_THREAD_LOCAL comes from ppu_recomp.h, included above. */
+ * PPU_THREAD_LOCAL comes from ppu_recomp.h, included above. Where a
+ * thread-local is slow (emulated ones are a call each) it is the context's. */
+#ifdef PS3RECOMP_CTX_TRAMPOLINE
+#define g_trampoline_fn (ctx->trampoline_fn)
+#else
 extern "C" PPU_THREAD_LOCAL void (*g_trampoline_fn)(void*);
+#endif
 
 /* Drain pending trampolines after any call that might set g_trampoline_fn.
  * Converts cross-fragment fallthrough chains into iterative loops. */

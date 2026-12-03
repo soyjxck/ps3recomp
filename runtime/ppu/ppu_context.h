@@ -98,6 +98,13 @@ typedef struct ppu_context {
     /* VRSAVE (SPR 256): software-managed; kept so mfspr returns what mtspr wrote */
     uint32_t vrsave;
 
+#ifdef PS3RECOMP_CTX_TRAMPOLINE
+    /* The tail call this context has pending (g_trampoline_fn where it is a
+     * thread-local), and its depth of indirect calls. */
+    void   (*trampoline_fn)(void*);
+    int      dispatch_depth;
+#endif
+
 } ppu_context;
 
 /* ---------------------------------------------------------------------------

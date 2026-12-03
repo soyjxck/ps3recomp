@@ -353,6 +353,11 @@ typedef struct spu_context {
      * dispatch after a call-bracket image restore. */
     uint32_t host_depth;
 
+#ifdef PS3RECOMP_CTX_TRAMPOLINE
+    /* The transfer pending (g_spu_trampoline_fn where it is a thread-local). */
+    void (*trampoline_fn)(struct spu_context*);
+#endif
+
     /* Trampoline steps taken since this context started running. Only needed
      * to tell a job's INITIAL entry at LS 0 from a later return to LS 0, which
      * means something quite different (see spu_task_launch_check). */
@@ -934,7 +939,13 @@ void spu_indirect_branch(spu_context* ctx);
 
 /* Pending cross-function transfer target; NULL when none. Thread-local: each
  * spu_context is pinned to one host thread for its lifetime. */
+#ifdef PS3RECOMP_CTX_TRAMPOLINE
+/* Where thread-locals are emulated (a call each) it is the context's. The
+ * context is called ctx wherever this is used, lifted code included. */
+#define g_spu_trampoline_fn (ctx->trampoline_fn)
+#else
 extern SPU_THREAD_LOCAL void (*g_spu_trampoline_fn)(spu_context*);
+#endif
 
 /* Ring of the last PCs this SPU thread executed, for the unlifted-branch
  * report. The dispatcher records indirect branches; SPU_DRAIN records every

@@ -169,7 +169,9 @@ SPU_THREAD_LOCAL unsigned g_spu_task_serial;
 void spu_task_begin(void)
 {
     g_spu_task_serial++;
+#ifndef PS3RECOMP_CTX_TRAMPOLINE   /* a run clears its context's (spu_run_with_halt) */
     g_spu_trampoline_fn = 0;
+#endif
     s_spu_halt_armed = 0;
 }
 

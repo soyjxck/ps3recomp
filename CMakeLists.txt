@@ -234,6 +234,10 @@ if(PS3RECOMP_CONSOLE)
     # The console's own services (PAD_BACKEND_CONSOLE, AUDIO_BACKEND_CONSOLE):
     # no SDL2. PUBLIC: a port selects its console paths on it.
     target_compile_definitions(ps3recomp_runtime PUBLIC PS3RECOMP_HOST_CONSOLE=1)
+    # A pending tail call lives in the guest context, not in a thread-local: a
+    # console's compiler may emulate thread-locals (the PlayStation 5's does),
+    # and lifted code looks at this one after every call it makes.
+    target_compile_definitions(ps3recomp_runtime PUBLIC PS3RECOMP_CTX_TRAMPOLINE=1)
     # Every pthread_create, the runtime's and a port's, through the console's
     # one (runtime/platform/console_threads.h says why).
     target_compile_options(ps3recomp_runtime PUBLIC

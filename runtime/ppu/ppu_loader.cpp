@@ -2394,7 +2394,12 @@ void flow_lookup_alloc(unsigned int p) {
 }
 
 /* Cross-fragment trampoline pointer (matches the lifted header's TLS decl). */
+#ifdef PS3RECOMP_CTX_TRAMPOLINE
+#define PPU_TRAMPOLINE(c) ((c)->trampoline_fn)      /* the context's */
+#else
 extern "C" PPU_THREAD_LOCAL void (*g_trampoline_fn)(void*) = nullptr;
+#define PPU_TRAMPOLINE(c) g_trampoline_fn
+#endif
 
 /* Per-thread active guest context, for the crash handler to report the guest PC
  * (ctx->pc, updated by lifted code at block boundaries) of a host AV. */
@@ -2853,7 +2858,13 @@ static void ps3_indirect_call_impl(ppu_context* ctx);
 /* Indirect-call nesting on this thread: the recursion guard of both the fast
  * path and the full one. The per-thread count a coroutine layer saves and
  * restores (g_dispatch_depth, ps3_ppu_dispatch_depth_slot). */
+#ifdef PS3RECOMP_CTX_TRAMPOLINE
+/* The context's: a coroutine layer that gives each coroutine a context of its
+ * own has its count kept for it, and the slot above is nobody's. */
+#define s_icall_depth ctx->dispatch_depth
+#else
 #define s_icall_depth g_dispatch_depth
+#endif
 /* -1 undecided, 0 the fast path may be used, 1 always the full path. */
 extern "C" int g_ppu_icall_full = -1;
 /* Is any of the diagnostics that live in the indirect-call path armed? They
@@ -2934,7 +2945,9 @@ static void ps3_indirect_call_full(ppu_context* ctx);
  * is virtual calls through and through. One lookup and this offset reach both.
  * Where a thread-local is a load off a register (Windows, Linux) it saves an
  * instruction or two. 0 until the first call works it out. */
+#ifndef PS3RECOMP_CTX_TRAMPOLINE
 static ptrdiff_t s_tramp_to_depth;
+#endif
 
 /* ps3_indirect_call_to: dispatch to an explicit guest target with CTR left as
  * the guest had it (b<cond>lrl branches through LR; CTR must not change). The
@@ -2973,8 +2986,10 @@ extern "C" void ps3_indirect_call(ppu_context* ctx)
           if (__builtin_expect(dist != 0, 1)) {
               /* The depth and the trampoline through one thread-local
                * lookup (s_tramp_to_depth). */
-              void (**const tramp)(void*) = &g_trampoline_fn;
-#ifdef PS3RECOMP_HOST_CONSOLE
+              void (**const tramp)(void*) = &PPU_TRAMPOLINE(ctx);
+#if defined(PS3RECOMP_CTX_TRAMPOLINE)
+              int* const depth = &s_icall_depth;
+#elif defined(PS3RECOMP_HOST_CONSOLE)
               /* Not on a console: its compiler may emulate thread-locals (the
                * PlayStation 5's does, -femulated-tls), and an emulated
                * thread-local is an allocation of its own on each thread, so
@@ -3339,9 +3354,9 @@ static void ps3_indirect_call_impl(ppu_context* ctx)
         if (g_vcall_sp < 128) g_vcall_stk[g_vcall_sp] = addr;
         g_vcall_sp++;
         fn(ctx);
-        while (g_trampoline_fn) {
-            void (*tf)(void*) = g_trampoline_fn;
-            g_trampoline_fn = 0;
+        while (PPU_TRAMPOLINE(ctx)) {
+            void (*tf)(void*) = PPU_TRAMPOLINE(ctx);
+            PPU_TRAMPOLINE(ctx) = 0;
             if (_tf) ctx->gpr[2] = _toc0;
             tf(ctx);
         }
@@ -4290,7 +4305,7 @@ static void ppu_thread_entry_trampoline(ppu_context* ctx)
     }
     g_active_ctx = ctx;
     fn(ctx);
-    while (g_trampoline_fn) { void (*tf)(void*) = g_trampoline_fn; g_trampoline_fn = 0; tf(ctx); }
+    while (PPU_TRAMPOLINE(ctx)) { void (*tf)(void*) = PPU_TRAMPOLINE(ctx); PPU_TRAMPOLINE(ctx) = 0; tf(ctx); }
 }
 
 /* Install that trampoline without going through ppu_run().
@@ -4446,7 +4461,7 @@ extern "C" uint64_t ppu_guest_call(uint32_t opd_addr,
 #endif
     g_active_ctx = &ctx;
     fn(&ctx);
-    while (g_trampoline_fn) { void (*tf)(void*) = g_trampoline_fn; g_trampoline_fn = 0; tf(&ctx); }
+    while (PPU_TRAMPOLINE(&ctx)) { void (*tf)(void*) = PPU_TRAMPOLINE(&ctx); PPU_TRAMPOLINE(&ctx) = 0; tf(&ctx); }
     g_active_ctx = saved_active;
     return ctx.gpr[3];
 }
@@ -4496,14 +4511,16 @@ extern "C" int ppu_guest_call_ct_checked(uint32_t code, uint32_t toc,
     ppu_active_context_scope active_scope(&ctx);
     /* A callback owns only the continuations it enqueues. Preserve any caller
      * continuation, and discard an abandoned tail if this callback unwinds. */
+#ifndef PS3RECOMP_CTX_TRAMPOLINE   /* there the two contexts have one each */
     struct callback_trampoline_scope {
         void (*previous)(void*);
         callback_trampoline_scope() : previous(g_trampoline_fn) { g_trampoline_fn = nullptr; }
         ~callback_trampoline_scope() { g_trampoline_fn = previous; }
     } trampoline_scope;
+#endif
 
     fn(&ctx);
-    while (g_trampoline_fn) { void (*tf)(void*) = g_trampoline_fn; g_trampoline_fn = 0; tf(&ctx); }
+    while (PPU_TRAMPOLINE(&ctx)) { void (*tf)(void*) = PPU_TRAMPOLINE(&ctx); PPU_TRAMPOLINE(&ctx) = 0; tf(&ctx); }
     *result = ctx.gpr[3];
     return 1;
 }
@@ -4693,7 +4710,7 @@ extern "C" int ppu_run(uint32_t entry_opd, uint32_t stack_top)
     g_active_ctx = &ctx;
     ppu_resv_register(&ctx);   /* main/entry thread: join the reservation set too */
     fn(&ctx);
-    while (g_trampoline_fn) { void (*tf)(void*) = g_trampoline_fn; g_trampoline_fn = 0; tf(&ctx); }
+    while (PPU_TRAMPOLINE(&ctx)) { void (*tf)(void*) = PPU_TRAMPOLINE(&ctx); PPU_TRAMPOLINE(&ctx) = 0; tf(&ctx); }
     return 0;
 }
 
