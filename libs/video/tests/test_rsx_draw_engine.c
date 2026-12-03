@@ -18,6 +18,7 @@
 #include "ps3emu/vm_watch.h"
 #include "rsx_primitives.h"   /* RSX_PRIMITIVE_* */
 #include "rsx_test_programs.h"
+#include "rsx_fp_decompiler.h"
 #include "rsx_tiling.c"        /* the engine looks the bound tiles up there */
 
 #include <stdio.h>
@@ -2110,6 +2111,121 @@ static void test_feedback_per_pass(void)
     engine_down();
 }
 
+/* ---- an own-target copy read for its alpha alone --------------------------- */
+
+/* A draw whose program fetches its own target into a register's w, over draws
+ * that leave the target's alpha alone, is given the copy there already is. */
+static int g_fa_copies;
+static u32 g_fa_kept[8];
+static u32 fa_snapshot(void* u, u32 surface)
+{
+    (void)u; g_fa_copies++;
+    if (surface >= 8) return stub_handle();
+    if (!g_fa_kept[surface]) g_fa_kept[surface] = stub_handle();   /* one a target, as the backends keep it */
+    return g_fa_kept[surface];
+}
+/* TEX r<reg>.<mask>, TC0, unit 0; MOV r0, COL0; END */
+static u32 fa_program(u32 at, u32 mask)
+{
+    u32 fp = at;
+    fp += (u32)(-(uintptr_t)(vm_base + fp) & 63u);
+    rsx_test_fp_instr(vm_base + fp, RSX_TEST_FP_OPC(RSX_TEST_FP_OP_TEX) | (mask << 9) | RSX_TEST_FP_OUTREG(2) |
+                      RSX_TEST_FP_INSRC_TC0 | RSX_TEST_FP_TEXU(0), RSX_TEST_FP_SRC_INPUT | RSX_TEST_FP_SWZ_IDENT);
+    rsx_test_fp_instr(vm_base + fp + 16, RSX_TEST_FP_OPC(RSX_TEST_FP_OP_MOV) | RSX_TEST_FP_MASK_XYZW |
+                      RSX_TEST_FP_INSRC_COL0 | RSX_TEST_FP_END, RSX_TEST_FP_SRC_INPUT | RSX_TEST_FP_SWZ_IDENT);
+    return fp;
+}
+static void fa_draw(u32 fp) { m(0x08E4, fp | 2u); draw_triangle(); }
+
+static void test_feedback_alpha(void)
+{
+    const char* e = getenv("PS3RECOMP_ENG_FEEDBACK_PER_PASS");
+    if (e && *e && atoi(e) != 0) return;      /* that shares them all */
+    printf("-- own-target copies read for their alpha alone\n");
+    static rsx_draw_backend be;
+    be = g_stub_backend;
+    be.color_snapshot = fa_snapshot;
+    engine_up_with(&be);
+    memset(g_fa_kept, 0, sizeof g_fa_kept);
+    g_fa_copies = 0;
+    const u32 w_only = fa_program(0x00048000u, 8u), rgba = fa_program(0x00049000u, 15u),
+              xw = fa_program(0x0004A000u, 9u);
+    u32 mask = rsx_fp_texture_rgb_mask(vm_base + w_only, 4096);
+    CHECK(mask == 0, "a fetch into w reads nothing else of its unit (0x%X)", mask);
+    mask = rsx_fp_texture_rgb_mask(vm_base + xw, 4096);
+    CHECK(mask == 1, "one into x and w does (0x%X)", mask);
+    patched_vp(1, 0);
+    m(0x1D60, 0x40u);
+    m(M_SURFACE_FORMAT, 0x14Bu);              /* half-float colour */
+    m(M_COLOR_A_PITCH, 2048);
+    m(0x0310, 1);                             /* blend: colour added, */
+    m(0x0314, 0x00000001u);                   /* alpha zero times its own ... */
+    m(0x0318, 0x00010001u);                   /* ... and one times the target's */
+    m(0x0320, 0x80068006u);
+    bind_texture_unit(RSX_LOCATION_LOCAL, 0x40000u);
+    m(M_TEX_UNIT + 0x18, (256u << 16) | 256u);
+    m(0x1840, 2048);
+
+    fa_draw(w_only); fa_draw(w_only); fa_draw(w_only);
+    CHECK(stub.n_draw == 3 && g_fa_copies == 1, "alpha-keeping draws that read the alpha share a copy (%d)", g_fa_copies);
+    CHECK(stub.bound_tex[0] && stub.alive[stub.bound_tex[0]], "and it is bound");
+    fa_draw(rgba);
+    CHECK(g_fa_copies == 2, "one that reads the colour takes its own (%d)", g_fa_copies);
+    fa_draw(xw);
+    CHECK(g_fa_copies == 3, "so does one that reads a part of it (%d)", g_fa_copies);
+    fa_draw(w_only);
+    CHECK(g_fa_copies == 3, "and that one serves the next reader of the alpha (%d)", g_fa_copies);
+
+    m(0x0318, 0x00000001u);                   /* a draw that writes alpha: zero */
+    fa_draw(w_only);
+    CHECK(g_fa_copies == 3, "the copy is taken before its draw (%d)", g_fa_copies);
+    m(0x0318, 0x00010001u);
+    fa_draw(w_only);
+    CHECK(g_fa_copies == 4, "after a draw that blends the alpha away there is a new one (%d)", g_fa_copies);
+    m(0x0310, 0);                             /* not blended: it writes alpha */
+    fa_draw(w_only); fa_draw(w_only);
+    CHECK(g_fa_copies == 5, "after every draw that is not blended too (%d)", g_fa_copies);
+    m(M_COLOR_MASK, 0x00010101u);             /* ... unless alpha is masked */
+    fa_draw(w_only); fa_draw(w_only); fa_draw(w_only);
+    CHECK(g_fa_copies == 6, "but not where alpha is masked (%d)", g_fa_copies);
+    m(M_COLOR_MASK, 0x01010101u);
+    m(0x0310, 1);
+
+    fa_draw(w_only);
+    const int before = g_fa_copies;
+    m(M_CLEAR_BUFFERS, 0xF0u);
+    fa_draw(w_only);
+    CHECK(g_fa_copies == before + 1, "a clear of the target makes a new one (%d)", g_fa_copies);
+    m(M_CLEAR_BUFFERS, 0x01u);
+    fa_draw(w_only);
+    CHECK(g_fa_copies == before + 1, "a clear of the depth does not (%d)", g_fa_copies);
+    rsx_draw_engine_present();
+    fa_draw(w_only);
+    CHECK(g_fa_copies == before + 2, "a presented frame does (%d)", g_fa_copies);
+    m(M_TEX_UNIT + 0x10, 0xAA1Bu);            /* the crossbar: w from blue */
+    fa_draw(w_only);
+    CHECK(g_fa_copies == before + 3, "w taken from another channel is not the alpha (%d)", g_fa_copies);
+    m(M_TEX_UNIT + 0x10, 0xAAE4u);
+
+    /* the program rewritten where it lies reads the colour now */
+    fa_draw(w_only);
+    const int then = g_fa_copies;
+    fa_program(w_only, 15u);
+    fa_draw(w_only);
+    CHECK(g_fa_copies == then + 1, "a program patched to read the colour is not taken for the old one (%d)", g_fa_copies);
+
+    /* A8R8G8B8: every such draw takes its own */
+    fa_program(w_only, 8u);
+    m(M_SURFACE_FORMAT, 0x148u);
+    m(M_COLOR_A_PITCH, 1024);
+    m(0x1840, 1024);
+    const int eight = g_fa_copies;
+    fa_draw(w_only); fa_draw(w_only);
+    CHECK(g_fa_copies == eight + 2, "eight bits a channel: each its own (%d)", g_fa_copies);
+    m(0x08E4, 0);
+    engine_down();
+}
+
 /* Runs `body` with stderr captured into `out` (NUL-terminated, truncated). */
 static void capture_stderr(void (*body)(void), char* out, size_t cap)
 {
@@ -2210,6 +2326,7 @@ int main(int argc, char** argv)
     test_full_tables_evict_the_oldest();
     test_clear_rect();
     test_feedback_per_pass();
+    test_feedback_alpha();
     test_target_churn();
 
     free(vm_base);

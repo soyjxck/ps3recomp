@@ -138,6 +138,7 @@ typedef struct {
     u32 handle;
     u32 feedback;           /* the backend's last own-target copy of it, or 0 */
     u64 feedback_pass;      /* g.pass_serial that copy may still be shared in, or 0 */
+    u32 feedback_alpha;     /* g.frames + 1 while that copy's alpha is the target's, or 0 */
     u32 last_use;           /* g.frames when last bound, sampled or presented */
 } eng_surface;
 
@@ -978,6 +979,7 @@ static u32 eng_surface_get(u32 location, u32 offset, u32 want_w, u32 want_h,
     s_targets_gen++;
     s->feedback = 0;        /* the backend's copy was of the old target */
     s->feedback_pass = 0;
+    s->feedback_alpha = 0;
     if (s->handle) g.be->color_target_release(g.be->user, s->handle);
     s->location = location; s->offset = offset;
     s->w = want_w; s->h = want_h; s->fmt = want_fmt;
@@ -4863,7 +4865,7 @@ static const char* s_dump_tag = "";        /* file-name suffix for the dumps abo
  * (NV4097 0x1FD8) the title sent, and how many of those copies came with no
  * invalidation since the previous copy of the same target. */
 static int s_snap_stats = -1;
-static unsigned long s_snap_n, s_snap_noinval, s_inval_n[4], s_snap_unused;
+static unsigned long s_snap_n, s_snap_noinval, s_inval_n[4], s_snap_unused, s_snap_alpha_n;
 static u32 s_snap_last_surface = ~0u; static unsigned long s_inval_at_last_snap = ~0ul, s_inval_total;
 static void snap_stats_frame(void)
 {
@@ -4871,9 +4873,9 @@ static void snap_stats_frame(void)
     if (g.frames - last < 300) return;
     last = g.frames;
     fprintf(stderr, "[snap-stats] 300 frames: %lu own-target copies (%lu with no texture-cache invalidation since the last), "
-            "%lu own-target units the program does not sample (no copy); invalidations arg1 %lu arg2 %lu arg3 %lu other %lu\n",
-            s_snap_n, s_snap_noinval, s_snap_unused, s_inval_n[1], s_inval_n[2], s_inval_n[3], s_inval_n[0]);
-    s_snap_n = s_snap_noinval = s_snap_unused = 0; s_inval_n[0] = s_inval_n[1] = s_inval_n[2] = s_inval_n[3] = 0;
+            "%lu own-target units the program does not sample (no copy), %lu it reads only the alpha of (an earlier copy); invalidations arg1 %lu arg2 %lu arg3 %lu other %lu\n",
+            s_snap_n, s_snap_noinval, s_snap_unused, s_snap_alpha_n, s_inval_n[1], s_inval_n[2], s_inval_n[3], s_inval_n[0]);
+    s_snap_n = s_snap_noinval = s_snap_unused = s_snap_alpha_n = 0; s_inval_n[0] = s_inval_n[1] = s_inval_n[2] = s_inval_n[3] = 0;
 }
 
 /* PS3RECOMP_ENG_FEEDBACK_PER_PASS=1 (off by default): own-target samples in
@@ -4927,6 +4929,63 @@ static int eng_feedback_shared(const eng_surface* s)
 {
     return eng_feedback_per_pass() && s->feedback && s->feedback_pass &&
            s->feedback_pass == g.pass_serial;
+}
+
+/* An own-target copy that only its alpha is read from.
+ *
+ * Unreal Engine 3 keeps the scene's depth in the alpha of its half-float
+ * colour target, and its soft particles read that to fade where they meet the
+ * scene: a draw that samples the target it writes, as above -- but the fetch
+ * writes a register's w and nothing else, and the particle itself blends its
+ * colour and leaves the alpha alone (zero times its own, one times the
+ * target's). So the copy the particle before it took still has the right
+ * alpha, however many have been drawn over the colour since, and is bound
+ * again instead of being refilled: in an explosion or a burst of sparks that
+ * is a hundred copies a frame, each two waits for an idle pipe.
+ *
+ * The copy is good (feedback_alpha) from when it is taken until something may
+ * have written the target's alpha -- a draw that does not leave it alone, a
+ * clear, the target made again -- or the frame ends. RSX_SNAP_ALPHA=0: every
+ * such draw takes its own. */
+int g_rsx_snap_alpha = -1;
+static int eng_feedback_alpha_on(void)
+{
+    if (g_rsx_snap_alpha < 0) { const char* e = getenv("RSX_SNAP_ALPHA"); g_rsx_snap_alpha = !(e && e[0] == '0'); }
+    return g_rsx_snap_alpha;
+}
+/* A program RSX_FP_OVERRIDE_DIR has a file for may read what the title's own
+ * does not. */
+static int eng_fp_has_override(const rsx_fp_program* p, const u8* uc)
+{
+    static u8 known[8192 + 1];   /* by rsx_fp_program.id: 1 no, 2 yes */
+    if (p->id >= sizeof known) return 1;
+    if (!known[p->id]) {
+        const char* dir = getenv("RSX_FP_OVERRIDE_DIR");
+        known[p->id] = 1;
+        if (dir && *dir) {
+            char path[1100];
+            snprintf(path, sizeof path, "%s/%016llx.hlsl", dir, (unsigned long long)eng_fp_struct_id(uc, p->size));
+            FILE* f = fopen(path, "rb");
+            if (f) { fclose(f); known[p->id] = 2; }
+        }
+    }
+    return known[p->id] == 2;
+}
+/* Whether the draw takes nothing but the target's alpha from unit u. */
+static int eng_reads_alpha_only(u32 u, const rsx_dsp_texture* t, const eng_surface* s)
+{
+    if (!eng_feedback_alpha_on() || eng_slow() || s->fmt != RSX_BE_FMT_R16G16B16A16F) return 0;
+    const rsx_fp_program* p = s_draw_open && s_progs.valid ? s_progs.known : NULL;
+    if (!p || ((p->rgb >> u) & 1u) || !s_progs.fp || eng_fp_has_override(p, s_progs.fp)) return 0;
+    u8 sel[4];               /* A, R, G, B: where each comes from */
+    rsx_texture_component_remap(t->remap & 0xFFFFu, t->format & 0x9Fu, sel);
+    return sel[0] == 3u || sel[0] == RSX_REMAP_ZERO || sel[0] == RSX_REMAP_ONE;
+}
+/* Whether a draw in this state leaves its first target's alpha as it was. */
+static int eng_keeps_alpha(const rsx_be_render_state* rs)
+{
+    if (!((rs->color_mask >> 24) & 0xFFu)) return 1;
+    return rs->rt_fp16 && rs->blend_enable && rs->sf_a == 0u && rs->df_a == 1u && rs->eq_a == 0x8006u;
 }
 
 /* Whether a surface or a zeta may be at this address: a bit a hash of the
@@ -5031,6 +5090,13 @@ static u32 sink_bind_textures(const u32* target_slots, u32 n_targets,
                 /* The copy an earlier draw of this pass took, when shared
                  * (eng_feedback_shared); else a new one, counted. */
                 u32 snap = eng_feedback_shared(&g.surfaces[i]) ? g.surfaces[i].feedback : 0;
+                /* ... or an earlier one whose alpha is still the target's,
+                 * when that is all this draw reads (eng_reads_alpha_only). */
+                if (!snap && g.surfaces[i].feedback && g.surfaces[i].feedback_alpha == g.frames + 1u &&
+                    eng_reads_alpha_only(u, &t, &g.surfaces[i])) {
+                    snap = g.surfaces[i].feedback;
+                    s_snap_alpha_n++;
+                }
                 if (!snap) {
                     if (s_snap_stats) {
                         s_snap_n++;
@@ -5042,6 +5108,7 @@ static u32 sink_bind_textures(const u32* target_slots, u32 n_targets,
                         ? g.be->color_snapshot(g.be->user, g.surfaces[i].handle) : 0;
                     g.surfaces[i].feedback = snap;
                     g.surfaces[i].feedback_pass = snap ? g.pass_serial : 0;
+                    g.surfaces[i].feedback_alpha = snap ? g.frames + 1u : 0;
                 }
                 if (snap) {
                     const u32 view = g.be->surface_view
@@ -5880,6 +5947,8 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
 
     const u32 uploaded = indexed ? dc.n_verts : n_draw;
     if (g.q_cur && g.be->query_set) { g.be->query_set(g.be->user, g.q_cur); g.q_draws++; }
+    for (u32 i = 0; i < n_targets; i++)
+        if (g.surfaces[targets[i]].feedback_alpha && (i || !eng_keeps_alpha(rs))) g.surfaces[targets[i]].feedback_alpha = 0;
     if (vce && vce->buf)
         g.be->draw_buffer(g.be->user, topology, vce->buf, 0, uploaded,
                           layout.stride, vce->ib_off, indexed ? n_draw : 0);
@@ -6028,6 +6097,7 @@ static void sink_clear(void* user, const rsx_dispatch* r, u32 mask)
             else
                 g.be->clear_color(g.be->user, s->handle, rgba);
             g.surfaces[targets[i]].feedback_pass = 0;   /* its content was replaced */
+            g.surfaces[targets[i]].feedback_alpha = 0;
         }
     }
     if (mask & (RSX_CLEAR_DEPTH | RSX_CLEAR_STENCIL)) {
