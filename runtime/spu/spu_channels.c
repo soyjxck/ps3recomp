@@ -655,13 +655,16 @@ volatile unsigned g_spu_putllc_sync_hit = 0;
  * in a row: the SPU waits for another processor to write it. On the SPU that
  * costs nothing; here it keeps a core busy (Drakengard 3's Edge zlib task
  * polled its work queue this way, hundreds of thousands of GETLLARs a second).
- * After 64 such reads the thread sleeps until the line is written: the
- * reservation of the last GETLLAR is still there, every coherent writer of the
- * line ends it (spu_coh_notify_write) and wakes this context. Nobody announces
+ * After 64 such reads it gives way to other threads between its looks, for
+ * what another SPU answers within microseconds, and then (SPU_LLAR_QUICK) the
+ * thread sleeps until the line is written: the reservation of the last GETLLAR
+ * is still there, every coherent writer of the line ends it
+ * (spu_coh_notify_write) and wakes this context. Nobody announces
  * a store some host code makes without the coherence path, so the sleep is
  * 1 ms at most; and a reservation that is gone already (the loop's own PUTLLC
  * consumed it) leaves only that timer. SPU_GETLLAR_BACKOFF=0: never sleep.
  * SPU_GETLLAR_WAKE=0: the timer alone. */
+#define SPU_LLAR_QUICK 512u
 int g_spu_llar_wake = -1;
 static void spu_llar_poll_wait(spu_context* ctx, uint32_t ea)
 {
@@ -672,6 +675,7 @@ static void spu_llar_poll_wait(spu_context* ctx, uint32_t ea)
     /* Under lockstep this thread holds the run token, which a wait would have
      * to give up first; the timer is as it always was there. */
     if (g_spu_llar_wake && !g_yz_lockstep_on) {
+        if (ctx->llar_idle <= SPU_LLAR_QUICK) { SwitchToThread(); return; }
         AcquireSRWLockExclusive((SRWLOCK*)&ctx->ch_wait_lock);
         __atomic_store_n(&ctx->ch_waiting, 1, __ATOMIC_SEQ_CST);
         __atomic_thread_fence(__ATOMIC_SEQ_CST);   /* against spu_ch_wake's */
