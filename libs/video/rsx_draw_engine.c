@@ -6175,6 +6175,8 @@ void rsx_draw_engine_method(u32 method, u32 arg)
     /* Recorded after the dispatch, behind the pages it read (rsx_capture.c),
      * and only when the capture was already running when it began. */
     const int cap = g_rsx_capture_on;
+    /* A plain register: the store is all that is left to do. */
+    if (m < 0x2000u && s_run_class[m >> 2] == ENG_RUN_STORE && !cap) { g.rsx.regs[m >> 2] = arg; return; }
     /* Occlusion-query methods in the draw trace: CLEAR_REPORT_VALUE (0x17C8),
      * GET_REPORT (0x1800), SET_ZPASS_PIXEL_COUNT_ENABLE (0x1D84). */
     /* Occlusion queries: CLEAR_REPORT_VALUE(ZPASS) opens a counter for the

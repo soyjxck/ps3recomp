@@ -2829,12 +2829,12 @@ static int gcm_report_hold(void)
 }
 
 /* GCM_FIFO_PACKETS=0: no packets taken whole (gcm_fifo_packets), every one
- * through the walker's loop. */
+ * through the walker's loop. A global so a host can switch it in a run. */
+int g_gcm_fifo_packets = -1;
 static int gcm_fifo_packets_on(void)
 {
-    static int on = -1;
-    if (on < 0) { const char* e = getenv("GCM_FIFO_PACKETS"); on = !(e && e[0] == '0'); }
-    return on;
+    if (g_gcm_fifo_packets < 0) { const char* e = getenv("GCM_FIFO_PACKETS"); g_gcm_fifo_packets = !(e && e[0] == '0'); }
+    return g_gcm_fifo_packets;
 }
 
 /* For each method (>> 2), the first one from there on that the walker itself
