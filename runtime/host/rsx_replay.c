@@ -25,6 +25,18 @@
  *            written: a page record is a write (the capture records a page
  *            only when its bytes changed). RSX_REPLAY_WATCH=0 turns that
  *            off, =1 turns it on outside the bench.
+ *   --fifo   the methods through the FIFO walker (cellGcmSys.c): the
+ *            stream is written as command packets into guest memory and
+ *            cellGcm_rsx_process_fifo reads it, as in the game; the frames
+ *            are the same as without it. A capture has no packet
+ *            boundaries: a run of consecutive methods becomes one
+ *            incrementing packet, a run of one draw-batch method one
+ *            non-incrementing packet. Guest pages are applied from the
+ *            label hook, at semaphore releases put where the stream has
+ *            them. Works with and without --bench.
+ *   --state  with --fifo: without the draws, clears, queries, pages and
+ *            flips, which leaves the walker and the register file: the cost
+ *            of reading the commands on its own.
  *
  * Every switch the engine and backend read from the environment works here
  * too (RSX_SKIP_FP, RSX_DRAW_TRACE_FRAME, RSX_NO_SHADOW_CMP, ...), so an
@@ -61,6 +73,8 @@ static int unsetenv(const char* k) { return _putenv_s(k, "") ? -1 : 0; }
 #endif
 
 #include "ps3emu/ps3types.h"
+#include "../ppu/ppu_memory.h"      /* vm_read32, for --fifo */
+#include "../memory/vm.h"           /* VM_HLE_INJECT_BASE */
 #include "../../libs/video/rsx_capture.h"
 #include "../../libs/video/rsx_draw_engine.h"
 #include "../../libs/video/rsx_dispatch.h"
@@ -284,9 +298,199 @@ static double now_s(void)
 #endif
 }
 
+/* ---- --fifo: the stream as a command buffer ------------------------------
+ *
+ * The FIFO is one linear buffer from IO offset 0, holding every present once;
+ * a pass points get at its start and the drains follow. */
+u32  cellGcm_syscall_bringup(u32 local_size);
+void cellGcm_syscall_iomap(u32 ea, u32 io, u32 size);
+void cellGcm_syscall_set_fifo(u32 put, u32 get);
+void cellGcm_rsx_process_fifo(void);
+extern void (*g_gcm_label_write_hook)(void);
+
+#define FIFO_EA        0x10000000u
+#define FIFO_MAX       0x80000000u
+#define FIFO_CONTROL   (VM_HLE_INJECT_BASE + 0x2000u)   /* put, get, ref (cellGcmSys.c) */
+#define FIFO_PAGE_SEM  0xFD0u                           /* the label the page releases write */
+#define FIFO_PAGE_SEQ  0xC0DE0000u
+
+enum { FEV_PAGES, FEV_FLIP, FEV_DISPBUF };
+typedef struct { u32 kind, put, a, b; } FifoEvent;  /* pages: a = first, b = count; flip: a = id; dispbuf: a = index */
+static FifoEvent* s_fev; static u32 s_fev_n, s_fev_cap;
+static const u8** s_fpage; static u32 s_fpage_n, s_fpage_cap;   /* at the record's location byte */
+static u32 (*s_fdisp)[6]; static u32 s_fdisp_n;
+static u32* s_fwords; static u32 s_fw_n;
+static u32 s_fseq;                          /* page groups released so far, this pass */
+static u32* s_fgroup; static u32 s_fgroup_n, s_fgroup_cap;   /* event index of each page group */
+static int s_fifo_state_only;
+static u64 s_fpage_tsc;
+static int s_fifo_bench;
+static unsigned long long s_fpages_applied;
+
+static int replay_apply_page(const u8* rec)
+{
+    const u8 loc = rec[0];
+    u32 off; memcpy(&off, rec + 1, 4);
+    if (loc > 1) return 0;
+    const u64 pg = off / RSX_CAPTURE_PAGE;
+#ifdef _WIN32
+    if (!(s_have[loc][pg >> 3] & (1u << (pg & 7))) &&
+        !VirtualAlloc(s_arena[loc] + off, RSX_CAPTURE_PAGE, MEM_COMMIT, PAGE_READWRITE)) return 0;
+#endif
+    memcpy(s_arena[loc] + off, rec + 5, RSX_CAPTURE_PAGE);
+    s_have[loc][pg >> 3] |= (u8)(1u << (pg & 7));
+    s_gen[loc][pg]++;
+    return 1;
+}
+
+static void fifo_label_hook(void)
+{
+    if (s_fseq >= s_fgroup_n ||
+        vm_read32(VM_HLE_INJECT_BASE + FIFO_PAGE_SEM) != FIFO_PAGE_SEQ + s_fseq) return;   /* one of the title's */
+    const u64 t0 = s_fifo_bench ? tsc_now() : 0;
+    const FifoEvent* e = &s_fev[s_fgroup[s_fseq++]];
+    for (u32 i = 0; i < e->b; i++) replay_apply_page(s_fpage[e->a + i]);
+    s_fpages_applied += e->b;
+    if (s_fifo_bench) s_fpage_tsc += tsc_now() - t0;
+}
+
+#ifdef _WIN32
+/* Guest memory is committed where it is first touched. */
+static LONG CALLBACK fifo_vm_fault(EXCEPTION_POINTERS* x)
+{
+    if (x->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION || !vm_base) return EXCEPTION_CONTINUE_SEARCH;
+    u8* at = (u8*)x->ExceptionRecord->ExceptionInformation[1];
+    if (at < vm_base || at >= vm_base + 0x100000000ull) return EXCEPTION_CONTINUE_SEARCH;
+    return VirtualAlloc((void*)((uintptr_t)at & ~(uintptr_t)0xFFFF), 0x10000, MEM_COMMIT, PAGE_READWRITE)
+               ? EXCEPTION_CONTINUE_EXECUTION : EXCEPTION_CONTINUE_SEARCH;
+}
+#endif
+
+static void fifo_put_word(u32 w)
+{
+    w = ((w >> 24) | ((w >> 8) & 0xFF00u) | ((w << 8) & 0xFF0000u) | (w << 24));
+    memcpy(vm_base + FIFO_EA + s_fw_n * 4u, &w, 4);
+    s_fw_n++;
+}
+static struct { u32 method, last, count, at, ni; } s_frun;
+static void fifo_run_close(void)
+{
+    if (!s_frun.count) return;
+    u32 h = (s_frun.count << 18) | (s_frun.method & 0xFFFCu) | (s_frun.ni ? 0x40000000u : 0u);
+    const u32 keep = s_fw_n;
+    s_fw_n = s_frun.at; fifo_put_word(h); s_fw_n = keep;
+    s_frun.count = 0;
+}
+static void fifo_method(u32 method, u32 arg)
+{
+    const u32 m = method & 0x1FFCu;
+    const int batch = m == 0x1814u || m == 0x1818u || m == 0x1824u;
+    if (s_fifo_state_only && (batch || m == 0x1D94u || m == 0x17C8u || m == 0x1800u || m == 0x1D70u || m == 0x1D74u ||
+                              method >= 0xE000u)) { fifo_run_close(); return; }
+    int join = 0;
+    if (s_frun.count && s_frun.count < 2047u) {
+        if (batch) join = method == s_frun.last && (s_frun.ni || s_frun.count == 1u);
+        else join = !s_frun.ni && method == s_frun.last + 4u && m != 0x1EFCu;
+    }
+    if (join) { if (batch) s_frun.ni = 1; }
+    else {
+        fifo_run_close();
+        s_frun.method = method; s_frun.at = s_fw_n++; s_frun.ni = 0;
+    }
+    s_frun.last = method; s_frun.count++;
+    fifo_put_word(arg);
+}
+static FifoEvent* fifo_event(u32 kind)
+{
+    if (s_fev_n == s_fev_cap) {
+        s_fev_cap = s_fev_cap ? s_fev_cap * 2u : 4096u;
+        s_fev = (FifoEvent*)realloc(s_fev, s_fev_cap * sizeof *s_fev);
+        if (!s_fev) { fprintf(stderr, "out of memory for --fifo\n"); exit(1); }
+    }
+    FifoEvent* e = &s_fev[s_fev_n++];
+    e->kind = kind; e->put = 0; e->a = e->b = 0;
+    return e;
+}
+/* The records at s_mem_pos as a command buffer and a list of events. 0 when
+ * the stream does not fit. */
+static int fifo_build(void)
+{
+    size_t p = s_mem_pos;
+    int in_pages = 0;
+    for (;;) {
+        if (p >= s_mem_len) break;
+        if ((u64)s_fw_n * 4u + 0x100000u > FIFO_MAX) return 0;
+        const u8 kind = s_mem[p++];
+        if (kind == RSX_CAP_END) break;
+        if (kind == RSX_CAP_METHOD) {
+            u32 w[2]; memcpy(w, s_mem + p, 8); p += 8;
+            in_pages = 0;
+            fifo_method(w[0], w[1]);
+        } else if (kind == RSX_CAP_PAGE) {
+            if (!s_fifo_state_only) {
+                if (!in_pages) {
+                    fifo_run_close();
+                    fifo_put_word((1u << 18) | 0x64u); fifo_put_word(FIFO_PAGE_SEM);
+                    fifo_put_word((1u << 18) | 0x6Cu); fifo_put_word(FIFO_PAGE_SEQ + s_fgroup_n);
+                    if (s_fgroup_n == s_fgroup_cap) {
+                        s_fgroup_cap = s_fgroup_cap ? s_fgroup_cap * 2u : 4096u;
+                        s_fgroup = (u32*)realloc(s_fgroup, s_fgroup_cap * sizeof *s_fgroup);
+                    }
+                    s_fgroup[s_fgroup_n++] = s_fev_n;
+                    fifo_event(FEV_PAGES)->a = s_fpage_n;
+                    in_pages = 1;
+                }
+                if (s_fpage_n == s_fpage_cap) {
+                    s_fpage_cap = s_fpage_cap ? s_fpage_cap * 2u : 65536u;
+                    s_fpage = (const u8**)realloc((void*)s_fpage, s_fpage_cap * sizeof *s_fpage);
+                }
+                s_fpage[s_fpage_n++] = s_mem + p;
+                s_fev[s_fev_n - 1].b++;
+            }
+            p += 5 + RSX_CAPTURE_PAGE;
+        } else if (kind == RSX_CAP_FLIP) {
+            fifo_run_close(); in_pages = 0;
+            u32 b; memcpy(&b, s_mem + p, 4); p += 4;
+            FifoEvent* e = fifo_event(FEV_FLIP);
+            e->put = s_fw_n * 4u; e->a = b;
+        } else if (kind == RSX_CAP_DISPBUF) {
+            fifo_run_close(); in_pages = 0;
+            FifoEvent* e = fifo_event(FEV_DISPBUF);
+            e->put = s_fw_n * 4u; e->a = s_fdisp_n;
+            s_fdisp = realloc(s_fdisp, (s_fdisp_n + 1) * sizeof *s_fdisp);
+            memcpy(s_fdisp[s_fdisp_n++], s_mem + p, 24); p += 24;
+        } else break;
+    }
+    fifo_run_close();
+    return 1;
+}
+static int fifo_init(void)
+{
+#ifdef _WIN32
+    vm_base = (u8*)VirtualAlloc(NULL, 0x100000000ull, MEM_RESERVE, PAGE_READWRITE);
+    if (!vm_base || !AddVectoredExceptionHandler(1, fifo_vm_fault)) return 0;
+#else
+    vm_base = (u8*)mmap(NULL, 0x100000000ull, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (vm_base == MAP_FAILED) return 0;
+#endif
+    cellGcm_syscall_bringup(0);
+    cellGcm_syscall_iomap(FIFO_EA, 0, FIFO_MAX);
+    g_gcm_label_write_hook = fifo_label_hook;
+    return 1;
+}
+static void fifo_drain(u32 put)
+{
+    vm_write32(FIFO_CONTROL, put);
+    for (int i = 0; i < 64 && vm_read32(FIFO_CONTROL + 4) != put; i++) cellGcm_rsx_process_fifo();
+    if (vm_read32(FIFO_CONTROL + 4) != put) {
+        fprintf(stderr, "[replay] the walker stopped at 0x%08X, put 0x%08X\n", vm_read32(FIFO_CONTROL + 4), put);
+        exit(1);
+    }
+}
+
 int main(int argc, char** argv)
 {
-    const char* cap = NULL; const char* out = NULL; const char* surf = NULL;
+    const char* cap = NULL; int fifo = 0; const char* out = NULL; const char* surf = NULL;
     long every = 1, last = 0, from = 0, bench = 0;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--out") && i + 1 < argc) out = argv[++i];
@@ -295,14 +499,18 @@ int main(int argc, char** argv)
         else if (!strcmp(argv[i], "--from") && i + 1 < argc) from = atol(argv[++i]);
         else if (!strcmp(argv[i], "--surf") && i + 1 < argc) surf = argv[++i];
         else if (!strcmp(argv[i], "--bench") && i + 1 < argc) bench = atol(argv[++i]);
+        else if (!strcmp(argv[i], "--fifo")) fifo = 1;
+        else if (!strcmp(argv[i], "--state")) s_fifo_state_only = 1;
         else if (argv[i][0] != '-' && !cap) cap = argv[i];
         else { fprintf(stderr, "unknown argument %s\n", argv[i]); return 2; }
     }
     if (!cap) {
-        fprintf(stderr, "usage: rsx_replay <capture> [--out <prefix>] [--every n] [--last n] [--from n] [--surf dir] [--bench n]\n");
+        fprintf(stderr, "usage: rsx_replay <capture> [--out <prefix>] [--every n] [--last n] [--from n] [--surf dir] [--bench n] [--fifo [--state]]\n");
         return 2;
     }
     if (every <= 0) every = 1;
+    s_fifo_state_only = s_fifo_state_only && fifo;
+    s_fifo_bench = bench > 0;
 
     /* First pass: how many presents, so --last can be honoured. */
     long total = 0;
@@ -378,7 +586,7 @@ int main(int argc, char** argv)
 
     s_gz = gzopen(cap, "rb");
     gzbuffer(s_gz, 1u << 20);
-    if (bench > 0) {
+    if (bench > 0 || fifo) {
         size_t cap_bytes = 64u << 20;
         s_mem = (u8*)malloc(cap_bytes);
         for (int n; s_mem && (n = gzread(s_gz, s_mem + s_mem_len, (unsigned)(cap_bytes - s_mem_len))) > 0;) {
@@ -387,7 +595,7 @@ int main(int argc, char** argv)
         }
         gzclose(s_gz);
         if (!s_mem) { fprintf(stderr, "out of memory for --bench\n"); return 1; }
-        fprintf(stderr, "[bench] %s: %.1f MB decompressed, %ld passes\n", cap, s_mem_len / 1048576.0, bench);
+        if (bench > 0) fprintf(stderr, "[bench] %s: %.1f MB decompressed, %ld passes\n", cap, s_mem_len / 1048576.0, bench);
     }
     const double tsc_t0 = now_s(); const u64 tsc_c0 = tsc_now();
 #ifdef _WIN32
@@ -403,7 +611,7 @@ int main(int argc, char** argv)
     }
 #endif
     for (long pass = 0; pass < (bench > 0 ? bench : 1); pass++) {
-    if (bench > 0) s_mem_pos = 0;
+    if (s_mem) s_mem_pos = 0;
 #ifdef _WIN32
     if (prof) s_prof_on = pass > 0;
 #endif
@@ -424,11 +632,41 @@ int main(int argc, char** argv)
         fprintf(stderr, "[replay] %s: %ld presents; writing %s from present %ld every %ld\n",
                 cap, total, out ? out : "(nothing)", from, every);
     free(regs); free(vp); free(cst);
+    if (fifo && pass == 0) {
+        setenv("GCM_SUBCH1_2D", "1", 0);   /* as the game these captures are of */
+        if (!fifo_init() || !fifo_build()) { fprintf(stderr, "--fifo: no guest memory, or the stream does not fit\n"); return 1; }
+        fprintf(stderr, "[replay] command buffer %.1f MB, %u page groups\n", s_fw_n * 4.0 / 1048576.0, s_fgroup_n);
+    }
     const double t0 = now_s();
     const u64 cyc0 = thread_cycles();
     u64 page_tsc = 0;
     long presents = 0; unsigned long long methods = 0, pages = 0;
-    for (;;) {
+    if (fifo) {
+        cellGcm_syscall_set_fifo(0, 0);
+        s_fseq = 0; s_fpage_tsc = 0; s_fpages_applied = 0;
+        for (u32 i = 0; i < s_fev_n; i++) {
+            const FifoEvent* e = &s_fev[i];
+            if (e->kind == FEV_PAGES) continue;
+            fifo_drain(e->put);
+            if (e->kind == FEV_DISPBUF) {
+                const u32* d = s_fdisp[e->a];
+                rsx_draw_engine_set_display_buffer(d[0], d[1], d[2], d[3], d[4], d[5]);
+                continue;
+            }
+            const int want = out && pass == 0 && presents >= from && ((presents - from) % every) == 0;
+            if (want) {
+                char path[1024];
+                snprintf(path, sizeof path, "%s.%06ld.ppm", out, presents);
+                setenv("RSX_REPLAY_DUMP_PATH", path, 1);
+            } else if (out) {
+                unsetenv("RSX_REPLAY_DUMP_PATH");
+            }
+            if (!s_fifo_state_only) rsx_draw_engine_fifo_flip(e->a);
+            presents++;
+        }
+        fifo_drain(s_fw_n * 4u);
+        page_tsc = s_fpage_tsc; pages = s_fpages_applied; methods = s_fw_n;
+    } else for (;;) {
         u8 kind; if (!rd(&kind, 1)) break;
         if (kind == RSX_CAP_END) break;
         if (kind == RSX_CAP_METHOD) {
