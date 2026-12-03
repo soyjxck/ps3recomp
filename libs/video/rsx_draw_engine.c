@@ -2682,8 +2682,10 @@ static const char* const kEngFixedPS =
  * cached shader is ready well inside that, so nothing changes for it -- and
  * a slow one is skipped until it is ready: the effect appears a few frames
  * late, the first time, instead of the game stopping. RSX_ASYNC_SHADERS=0 builds on the walker as
- * before. Metal and D3D12: both backends' pipeline_create are thread-safe. */
-#if defined(__APPLE__) || defined(_WIN32)
+ * before. Metal, D3D12 and Vulkan: their pipeline_create are thread-safe. On
+ * where one of them is what a port runs on: macOS, Windows and the consoles. */
+#if defined(__APPLE__) || defined(_WIN32) || defined(PS3RECOMP_HOST_CONSOLE)
+#define ENG_ASYNC_BUILDS 1
 #if defined(_WIN32)
 /* The pthread names the worker was written with, over Win32: an SRW lock,
  * condition variables and CreateThread. The timed wait takes a deadline the
@@ -2730,11 +2732,17 @@ typedef struct eng_pipe_job {
     u32 stride; rsx_be_format rt_fmt; u32 rt_count;
     u32 handle; int done;
     u32 frame;
+    int ahead;               /* of the list built ahead: nobody waits for it, the worker frees it */
     struct eng_pipe_job* next;
 } eng_pipe_job;
 static pj_mutex_t s_pj_mu = PJ_MUTEX_INIT;
 static pj_cond_t  s_pj_work = PJ_COND_INIT, s_pj_done = PJ_COND_INIT;
 static eng_pipe_job *s_pj_head, *s_pj_tail;
+/* RSX_GUEST_PREWARM's builds: taken only while no draw's is waiting. */
+static eng_pipe_job *s_pj_ahead_head, *s_pj_ahead_tail;
+static u32 s_pj_ahead_queued, s_pj_ahead_built, s_pj_ahead_failed;
+static int s_pj_ahead_all;   /* the whole list is queued */
+static struct timespec s_pj_ahead_t0;
 static int s_pj_started, s_pj_quit;
 #define PJ_MAX_THREADS 8
 static pj_thread_t s_pj_threads[PJ_MAX_THREADS];
@@ -2748,6 +2756,8 @@ static int eng_pipe_nthreads(void)
     if (n <= 0) {
 #if defined(_WIN32)
         SYSTEM_INFO si; GetSystemInfo(&si); n = (int)si.dwNumberOfProcessors - 2;
+#elif defined(PS3RECOMP_HOST_CONSOLE)
+        n = ps3_console_cpu_count() / 3;   /* the title's own threads want the rest */
 #else
         n = (int)sysconf(_SC_NPROCESSORS_ONLN) - 2;
 #endif
@@ -2777,22 +2787,40 @@ static void* eng_pipe_worker(void* arg)
 #endif
     for (;;) {
         pj_lock(&s_pj_mu);
-        while (!s_pj_head && !s_pj_quit) pj_wait(&s_pj_work, &s_pj_mu);
-        if (!s_pj_head) { pj_unlock(&s_pj_mu); return 0; }
+        while (!s_pj_head && !s_pj_ahead_head && !s_pj_quit) pj_wait(&s_pj_work, &s_pj_mu);
         eng_pipe_job* j = s_pj_head;
-        s_pj_head = j->next;
-        if (!s_pj_head) s_pj_tail = NULL;
+        if (j) {
+            s_pj_head = j->next;
+            if (!s_pj_head) s_pj_tail = NULL;
+        } else if (!s_pj_quit) {
+            j = s_pj_ahead_head;
+            s_pj_ahead_head = j->next;
+            if (!s_pj_ahead_head) s_pj_ahead_tail = NULL;
+        }
         pj_unlock(&s_pj_mu);
+        if (!j) return 0;   /* the end: what was left of the list is dropped (eng_pipe_stop) */
         struct timespec t0, t1;
         timespec_get(&t0, TIME_UTC);
         const u32 h = g.be->pipeline_create(g.be->user, j->vs, j->ps, &j->rs,
                                             &j->layout, j->stride, j->rt_fmt, j->rt_count);
         timespec_get(&t1, TIME_UTC);
         const double ms = (double)(t1.tv_sec - t0.tv_sec) * 1e3 + (double)(t1.tv_nsec - t0.tv_nsec) / 1e6;
-        if (ms >= 20.0)
+        if (ms >= 20.0 && !j->ahead)
             fprintf(stderr, "[pipe-slow] async build took %.1f ms (asked for in frame %u, ready in frame %u)%s\n",
                     ms, j->frame, g.frames, h ? "" : " -- FAILED");
         free(j->vs); free(j->ps); j->vs = j->ps = NULL;
+        if (j->ahead) {
+            free(j);
+            pj_lock(&s_pj_mu);
+            if (h) s_pj_ahead_built++; else s_pj_ahead_failed++;
+            const int last = s_pj_ahead_all && s_pj_ahead_built + s_pj_ahead_failed == s_pj_ahead_queued;
+            const u32 built = s_pj_ahead_built, queued = s_pj_ahead_queued;
+            pj_unlock(&s_pj_mu);
+            if (last)
+                fprintf(stderr, "[rsx engine] %u of %u listed pipelines built ahead, %.1f s after the engine came up\n", built,
+                        queued, (double)(t1.tv_sec - s_pj_ahead_t0.tv_sec) + (double)(t1.tv_nsec - s_pj_ahead_t0.tv_nsec) / 1e9);
+            continue;
+        }
         pj_lock(&s_pj_mu);
         j->handle = h;
         __atomic_store_n(&j->done, 1, __ATOMIC_RELEASE);
@@ -2800,10 +2828,9 @@ static void* eng_pipe_worker(void* arg)
         pj_unlock(&s_pj_mu);
     }
 }
-/* Queue a build and wait for it a little; the job is the entry's until done. */
-static eng_pipe_job* eng_pipe_submit(const char* vs, const char* ps, const rsx_be_render_state* rs,
-                                     const rsx_vertex_layout_plan* layout, u32 stride,
-                                     rsx_be_format rt_fmt, u32 rt_count)
+static eng_pipe_job* eng_pipe_job_new(const char* vs, const char* ps, const rsx_be_render_state* rs,
+                                      const rsx_vertex_layout_plan* layout, u32 stride,
+                                      rsx_be_format rt_fmt, u32 rt_count)
 {
     eng_pipe_job* j = (eng_pipe_job*)calloc(1, sizeof *j);
     if (!j) return NULL;
@@ -2811,7 +2838,11 @@ static eng_pipe_job* eng_pipe_submit(const char* vs, const char* ps, const rsx_b
     if (!j->vs || !j->ps) { free(j->vs); free(j->ps); free(j); return NULL; }
     j->rs = *rs; j->layout = *layout; j->stride = stride; j->rt_fmt = rt_fmt; j->rt_count = rt_count;
     j->frame = g.frames;
-    pj_lock(&s_pj_mu);
+    return j;
+}
+/* With the lock held: the workers, the first time. 0 when there are none. */
+static int eng_pipe_start_locked(void)
+{
     if (!s_pj_started) {
         s_pj_started = 1; s_pj_quit = 0;
         const int want = eng_pipe_nthreads();
@@ -2831,7 +2862,34 @@ static eng_pipe_job* eng_pipe_submit(const char* vs, const char* ps, const rsx_b
         }
         if (!s_pj_nthreads) s_pj_started = -1;
     }
-    if (s_pj_started < 0) { pj_unlock(&s_pj_mu); free(j->vs); free(j->ps); free(j); return NULL; }
+    return s_pj_started > 0;
+}
+/* Queue a build ahead of any draw that needs it. 1 when it was queued. */
+static int eng_pipe_ahead(const char* vs, const char* ps, const rsx_be_render_state* rs,
+                          const rsx_vertex_layout_plan* layout, u32 stride, rsx_be_format rt_fmt, u32 rt_count)
+{
+    eng_pipe_job* j = eng_pipe_job_new(vs, ps, rs, layout, stride, rt_fmt, rt_count);
+    if (!j) return 0;
+    j->ahead = 1;
+    pj_lock(&s_pj_mu);
+    if (!eng_pipe_start_locked()) { pj_unlock(&s_pj_mu); free(j->vs); free(j->ps); free(j); return 0; }
+    if (!s_pj_ahead_queued) timespec_get(&s_pj_ahead_t0, TIME_UTC);
+    s_pj_ahead_queued++;
+    if (s_pj_ahead_tail) s_pj_ahead_tail->next = j; else s_pj_ahead_head = j;
+    s_pj_ahead_tail = j;
+    pj_signal(&s_pj_work);
+    pj_unlock(&s_pj_mu);
+    return 1;
+}
+/* Queue a build and wait for it a little; the job is the entry's until done. */
+static eng_pipe_job* eng_pipe_submit(const char* vs, const char* ps, const rsx_be_render_state* rs,
+                                     const rsx_vertex_layout_plan* layout, u32 stride,
+                                     rsx_be_format rt_fmt, u32 rt_count)
+{
+    eng_pipe_job* j = eng_pipe_job_new(vs, ps, rs, layout, stride, rt_fmt, rt_count);
+    if (!j) return NULL;
+    pj_lock(&s_pj_mu);
+    if (!eng_pipe_start_locked()) { pj_unlock(&s_pj_mu); free(j->vs); free(j->ps); free(j); return NULL; }
     if (s_pj_tail) s_pj_tail->next = j; else s_pj_head = j;
     s_pj_tail = j;
     pj_signal(&s_pj_work);
@@ -2870,6 +2928,14 @@ static void eng_pipe_stop(void)
     }
     s_pj_nthreads = 0;
     s_pj_started = 0;
+    while (s_pj_ahead_head) {   /* not reached: nobody asked for them */
+        eng_pipe_job* j = s_pj_ahead_head;
+        s_pj_ahead_head = j->next;
+        free(j->vs); free(j->ps); free(j);
+    }
+    s_pj_ahead_tail = NULL;
+    s_pj_ahead_queued = s_pj_ahead_built = s_pj_ahead_failed = 0;
+    s_pj_ahead_all = 0;
 }
 /* An entry whose build is in flight: its handle once done (and the job
  * freed), else 0. */
@@ -3092,11 +3158,15 @@ static const char* gl_field(const char* line, const char* name)
     return p ? p + strlen(pat) : NULL;
 }
 
-/* RSX_GUEST_REBUILD=1: the list through the decompilers and the backend. */
-static void eng_guest_rebuild(void)
+/* RSX_GUEST_REBUILD=1: the list through the decompilers and the backend, and
+ * every build waited for. `ahead` (RSX_GUEST_PREWARM=<folder of a list>): the
+ * list queued for the build workers as the engine comes up, so that a title's
+ * pipelines are there before its first draw with them; a draw's own build
+ * still goes first. Only the decompiling is done here, before any draw. */
+static void eng_guest_rebuild(const char* dir, int ahead)
 {
-    const char* dir = eng_guest_dir();
     if (!dir) { fprintf(stderr, "[rsx engine] guest rebuild: no PS3RECOMP_GUEST_DIR / PS3RECOMP_DXBC_CACHE\n"); return; }
+    struct timespec t0; timespec_get(&t0, TIME_UTC);
     char path[1100];
     snprintf(path, sizeof path, "%s/guest_programs.bin", dir);
     FILE* f = fopen(path, "rb");
@@ -3109,7 +3179,7 @@ static void eng_guest_rebuild(void)
     f = fopen(path, "r");
     if (!f) { free(progs); return; }
     snprintf(path, sizeof path, "%s/guest_remap.txt", dir);
-    FILE* remap = fopen(path, "w");
+    FILE* remap = ahead ? NULL : fopen(path, "w");
     /* a program's bytes by its hash and kind: a walk of the records (few
      * thousand, once per line is fine for a tool) */
     #define GL_FIND(kind, hash, out_p, out_n) do { out_p = NULL; out_n = 0; \
@@ -3118,8 +3188,8 @@ static void eng_guest_rebuild(void)
             if ((char)(h4[1] >> 24) == (kind) && (((u64)h4[3] << 32) | h4[2]) == (hash)) { out_p = progs + o + 16; out_n = n_; break; } \
             o += 16 + (long)n_; } } while (0)
     static char line[16384];
-    u32 lines = 0, built = 0, failed = 0, missing = 0, changed = 0;
-#if defined(__APPLE__) || defined(_WIN32)
+    u32 lines = 0, built = 0, failed = 0, missing = 0, changed = 0, queued = 0;
+#if defined(ENG_ASYNC_BUILDS)
     eng_pipe_job** jobs = NULL; u32 njobs = 0, capjobs = 0;
 #endif
     while (fgets(line, sizeof line, f)) {
@@ -3197,7 +3267,12 @@ static void eng_guest_rebuild(void)
             changed++;
             fprintf(remap, "%016llx %016llx %016llx %016llx\n", ovs, (unsigned long long)nvs, ops, (unsigned long long)nps);
         }
-#if defined(__APPLE__) || defined(_WIN32)
+#if defined(ENG_ASYNC_BUILDS)
+        if (ahead) {
+            if (eng_pipe_ahead(s_vs_hlsl, s_ps_hlsl, &rs, &layout, layout.stride, (rsx_be_format)rtf, rtc)) queued++;
+            else failed++;
+            continue;
+        }
         if (eng_async_on()) {
             eng_pipe_job* j = eng_pipe_submit(s_vs_hlsl, s_ps_hlsl, &rs, &layout, layout.stride, (rsx_be_format)rtf, rtc);
             if (j) {
@@ -3212,7 +3287,7 @@ static void eng_guest_rebuild(void)
         else failed++;
     }
 #undef GL_FIND
-#if defined(__APPLE__) || defined(_WIN32)
+#if defined(ENG_ASYNC_BUILDS)
     for (u32 i = 0; i < njobs; i++) {
         while (!__atomic_load_n(&jobs[i]->done, __ATOMIC_ACQUIRE)) {
             pj_lock(&s_pj_mu);
@@ -3227,6 +3302,16 @@ static void eng_guest_rebuild(void)
     fclose(f);
     if (remap) fclose(remap);
     free(progs);
+    if (ahead) {
+#if defined(ENG_ASYNC_BUILDS)
+        pj_lock(&s_pj_mu); s_pj_ahead_all = 1; pj_unlock(&s_pj_mu);
+#endif
+        struct timespec t1; timespec_get(&t1, TIME_UTC);
+        fprintf(stderr, "[rsx engine] %u of %u listed pipelines decompiled in %.2f s and queued to be built ahead "
+                        "(%u failed, %u with a program missing)\n", queued, lines,
+                (double)(t1.tv_sec - t0.tv_sec) + (double)(t1.tv_nsec - t0.tv_nsec) / 1e9, failed, missing);
+        return;
+    }
     fprintf(stderr, "[rsx engine] guest rebuild: %u pipelines listed, %u built, %u failed, %u with a program missing; "
                     "%u now translate differently (guest_remap.txt)\n", lines, built, failed, missing, changed);
 }
@@ -3472,7 +3557,7 @@ key_done:;
                              ucp, vp_bb, layout, rt_fmt, rt_count, rs);
     }
     struct eng_pipe_job* job = NULL;
-#if defined(__APPLE__) || defined(_WIN32)
+#if defined(ENG_ASYNC_BUILDS)
     if (vi > 0 && fi > 0 && !fixed && eng_async_on()) {
         job = eng_pipe_submit(s_vs_hlsl, s_ps_hlsl, rs, layout, layout->stride, rt_fmt, rt_count);
         if (job && __atomic_load_n(&job->done, __ATOMIC_ACQUIRE)) {
@@ -5921,7 +6006,11 @@ int rsx_draw_engine_init(u32 width, u32 height)
     /* RSX_GUEST_REBUILD=1: a tool run -- the guest pipeline list made again
      * through the current decompilers and backend, then the process ends. */
     { const char* rb = getenv("RSX_GUEST_REBUILD");
-      if (rb && rb[0] == '1') { eng_guest_rebuild(); fflush(stdout); fflush(stderr); exit(0); } }
+      if (rb && rb[0] == '1') { eng_guest_rebuild(eng_guest_dir(), 0); fflush(stdout); fflush(stderr); exit(0); } }
+#if defined(ENG_ASYNC_BUILDS)
+    { const char* list = getenv("RSX_GUEST_PREWARM");
+      if (list && *list && eng_async_on()) eng_guest_rebuild(list, 1); }
+#endif
     return 0;
 }
 

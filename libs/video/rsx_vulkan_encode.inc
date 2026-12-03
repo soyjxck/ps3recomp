@@ -276,6 +276,7 @@ static void eng_snap_stats_frame(void)
  * read keeps reading the targets. A target written outside such a pass has
  * a stale twin: refreshed from it (a depth twin cleared) before its next. */
 static VkPipeline eng_helper_pso(VkShaderModule ps, VkFormat rt);   /* below */
+static VkPipeline eng_helper_pso_n(VkShaderModule ps, VkFormat rt, VkSampleCountFlagBits samples);
 static int eng_ms_want(void)
 {
     const int m = rsx_aa_mode();
@@ -327,11 +328,7 @@ static VkPipeline eng_ms_refresh_pso(VkFormat f)
 {
     static struct { VkFormat f; u32 n; VkPipeline pso; } cache[16]; static u32 nc;
     for (u32 i = 0; i < nc; i++) if (cache[i].f == f && cache[i].n == s_ms_n) return cache[i].pso;
-    AcquireSRWLockExclusive(&s_pipe_lock);
-    s_build_samples = (VkSampleCountFlagBits)s_ms_n;
-    const VkPipeline pso = eng_helper_pso(s_helper_ps_copy, f);
-    s_build_samples = VK_SAMPLE_COUNT_1_BIT;
-    ReleaseSRWLockExclusive(&s_pipe_lock);
+    const VkPipeline pso = eng_helper_pso_n(s_helper_ps_copy, f, (VkSampleCountFlagBits)s_ms_n);
     if (nc < 16) { cache[nc].f = f; cache[nc].n = s_ms_n; cache[nc].pso = pso; nc++; }
     return pso;
 }
@@ -393,9 +390,7 @@ static VkPipeline eng_pso_ms(u32 pipeline, int cls)
     if (p->failedms[cls] || !p->vs) return VK_NULL_HANDLE;
     AcquireSRWLockExclusive(&s_pipe_lock);
     if (!p->psoms[cls] && !p->failedms[cls]) {
-        s_build_samples = (VkSampleCountFlagBits)s_ms_n;
-        p->psoms[cls] = p->fs ? eng_build_pso(p, cls, p->fs) : VK_NULL_HANDLE;
-        s_build_samples = VK_SAMPLE_COUNT_1_BIT;
+        p->psoms[cls] = p->fs ? eng_build_pso(p, cls, p->fs, (VkSampleCountFlagBits)s_ms_n, 0) : VK_NULL_HANDLE;
         if (!p->psoms[cls]) p->failedms[cls] = 1;
     }
     ReleaseSRWLockExclusive(&s_pipe_lock);
@@ -460,9 +455,7 @@ static VkPipeline eng_pso_plane(u32 pipeline, int cls, int unscaled)
     if (p->failedh[cls]) return VK_NULL_HANDLE;
     AcquireSRWLockExclusive(&s_pipe_lock);
     if (!p->psoh[cls] && !p->failedh[cls]) {
-        s_build_plane = 1;
-        p->psoh[cls] = p->fs ? eng_build_pso(p, cls, p->fs) : VK_NULL_HANDLE;
-        s_build_plane = 0;
+        p->psoh[cls] = p->fs ? eng_build_pso(p, cls, p->fs, VK_SAMPLE_COUNT_1_BIT, 1) : VK_NULL_HANDLE;
         if (!p->psoh[cls]) {
             p->failedh[cls] = 1;
             fprintf(stderr, "[rsx engine/vulkan] HDR: highlight-plane pipeline failed (pipeline %u)\n", pipeline);
@@ -1486,14 +1479,18 @@ static const char kHelperCopyPS[] =
     "struct VSOut { float4 pos : SV_Position; float2 uv : TEXCOORD0; };\n"
     "float4 main(VSOut i) : SV_Target { return src.Load(int3(i.pos.xy, 0)); }\n";
 
-static VkPipeline eng_helper_pso(VkShaderModule ps, VkFormat rt)
+static VkPipeline eng_helper_pso_n(VkShaderModule ps, VkFormat rt, VkSampleCountFlagBits samples)
 {
     if (!s_helper_vs || !ps) return VK_NULL_HANDLE;
     EngPipeline p; memset(&p, 0, sizeof p);
     p.vs = s_helper_vs; p.fs = ps; p.nattr = 0; p.stride = 16; p.rt_count = 1; p.rt_fmt = rt;
     p.rs.color_mask = 0xFFFFFFFFu;
     p.no_depth = 1;
-    return eng_build_pso(&p, 2, ps);
+    return eng_build_pso(&p, 2, ps, samples, 0);
+}
+static VkPipeline eng_helper_pso(VkShaderModule ps, VkFormat rt)
+{
+    return eng_helper_pso_n(ps, rt, VK_SAMPLE_COUNT_1_BIT);
 }
 
 static int eng_init_device(void)
@@ -1981,6 +1978,7 @@ static void eng_rescale(void)
 {
     vkDeviceWaitIdle(s_dev);
     AcquireSRWLockExclusive(&s_pipe_lock);
+    __atomic_add_fetch(&s_pipe_gen, 1u, __ATOMIC_RELEASE);   /* builds in progress are of the old resolution */
     u32 np = 0;
     for (u32 i = 0; i < s_pipe_count; i++) {
         EngPipeline* p = &s_pipe[i];
