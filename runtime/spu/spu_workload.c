@@ -968,35 +968,51 @@ __declspec(thread) int g_spu_job_ls_discard;
 _Thread_local int g_spu_job_ls_discard;
 #endif
 
-/* A pool thread keeps one local store for every task it runs, cleared per
- * task: calloc's fresh pages cost a page fault per 16 KiB on first touch, on
- * ~1000 Havok tasks a second in Drakengard 3's destruction scene. A thread
- * per task (SPU_TASK_POOL=0) still callocs and frees. */
+/* A pool thread keeps one SPU context for every task it runs. The task's
+ * program is loaded straight into that context's local store: the store used
+ * to be made beside it and copied in, a quarter of a megabyte a task. And the
+ * store is cleared when a task has ended, not when the next one starts: the
+ * next one's start is what a PPU thread waits for (Drakengard 3's game thread
+ * waits for PhysX, whose steps are ten and more tasks one after another). A
+ * thread per task (SPU_TASK_POOL=0) still callocs and frees a store. */
 #ifdef _WIN32
 static __declspec(thread) int t_spu_pool_thread;
-static __declspec(thread) uint8_t* t_spu_ls_scratch;
+static __declspec(thread) spu_context* t_spu_ctx;
+static __declspec(thread) int t_spu_ls_clean;
 #else
 static _Thread_local int t_spu_pool_thread;
-static _Thread_local uint8_t* t_spu_ls_scratch;
+static _Thread_local spu_context* t_spu_ctx;
+static _Thread_local int t_spu_ls_clean;
 #endif
+static spu_context* spu_task_ctx(void)
+{
+    if (!t_spu_pool_thread) return NULL;
+    if (!t_spu_ctx) {
+#ifdef _WIN32
+        t_spu_ctx = (spu_context*)_aligned_malloc(sizeof *t_spu_ctx, 128);
+#else
+        void* p = NULL;
+        if (posix_memalign(&p, 128, sizeof *t_spu_ctx) == 0) t_spu_ctx = (spu_context*)p;
+#endif
+    }
+    return t_spu_ctx;
+}
 static uint8_t* spu_task_ls_get(void)
 {
-    if (t_spu_pool_thread) {
-        if (!t_spu_ls_scratch) {
-#ifdef _WIN32
-            t_spu_ls_scratch = (uint8_t*)_aligned_malloc(SPU_LS_SIZE, 128);
-#else
-            void* p = NULL;
-            if (posix_memalign(&p, 128, SPU_LS_SIZE) == 0) t_spu_ls_scratch = (uint8_t*)p;
-#endif
-        }
-        if (t_spu_ls_scratch) { memset(t_spu_ls_scratch, 0, SPU_LS_SIZE); return t_spu_ls_scratch; }
-    }
-    return (uint8_t*)calloc(1, SPU_LS_SIZE);
+    spu_context* c = spu_task_ctx();
+    if (!c) return (uint8_t*)calloc(1, SPU_LS_SIZE);
+    if (!t_spu_ls_clean) memset(c->ls_store, 0, SPU_LS_SIZE);
+    t_spu_ls_clean = 0;
+    return c->ls_store;
 }
 static void spu_task_ls_put(uint8_t* ls)
 {
-    if (ls && ls != t_spu_ls_scratch) free(ls);
+    if (t_spu_ctx && ls == t_spu_ctx->ls_store) {
+        memset(ls, 0, SPU_LS_SIZE);
+        t_spu_ls_clean = 1;
+    } else {
+        free(ls);
+    }
 }
 
 static void spu_async_run(spu_async_job* j)
@@ -1078,7 +1094,7 @@ static void spu_async_run(spu_async_job* j)
                                                      j->args_ea, 23, 1, j->have_r3 ? j->r3 : 0, 0);
                 fprintf(stderr, "[cri] taskset policy RETURNED rc=%d\n", prc);
                 fflush(stderr);
-                free(ls); free(j); return;
+                spu_task_ls_put(ls); free(j); return;
             }
             /* YDKJ HLE cri-task path (image 22, cri_mpvps3spurs.elf): the real
              * SPURS kernel/policy would build the task's SpursTasksetContext (LS
@@ -1296,7 +1312,10 @@ static void spu_async_run(spu_async_job* j)
             /* The local store is not read after this run (no persistent slot,
              * no dump, not the cri task's resume loop): skip copying it out. */
             g_spu_job_ls_discard = !ts_slot && j->image_id != spu_cri_image() && !getenv("SPU_LS_DUMP");
-            int32_t rc = spu_run_lifted_job_abi(j->fn, ls, j->args_ea, j->image_id,
+            int32_t rc = t_spu_ctx && ls == t_spu_ctx->ls_store && j->image_id != spu_cri_image()
+                       ? spu_run_lifted_job_on(t_spu_ctx, j->fn, ls, j->args_ea, j->image_id,
+                                               1, j->have_r3 ? j->r3 : 0, 0)
+                       : spu_run_lifted_job_abi(j->fn, ls, j->args_ea, j->image_id,
                                                 1, j->have_r3 ? j->r3 : 0, 0);
             g_spu_job_ls_discard = 0;
             if (j->t_submit) spu_task_stats_add(j->image_id, j->taskset_ea, j->t_submit, t_begin, t_loaded, t_turn,
@@ -1432,6 +1451,17 @@ static void* spu_async_thread(void* p)
 }
 #endif
 
+/* SPU_TASK_NAMES=1: a pool thread is renamed "spu img <n>" for each task image
+ * it runs, for a profiler that goes by thread names. Off, as a rename is a
+ * system call before the task starts, which somebody is waiting for; all pool
+ * threads are then "spu task". */
+static int spu_task_names(void)
+{
+    static int on = -1;
+    if (on < 0) on = getenv("SPU_TASK_NAMES") ? 1 : 0;
+    return on;
+}
+
 #ifdef _WIN32
 /* The pool described below, for Windows. It was POSIX-only, so Windows went
  * on creating a thread per task: CreateThread with a 256 MB reservation, the
@@ -1465,6 +1495,7 @@ static DWORD WINAPI spu_pool_thread(LPVOID p)
     /* Handler headroom for a stack overflow in lifted SPU code, as in
      * spu_async_thread. */
     { ULONG g = 256 * 1024; SetThreadStackGuarantee(&g); }
+    SetThreadDescription(GetCurrentThread(), L"spu task");
     for (;;) {
         AcquireSRWLockExclusive(&w->mu);
         while (!w->job) SleepConditionVariableSRW(&w->cv, &w->mu, INFINITE, 0);
@@ -1473,7 +1504,7 @@ static DWORD WINAPI spu_pool_thread(LPVOID p)
         ReleaseSRWLockExclusive(&w->mu);
         extern void spu_task_begin(void);
         spu_task_begin();
-        if (j->image_id != named_image) {
+        if (spu_task_names() && j->image_id != named_image) {
             wchar_t nm[32]; swprintf(nm, 32, L"spu img %d", j->image_id);
             SetThreadDescription(GetCurrentThread(), nm);
             named_image = j->image_id;
@@ -1576,7 +1607,14 @@ static void spu_forget_own_stack(void)
 static void* spu_pool_thread(void* p)
 {
     spu_pool_worker* w = (spu_pool_worker*)p;
+    int named_image = -1;
     t_spu_pool_thread = 1;
+#if defined(__linux__)
+    pthread_setname_np(pthread_self(), "spu task");
+#elif defined(__APPLE__)
+    pthread_setname_np("spu task");
+#endif
+    (void)named_image;
     for (;;) {
         pthread_mutex_lock(&w->mu);
         while (!w->job) pthread_cond_wait(&w->cv, &w->mu);
@@ -1586,10 +1624,16 @@ static void* spu_pool_thread(void* p)
         extern void spu_task_begin(void);
         spu_task_begin();
 #if defined(__linux__)
-        { char nm[16]; snprintf(nm, sizeof nm, "spu img %d", j->image_id); pthread_setname_np(pthread_self(), nm); }
+        if (spu_task_names() && j->image_id != named_image) {
+            char nm[16]; snprintf(nm, sizeof nm, "spu img %d", j->image_id); pthread_setname_np(pthread_self(), nm);
+            named_image = j->image_id;
+        }
 #endif
 #if defined(__APPLE__)
-        { char nm[32]; snprintf(nm, sizeof nm, "spu img %d", j->image_id); pthread_setname_np(nm); }
+        if (spu_task_names() && j->image_id != named_image) {
+            char nm[32]; snprintf(nm, sizeof nm, "spu img %d", j->image_id); pthread_setname_np(nm);
+            named_image = j->image_id;
+        }
         /* SPU_QOS_INTERACTIVE=<image id>[,...]: those images' tasks run at
          * user-interactive QoS -- an audio mixer, which must finish each block
          * in time however busy the rest of the machine is (see
