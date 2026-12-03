@@ -264,6 +264,7 @@ typedef struct {
     ID3DBlob* ps2;
     ID3D12PipelineState* pso2[3];
     int failed2[3];
+    u32 vs_blocks;   /* the vertex constants its vertex program reads (eng_vs_blocks) */
     /* Object motion (eng_velocity_draw): the vertex program's text, kept
      * while a temporal upscaler is on, and the build that runs it on this
      * frame's and the last frame's constants, by topology class. */
@@ -471,6 +472,8 @@ static u32 s_obj_count, s_obj_free[ENG_MAX_OBJECTS], s_obj_free_count;
 static EngPipeline s_pipe[ENG_MAX_PIPES]; static u32 s_pipe_count;
 static EngBlob s_blob[ENG_MAX_BLOBS]; static u32 s_blob_count;
 static EngSampler s_samp[ENG_MAX_SAMPLERS]; static u32 s_samp_count;
+#define ENG_SAMP_HASH 1024u              /* 2^10: the shift in eng_sampler_slot */
+static u16 s_samp_hash[ENG_SAMP_HASH];   /* sampler + 1 by its key; at most a quarter full */
 static EngView s_view[ENG_MAX_VIEWS]; static u32 s_view_count;
 static u32 s_rec_count, s_dropped;   /* records in the batch being recorded (s_wb) */
 static EngRecord s_pending;
@@ -1004,9 +1007,11 @@ static u64 eng_retire_fence(void) { return s_fence_value + (s_rec_count ? ENG_FE
 static void eng_collect_retired(void)
 {
     u32 k = 0;
+    if (s_rec_count || !s_retired_count) return;
+    const u64 done = CALL0(s_fence, GetCompletedValue);
     for (u32 i = 0; i < s_retired_count; i++) {
         const u32 h = s_retired[i];
-        if (s_rec_count || !fence_done(s_retired_fence[i])) { s_retired[k] = h; s_retired_fence[k] = s_retired_fence[i]; k++; continue; }
+        if (s_retired_fence[i] > done) { s_retired[k] = h; s_retired_fence[k] = s_retired_fence[i]; k++; continue; }
         EngObj* o = &s_obj[h - 1];
         if (o->kind == OBJ_SNAPSHOT && o->has_rtv && s_snap_pool_n < ENG_SNAP_POOL) {
             s_snap_pool[s_snap_pool_n].res = o->res; s_snap_pool[s_snap_pool_n].fmt = o->fmt;
@@ -1345,11 +1350,15 @@ static u32 eng_buffer_wrap(void* user, void* data, u32 bytes)
 }
 
 static u64 s_buf_retired_fence[ENG_MAX_BUFS];
+static u32 s_buf_ret[ENG_MAX_BUFS], s_buf_ret_n;   /* the retired ones */
 static void eng_collect_retired_buffers(void)
 {
-    if (s_rec_count) return;
-    for (u32 i = 0; i < s_buf_count; i++) {
-        if (!s_buf_retired[i] || !fence_done(s_buf_retired_fence[i])) continue;
+    if (s_rec_count || !s_buf_ret_n) return;
+    const u64 done = CALL0(s_fence, GetCompletedValue);
+    u32 keep = 0;
+    for (u32 k = 0; k < s_buf_ret_n; k++) {
+        const u32 i = s_buf_ret[k];
+        if (s_buf_retired_fence[i] > done) { s_buf_ret[keep++] = i; continue; }
         s_buf_retired[i] = 0;
         if (s_buf_page[i]) {
             vb_page_done(s_buf_page[i], s_buf_off[i], s_buf_cap[i]);
@@ -1363,6 +1372,7 @@ static void eng_collect_retired_buffers(void)
         }
         s_buf_free[s_buf_free_count++] = i;
     }
+    s_buf_ret_n = keep;
 }
 static void eng_buffer_release(void* user, u32 h)
 {
@@ -1370,6 +1380,7 @@ static void eng_buffer_release(void* user, u32 h)
     if (!h || h > s_buf_count || !s_buf[h - 1] || s_buf_retired[h - 1]) return;
     s_buf_retired[h - 1] = 1;
     s_buf_retired_fence[h - 1] = eng_retire_fence();
+    s_buf_ret[s_buf_ret_n++] = h - 1;   /* (once each: at most the table) */
 }
 
 /* ---- window ---------------------------------------------------------------- */
@@ -2595,6 +2606,7 @@ static void eng_shutdown(void* user)
     s_pipe_count = 0;
     for (u32 i = 0; i < s_blob_count; i++) RELEASE(s_blob[i].blob);
     s_blob_count = s_samp_count = s_view_count = s_rec_count = 0;
+    memset(s_samp_hash, 0, sizeof s_samp_hash);
     for (u32 i = 0; i < s_buf_count; i++) { if (s_buf_page[i]) s_buf[i] = NULL; else RELEASE(s_buf[i]); }
     memset(s_buf_page, 0, sizeof s_buf_page);
     for (u32 i = 0; i < VB_PAGES; i++) {
@@ -2603,7 +2615,7 @@ static void eng_shutdown(void* user)
     }
     for (u32 i = 0; i < s_buf_pool_n; i++) RELEASE(s_buf_pool[i].res);
     s_buf_pool_n = 0; s_buf_pool_bytes = 0;
-    s_buf_count = s_buf_free_count = 0; memset(s_buf_retired, 0, sizeof s_buf_retired);
+    s_buf_count = s_buf_free_count = s_buf_ret_n = 0; memset(s_buf_retired, 0, sizeof s_buf_retired);
     for (int i = 0; i < ENG_STAGE_POOL; i++) eng_stage_free(&s_stage[i]);
     for (int i = 0; i < ENG_BATCHES; i++) s_batch[i].chain_n = 0;
     for (int i = 0; i < ENG_MAX_SUBMITS; i++) { free(s_sub[i].q_vis); free(s_sub[i].reports); memset(&s_sub[i], 0, sizeof s_sub[i]); }
@@ -3017,6 +3029,27 @@ static ID3DBlob* eng_fp_blob_at(const char* ps_hlsl, float scale)
 }
 static ID3DBlob* eng_fp_blob(const char* ps_hlsl) { return eng_fp_blob_at(ps_hlsl, s_scale); }
 
+/* The vertex constants a vertex program's text reads, a bit for every
+ * ENG_VS_BLOCK rows of vp_c: all of them if it indexes them by an address
+ * register, or is not of the decompiler's shape. */
+#define ENG_VS_BLOCK      32u
+#define ENG_VS_BLOCKS_ALL 0xFFFFu
+static u32 eng_vs_blocks(const char* vs)
+{
+    static const char kDecl[] = "float4 vp_c[512];";
+    u32 m = 0;
+    int decl = 0;
+    for (const char* q = vs; q && (q = strstr(q, "vp_c")) != NULL; q += 4) {
+        if (q >= vs + 7 && !strncmp(q - 7, kDecl, sizeof kDecl - 1)) { decl++; continue; }
+        if (q[4] != '[' || q[5] < '0' || q[5] > '9') return ENG_VS_BLOCKS_ALL;
+        char* end;
+        const unsigned long row = strtoul(q + 5, &end, 10);
+        if (*end != ']' || row > 511u) return ENG_VS_BLOCKS_ALL;
+        m |= 1u << (row / ENG_VS_BLOCK);
+    }
+    return decl == 1 ? m : ENG_VS_BLOCKS_ALL;
+}
+
 /* The entry, from shaders already compiled (eng_pipeline_create). */
 static u32 eng_pipeline_create_locked(ID3DBlob* vs, ID3DBlob* ps, const char* vs_hlsl, const char* ps_hlsl,
                                       const rsx_be_render_state* rs,
@@ -3034,6 +3067,7 @@ static u32 eng_pipeline_create_locked(ID3DBlob* vs, ID3DBlob* ps, const char* vs
     CALL0(vs, AddRef); CALL0(ps, AddRef);
     p->vs = vs; p->ps = ps;
     if (wp) p->ps_plain = _strdup(ps_hlsl);   /* at any scale: a rescale rebuilds from it */
+    p->vs_blocks = eng_vs_blocks(vs_hlsl);
     if (g_rsx_motion_on && vs_hlsl) p->vs_text = _strdup(vs_hlsl);
     p->hdr_plane = strstr(ps_hlsl, "rsx_hdr_plane") != NULL;
     /* Input slot i carries attribute attrs[i] at i*16: the layout SLOT, as
@@ -3325,8 +3359,9 @@ static int eng_sampler_slot(const rsx_be_sampler_desc* d, int aniso_ok)
                   | ((u64)d->wrap_s << 4) | ((u64)d->wrap_t << 8) | ((u64)d->wrap_r << 12)
                   | ((u64)(u32)(d->min_lod * 256.0f) << 16)
                   | ((u64)(u32)(d->max_lod * 256.0f) << 32);
-    for (u32 i = 0; i < s_samp_count; i++)
-        if (s_samp[i].key == key) return (int)i;
+    u32 hi = (u32)((key * 0x9E3779B97F4A7C15ull) >> 54);
+    for (; s_samp_hash[hi]; hi = (hi + 1u) & (ENG_SAMP_HASH - 1u))
+        if (s_samp[s_samp_hash[hi] - 1].key == key) return (int)s_samp_hash[hi] - 1;
     if (s_samp_count >= ENG_MAX_SAMPLERS) return -1;
     D3D12_SAMPLER_DESC sd = {0};
     const D3D12_FILTER_TYPE mnf = d->min_linear ? D3D12_FILTER_TYPE_LINEAR : D3D12_FILTER_TYPE_POINT;
@@ -3348,6 +3383,7 @@ static int eng_sampler_slot(const rsx_be_sampler_desc* d, int aniso_ok)
     const int slot = (int)s_samp_count++;
     CALL(s_dev, CreateSampler, &sd, cpu_handle(s_smp_cpu, s_smp_step, (u32)slot + 1));
     s_samp[slot].key = key;
+    s_samp_hash[hi] = (u16)(slot + 1);
     return slot;
 }
 
@@ -3393,10 +3429,43 @@ static void eng_bind_targets(void* user, const u32* surfaces, u32 count, u32 dep
 }
 static void eng_bind_pipeline(void* user, u32 pipeline) { (void)user; s_pending.pipeline = pipeline; }
 
+/* The vertex constants are 512 rows and a few of the engine's own after them,
+ * 8 KiB into write-combined memory for nearly every draw; most programs read
+ * a few dozen rows. Of the block, what the draw's program reads is written
+ * (EngPipeline.vs_blocks); the rest of it is never read. A later draw takes
+ * the same block (reuse_vs_constants) only if what its program reads is
+ * there. RSX_VS_PART=0: all of it every time. */
+static u32 s_vs_cb_blocks, s_vs_cb_more;
+static int s_vs_part = -1;
+static u32 eng_vs_need(void)
+{
+    if (s_vs_part < 0) { const char* e = getenv("RSX_VS_PART"); s_vs_part = !(e && e[0] == '0'); }
+    const u32 p = s_pending.pipeline;
+    return s_vs_part && p && p <= s_pipe_count ? s_pipe[p - 1].vs_blocks : ENG_VS_BLOCKS_ALL;
+}
 static void eng_bind_vs_constants(void* user, const void* data, u32 bytes)
 {
     (void)user;
-    if (!eng_stage_copy(data, bytes, &s_pending.vs_cb_off)) bytes = 0;
+    const u32 rows = 512u * 16u, step = ENG_VS_BLOCK * 16u;
+    /* (a program that did not find its rows in the block before this one:
+     * what both read, so that the next of either finds its own) */
+    u32 need = eng_vs_need() | (s_vs_cb_seq == s_submit_seq ? s_vs_cb_more : 0u);
+    if (bytes < rows) need = ENG_VS_BLOCKS_ALL;
+    s_vs_cb_more = 0;
+    if (need == ENG_VS_BLOCKS_ALL) {
+        if (!eng_stage_copy(data, bytes, &s_pending.vs_cb_off)) bytes = 0;
+    } else if (eng_stage_reserve(bytes, &s_pending.vs_cb_off)) {
+        u8* dst = eng_stage_ptr(s_pending.vs_cb_off);
+        for (u32 b = 0; b < 16u;) {
+            if (!((need >> b) & 1u)) { b++; continue; }
+            u32 e = b + 1u;
+            while (e < 16u && ((need >> e) & 1u)) e++;
+            memcpy(dst + b * step, (const u8*)data + b * step, (size_t)(e - b) * step);
+            b = e;
+        }
+        if (bytes > rows) memcpy(dst + rows, (const u8*)data + rows, bytes - rows);
+    } else bytes = 0;
+    s_vs_cb_blocks = need;
     s_pending.vs_cb_bytes = bytes;
     s_vs_cb_seq = s_submit_seq;        /* read after the copy: it may have submitted */
     s_vs_cb_off = s_pending.vs_cb_off;
@@ -3406,6 +3475,7 @@ static int eng_reuse_vs_constants(void* user)
 {
     (void)user;
     if (s_vs_cb_seq != s_submit_seq || !s_vs_cb_bytes) return 0;
+    if (eng_vs_need() & ~s_vs_cb_blocks) { s_vs_cb_more = s_vs_cb_blocks; return 0; }
     s_pending.vs_cb_off = s_vs_cb_off;
     s_pending.vs_cb_bytes = s_vs_cb_bytes;
     return 1;
@@ -3426,17 +3496,25 @@ static void eng_bind_ps_constants(void* user, const void* data, u32 bytes)
 static void eng_bind_textures(void* user, const u32* textures, const rsx_be_sampler_desc* samplers, u32 mask)
 {
     (void)user;
-    for (u32 u = 0; u < RSX_BE_MAX_TEXTURES; u++) {
-        s_pending.tex[u]  = ((mask >> u) & 1u) ? textures[u] : 0;
-        s_pending.samp[u] = ((mask >> u) & 1u) ? eng_sampler_slot(&samplers[u], eng_aniso_tex(textures[u])) : -1;
+    memset(s_pending.tex, 0, sizeof s_pending.tex);
+    memset(s_pending.samp, 0xFF, sizeof s_pending.samp);   /* -1 */
+    mask &= (1u << RSX_BE_MAX_TEXTURES) - 1u;
+    for (unsigned long u; mask; mask &= mask - 1u) {
+        _BitScanForward(&u, mask);
+        s_pending.tex[u]  = textures[u];
+        s_pending.samp[u] = eng_sampler_slot(&samplers[u], eng_aniso_tex(textures[u]));
     }
 }
 static void eng_bind_vertex_textures(void* user, const u32* textures, const rsx_be_sampler_desc* samplers, u32 mask)
 {
     (void)user;
-    for (u32 u = 0; u < RSX_BE_MAX_VERTEX_TEXTURES; u++) {
-        s_pending.vtex[u]  = ((mask >> u) & 1u) ? textures[u] : 0;
-        s_pending.vsamp[u] = ((mask >> u) & 1u) ? eng_sampler_slot(&samplers[u], 0) : -1;
+    memset(s_pending.vtex, 0, sizeof s_pending.vtex);
+    memset(s_pending.vsamp, 0xFF, sizeof s_pending.vsamp);
+    mask &= (1u << RSX_BE_MAX_VERTEX_TEXTURES) - 1u;
+    for (unsigned long u; mask; mask &= mask - 1u) {
+        _BitScanForward(&u, mask);
+        s_pending.vtex[u]  = textures[u];
+        s_pending.vsamp[u] = eng_sampler_slot(&samplers[u], 0);
     }
 }
 /* Viewport and scissor are kept in guest pixels; eng_vp_sc scales them for
@@ -6046,7 +6124,7 @@ static void eng_enc_wait_tock(void)
  * batch being recorded may have its list open, and it is the caller's. */
 static void eng_enc_drain(void)
 {
-    if (!s_enc_on) return;
+    if (!s_enc_on || GetCurrentThreadId() == s_enc_tid) return;
     eng_enc_publish();
     eng_enc_wait_tock();
 }
