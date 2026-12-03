@@ -660,13 +660,49 @@ static VkPipeline eng_pso_plane(u32 pipeline, int cls, int unscaled)
  * is made, stands behind all that was handed over before it. Where a pass
  * ends by itself, or in the middle of one that has gone on as long again. */
 static u32 s_part, s_part_recs; static int s_may_split;
+/* The copies into kept buffers (eng_copy_later) up to `upto`, in a command
+ * buffer that is submitted ahead of the part's own. A copy's buffer is named
+ * by no draw submitted before: one that comes ahead of every draw of its part
+ * is in time. */
+static u32 s_copied; static int s_pre_open;
+static void eng_pre_copies(u32 upto)
+{
+    if (s_copied == upto) return;
+    const VkCommandBuffer pre = s_precmd[s_slot][s_part];
+    if (!s_pre_open) {
+        VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+        bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        vkBeginCommandBuffer(pre, &bi);
+        s_pre_open = 1;
+    }
+    for (; s_copied < upto; s_copied++) {
+        const EngStage* st = eng_stage_at(s_copy[s_copied].from);
+        if (!st) continue;
+        const VkBufferCopy c = { s_copy[s_copied].from - st->base, 0, s_copy[s_copied].bytes };
+        vkCmdCopyBuffer(pre, st->buf, s_copy[s_copied].dst, 1, &c);
+    }
+}
+/* What a part is submitted as: its copies, if it has any, and itself. */
+static u32 eng_part_buffers(VkCommandBuffer out[2])
+{
+    if (!s_pre_open) { out[0] = s_cmd; return 1; }
+    out[0] = s_precmd[s_slot][s_part]; out[1] = s_cmd;
+    VkMemoryBarrier mb = { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+    mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    mb.dstAccessMask = VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_INDEX_READ_BIT;
+    vkCmdPipelineBarrier(out[0], VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_VERTEX_INPUT_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
+    vkEndCommandBuffer(out[0]);
+    s_pre_open = 0;
+    return 2;
+}
 static void eng_split(void)
 {
     render_end();
     bar_flush();
     vkEndCommandBuffer(s_cmd);
     VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
-    si.commandBufferCount = 1; si.pCommandBuffers = &s_cmd;
+    VkCommandBuffer cb[2];
+    si.commandBufferCount = eng_part_buffers(cb); si.pCommandBuffers = cb;
     const VkResult r = vkQueueSubmit(s_queue, 1, &si, VK_NULL_HANDLE);
     if (r != VK_SUCCESS) { static int n = 0; if (n < 8 && ++n) fprintf(stderr, "[rsx engine/vulkan] early submit failed: %d\n", (int)r); }
     s_cmd = s_cmdbuf[s_slot][++s_part];
@@ -1204,6 +1240,14 @@ static void eng_poll_submits(void)
         }
         for (u32 k = 0; k < s->n_reports; k++)
             rsx_draw_engine_query_result(s->reports[k].index, s_vis_count[s->reports[k].slot]);
+        if (s_tspool[s->q_slot]) {
+            u64 ts[2] = { 0, 0 };
+            if (vkGetQueryPoolResults(s_dev, s_tspool[s->q_slot], 0, 2, sizeof ts, ts, 8, VK_QUERY_RESULT_64_BIT) == VK_SUCCESS && ts[1] > ts[0]) {
+                const double ms = (double)(ts[1] - ts[0]) * (double)s_props.limits.timestampPeriod * 1e-6;
+                s_stats_gpu += ms;
+                if (s->waited) s_stats_gpu_fence += ms;
+            }
+        }
         free(s->q_vis); free(s->reports);
         memset(s, 0, sizeof *s);
     }
@@ -1226,6 +1270,10 @@ static void eng_cmd_begin(void)
     /* What the slot's last submit used; the rest has been ready since the pool was made. */
     if (s_q_last[s_slot]) vkCmdResetQueryPool(s_cmd, s_qpool[s_slot], 0, s_q_last[s_slot]);
     s_q_used = 0;
+    if (s_tspool[s_slot]) {
+        vkCmdResetQueryPool(s_cmd, s_tspool[s_slot], 0, 2);
+        vkCmdWriteTimestamp(s_cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, s_tspool[s_slot], 0);
+    }
     eng_encode_begin();
     s_cmd_open = 1;
 }
@@ -1265,6 +1313,7 @@ static DWORD WINAPI eng_encoder_main(LPVOID arg)
         if (done != fed) {
             const double t0 = s_stats_every ? eng_now_ms() : 0.0;
             eng_late_copies(__atomic_load_n(&s_late_fed, __ATOMIC_ACQUIRE));
+            eng_pre_copies(__atomic_load_n(&s_copy_fed, __ATOMIC_ACQUIRE));
             s_may_split = 1;
             eng_encode_range(done - s_fed_base, fed - s_fed_base, __atomic_load_n(&s_fed_new, __ATOMIC_ACQUIRE));
             s_may_split = 0;
@@ -1312,6 +1361,7 @@ static void eng_encoder_feed(void)
     __atomic_store_n(&s_chain_enc, s_chain_n, __ATOMIC_RELEASE);
     __atomic_store_n(&s_fed_new, s_clear_new_n, __ATOMIC_RELEASE);
     __atomic_store_n(&s_late_fed, s_late_made, __ATOMIC_RELEASE);
+    __atomic_store_n(&s_copy_fed, s_copy_n, __ATOMIC_RELEASE);
     eng_store_fence();   /* what the walker staged itself: the encoder may hand it to the GPU */
     __atomic_store_n(&s_fed, s_fed_base + s_rec_count, __ATOMIC_SEQ_CST);
     if (__atomic_load_n(&s_enc_sleeps, __ATOMIC_SEQ_CST)) {
@@ -1356,6 +1406,7 @@ static void eng_submit(u32 present_surface, int wait)
     eng_late_copies(s_late_made);
     if (!s_ready) {
         s_rec_count = 0; s_fed_base = s_fed; s_cmd_open = 0;
+        s_copy_n = s_copied = s_copy_fed = 0; s_pre_open = 0;
         eng_stage_submitted(0); s_vis_npending = 0;
         return;
     }
@@ -1365,6 +1416,7 @@ static void eng_submit(u32 present_surface, int wait)
 
     const double enc0 = s_stats_every ? eng_now_ms() : 0.0;
     s_chain_enc = s_chain_n;
+    eng_pre_copies(s_copy_n);
     eng_encode_range(s_fed - s_fed_base, s_rec_count, s_clear_new_n);
     eng_encode_end();
     s_clear_new_n = 0;
@@ -1456,6 +1508,7 @@ static void eng_submit(u32 present_surface, int wait)
             }
         }
     }
+    if (s_tspool[s_slot]) vkCmdWriteTimestamp(s_cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, s_tspool[s_slot], 1);
     vkEndCommandBuffer(s_cmd);
     if (s_stats_every) {
         s_stats_encode += eng_now_ms() - enc0;
@@ -1472,7 +1525,7 @@ static void eng_submit(u32 present_surface, int wait)
         sub = &s_sub[oldest];
     }
     memset(sub, 0, sizeof *sub);
-    sub->q_slot = s_slot; sub->q_count = s_q_used;
+    sub->q_slot = s_slot; sub->q_count = s_q_used; sub->waited = wait;
     if (s_q_used) { sub->q_vis = (u32*)malloc(s_q_used * sizeof(u32)); if (sub->q_vis) memcpy(sub->q_vis, s_q_vis, s_q_used * sizeof(u32)); else sub->q_count = 0; }
     if (s_vis_npending) {
         sub->reports = (EngVisReport*)malloc(s_vis_npending * sizeof(EngVisReport));
@@ -1491,7 +1544,8 @@ static void eng_submit(u32 present_surface, int wait)
     VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
     si.pNext = &ts;
     si.waitSemaphoreCount = presenting ? 1 : 0; si.pWaitSemaphores = &s_sem_acq[s_slot]; si.pWaitDstStageMask = &wstage;
-    si.commandBufferCount = 1; si.pCommandBuffers = &s_cmd;
+    VkCommandBuffer cb[2];
+    si.commandBufferCount = eng_part_buffers(cb); si.pCommandBuffers = cb;
     si.signalSemaphoreCount = presenting ? 2 : 1; si.pSignalSemaphores = sig;
     const double sub0 = s_stats_every ? eng_now_ms() : 0.0;
     const VkResult sr = vkQueueSubmit(s_queue, 1, &si, VK_NULL_HANDLE);
@@ -1505,6 +1559,7 @@ static void eng_submit(u32 present_surface, int wait)
     sub->fence = f; sub->live = 1;
     eng_stage_submitted(f);
     s_rec_count = 0; s_fed_base = s_fed; s_cmd_open = 0;
+    s_copy_n = s_copied = s_copy_fed = 0;
     s_submit_seq++;
 
     if (presenting) {
@@ -1559,7 +1614,7 @@ static void eng_readback(void* user, u32 surface, u32 x, u32 y, u32 w, u32 h, vo
     if (need > s_rb_cap) {
         if (s_rb_buf) { vkDestroyBuffer(s_dev, s_rb_buf, NULL); mem_free(&s_rb_mem); }
         s_rb_buf = make_buffer(need, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                               HOST_MEM | VK_MEMORY_PROPERTY_HOST_CACHED_BIT, &s_rb_mem);
+                               READ_MEM, &s_rb_mem);
         if (!s_rb_buf) s_rb_buf = make_buffer(need, VK_BUFFER_USAGE_TRANSFER_DST_BIT, HOST_MEM, &s_rb_mem);
         s_rb_cap = s_rb_buf ? need : 0;
         if (!s_rb_buf) return;
@@ -2077,6 +2132,8 @@ static int eng_init_device(void)
     eng_stats_install();
     vkGetDeviceQueue(s_dev, s_qfam, 0, &s_queue);
 
+    eng_where_init();
+
     /* The timeline, the per-slot pools, query pools and semaphores. */
     VkSemaphoreTypeCreateInfo st = { VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO };
     st.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
@@ -2092,8 +2149,15 @@ static int eng_init_device(void)
         VkCommandBufferAllocateInfo ai = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO };
         ai.commandPool = s_pool[i]; ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY; ai.commandBufferCount = ENG_PARTS;
         VKCHECK(vkAllocateCommandBuffers(s_dev, &ai, s_cmdbuf[i]), "command buffer");
+        if (s_vb_where == VB_COPY) VKCHECK(vkAllocateCommandBuffers(s_dev, &ai, s_precmd[i]), "command buffer");
         VKCHECK(vkCreateQueryPool(s_dev, &qpi, NULL, &s_qpool[i]), "query pool");
-        s_qbuf[i] = make_buffer((VkDeviceSize)ENG_QUERIES_PER_SLOT * 8u, VK_BUFFER_USAGE_TRANSFER_DST_BIT, HOST_MEM, &s_qmem[i]);
+        if (s_stats_every) {
+            VkQueryPoolCreateInfo tpi = { VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO };
+            tpi.queryType = VK_QUERY_TYPE_TIMESTAMP; tpi.queryCount = 2;
+            if (vkCreateQueryPool(s_dev, &tpi, NULL, &s_tspool[i]) != VK_SUCCESS) s_tspool[i] = VK_NULL_HANDLE;
+        }
+        s_qbuf[i] = make_buffer((VkDeviceSize)ENG_QUERIES_PER_SLOT * 8u, VK_BUFFER_USAGE_TRANSFER_DST_BIT, READ_MEM, &s_qmem[i]);
+        if (!s_qbuf[i]) s_qbuf[i] = make_buffer((VkDeviceSize)ENG_QUERIES_PER_SLOT * 8u, VK_BUFFER_USAGE_TRANSFER_DST_BIT, HOST_MEM, &s_qmem[i]);
         if (!s_qbuf[i]) return -1;
         s_qmap[i] = (u64*)mem_ptr(&s_qmem[i]);
         VkSemaphoreCreateInfo bsi = { VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
@@ -2128,12 +2192,12 @@ static int eng_init_device(void)
     for (u32 u = 0; u < RSX_BE_MAX_VERTEX_TEXTURES; u++) s_pending.vsamp[u] = -1;
 
     /* Shared bits: a zero constant buffer, a point sampler, the null textures. */
-    s_zero_buf = make_buffer(ENG_UBO_RANGE, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, HOST_MEM, &s_zero_mem);
+    s_zero_buf = make_constants(ENG_UBO_RANGE, &s_zero_mem);
     if (!s_zero_buf) return -1;
     memset(mem_ptr(&s_zero_mem), 0, ENG_UBO_RANGE);
     /* The HDR pass's constants (eng_helper_constants): 256 bytes a frame slot,
      * read through the fragment buffer's whole range. */
-    s_hdr_cb = make_buffer(ENG_FRAMES * 256u + ENG_UBO_RANGE, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, HOST_MEM, &s_hdr_cb_mem);
+    s_hdr_cb = make_constants(ENG_FRAMES * 256u + ENG_UBO_RANGE, &s_hdr_cb_mem);
     if (s_hdr_cb) memset(mem_ptr(&s_hdr_cb_mem), 0, ENG_FRAMES * 256u + ENG_UBO_RANGE);
     { VkSamplerCreateInfo si = { VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO };
       si.addressModeU = si.addressModeV = si.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
@@ -2254,6 +2318,7 @@ static void eng_shutdown(void* user)
     for (u32 i = 0; i < s_buf_count; i++) if (s_buf[i]) { vkDestroyBuffer(s_dev, s_buf[i], NULL); mem_free(&s_buf_mem[i]); s_buf[i] = VK_NULL_HANDLE; }
     for (u32 i = 0; i < s_buf_pool_n; i++) { vkDestroyBuffer(s_dev, s_buf_pool[i].buf, NULL); mem_free(&s_buf_pool[i].mem); }
     s_buf_pool_n = 0; s_buf_count = s_buf_free_count = 0;
+    s_gpu_bytes = 0; s_copy_n = s_copied = s_copy_fed = 0;
     for (int i = 0; i < ENG_STAGE_POOL; i++) eng_stage_free(&s_stage[i]);
     s_chain_n = 0;
     for (int i = 0; i < ENG_MAX_SUBMITS; i++) { free(s_sub[i].q_vis); free(s_sub[i].reports); memset(&s_sub[i], 0, sizeof s_sub[i]); }
@@ -2284,6 +2349,8 @@ static void eng_release_device(void)
         for (int i = 0; i < ENG_FRAMES; i++) {
             if (s_pool[i]) vkDestroyCommandPool(s_dev, s_pool[i], NULL);
             if (s_qpool[i]) vkDestroyQueryPool(s_dev, s_qpool[i], NULL);
+            if (s_tspool[i]) vkDestroyQueryPool(s_dev, s_tspool[i], NULL);
+            s_tspool[i] = VK_NULL_HANDLE;
             if (s_qbuf[i]) vkDestroyBuffer(s_dev, s_qbuf[i], NULL);
             if (s_sem_acq[i]) vkDestroySemaphore(s_dev, s_sem_acq[i], NULL);
         }
