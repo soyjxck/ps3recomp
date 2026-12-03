@@ -6226,10 +6226,21 @@ static void eng_enc_wake(void)
     MemoryBarrier();
     if (s_enc_sleep) WakeByAddressSingle((void*)&s_tick);
 }
+/* Whether the encoder may be given work now. Once it may not (an upscaler was
+ * switched on), the rest of the batch is the walker's to encode, and the next
+ * batch is opened without it. */
+static int eng_enc_wanted(void)
+{
+    if (g_rsx_encode_thread < 0) {
+        const char* e = getenv("RSX_ENCODE_THREAD");
+        g_rsx_encode_thread = e && *e && *e != '0';
+    }
+    return g_rsx_encode_thread && s_ready && !s_split && s_up_mode < RSX_UPSCALE_TAA && !s_fg_on;
+}
 /* The records so far, to the encoder. */
 static void eng_enc_publish(void)
 {
-    if (s_pub_at == s_rec_count) return;
+    if (s_pub_at == s_rec_count || !eng_enc_wanted()) return;
     s_pub_at = s_rec_count;
     WriteRelease(&s_wb->pub, (LONG)s_rec_count);
     eng_enc_wake();
@@ -6260,18 +6271,10 @@ static void eng_enc_settle(void)
 {
     if (!s_enc_on) return;
     eng_enc_drain();
-    if (s_enc.begun && s_rec_count) eng_submit(0, 1);
+    if (s_enc.begun) eng_submit(0, 1);
     eng_enc_drain();
 }
 
-static int eng_enc_wanted(void)
-{
-    if (g_rsx_encode_thread < 0) {
-        const char* e = getenv("RSX_ENCODE_THREAD");
-        g_rsx_encode_thread = e && *e && *e != '0';
-    }
-    return g_rsx_encode_thread && s_ready && !s_split && s_up_mode < RSX_UPSCALE_TAA && !s_fg_on;
-}
 static int eng_enc_start(void)
 {
     if (s_enc_thread) return 1;
@@ -6827,7 +6830,7 @@ static void eng_submit(u32 present_surface, int wait)
     sub->fence = f;
     s_wb->sub = sub; s_wb->wait = wait;
 
-    if (s_enc_on && !present_surface) {
+    if (s_enc_on && !present_surface && eng_enc_wanted()) {
         /* The encoder's to submit. */
         sub->live = 1;
         s_pub_at = s_rec_count;
@@ -7001,6 +7004,7 @@ static void eng_submit(u32 present_surface, int wait)
     s_rec_count = s_pub_at = 0;
     s_submit_seq++;
     s_wb->pub = 0;
+    s_wb->closed = 0;
     if (s_enc_on) {   /* the encoder is idle: this batch was submitted for it */
         s_wbi++;
         s_eb = &s_batch[(u32)s_wbi % ENG_BATCHES];
