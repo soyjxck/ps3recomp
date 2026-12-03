@@ -4579,9 +4579,12 @@ static void eng_vc_store(u64 key, const EngVCFill* f, const u8* verts,
  * when the same bytes come by a second time, which the content hash the miss
  * has already taken tells; a mesh that stays is converted twice instead of
  * once. A large one (what would get a buffer of its own) is kept at once: those
- * are mostly meshes, and converting one twice is dear. RSX_VCACHE_SECOND=0
- * keeps everything the first time. */
-#define ENG_VC_SEEN 16384u                  /* power of two */
+ * are mostly meshes, and converting one twice is dear. So is everything past
+ * ENG_VC_PUT_OFF in one frame, several times what misses in an ordinary one:
+ * a new scene's meshes, which the next frame would all convert again.
+ * RSX_VCACHE_SECOND=0 keeps everything the first time. */
+#define ENG_VC_SEEN    16384u               /* power of two */
+#define ENG_VC_PUT_OFF 512u
 static u64 s_vc_seen[ENG_VC_SEEN];
 static int eng_vc_keep(u64 content, size_t bytes)
 {
@@ -4590,6 +4593,10 @@ static int eng_vc_keep(u64 content, size_t bytes)
     if (!second || bytes >= eng_vc_gpu_min()) return 1;
     u64* s = &s_vc_seen[(u32)(content ^ (content >> 32)) & (ENG_VC_SEEN - 1u)];
     if (*s == content) return 1;
+    static u32 frame, n;
+    if (frame != g.frames) { frame = g.frames; n = 0; }
+    if (n >= ENG_VC_PUT_OFF) return 1;
+    n++;
     *s = content;
     return 0;
 }
