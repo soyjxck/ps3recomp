@@ -3773,10 +3773,12 @@ static DWORD WINAPI jc_thread_par(LPVOID p)
     return 0;
 }
 
-static DWORD WINAPI jc_thread(LPVOID p)
+/* The walk, on whichever thread it runs on: the chain's own (jc_thread), or
+ * the thread that ran the chain (SPURS_JC_SYNC). Only the first is named after
+ * the chain: a synchronous walk named the title's own thread, with a system
+ * call for each of its walks. */
+static void jc_walk(int slot)
 {
-    int slot = (int)(intptr_t)p;
-    ps3_thread_name("spurs jc %d", slot);
     /* TIMING PROBE (SPURS_JC_DELAY=ms): the real jm2 chain walker is async and
      * picks up jobs as the PPU appends them + fills their descriptors. Our walk
      * is one-shot; if it reads descriptors before the PPU populates the I/O
@@ -3799,6 +3801,13 @@ static DWORD WINAPI jc_thread(LPVOID p)
     /* Tell the application the chain is done. Without this the walk finishes
      * in silence and a thread waiting on the attached queue never runs again. */
     jc_signal_done(s_jobchains[slot].jc_ea, -1);
+}
+
+static DWORD WINAPI jc_thread(LPVOID p)
+{
+    const int slot = (int)(intptr_t)p;
+    ps3_thread_name("spurs jc %d", slot);
+    jc_walk(slot);
     return 0;
 }
 
@@ -3881,7 +3890,7 @@ static s32 jc_start(u64 jc_ea, const char* who)
             if (_InterlockedCompareExchange(&s_jobchains[i].running, 1, 0) == 0) {
                 const double t0 = jc_now_ms();
                 if (par > 0) jc_thread_par((LPVOID)(intptr_t)i);
-                else jc_thread((LPVOID)(intptr_t)i);     /* walks, takes up Runs that land meanwhile, clears running */
+                else jc_walk(i);     /* walks, takes up Runs that land meanwhile, clears running */
                 g_jc_walk_ms += jc_now_ms() - t0; g_jc_walks++;
             }
             return CELL_OK;

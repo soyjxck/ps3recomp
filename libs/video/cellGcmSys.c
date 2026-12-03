@@ -49,6 +49,7 @@ static u32 s_gcm_context_ea = 0;
 #pragma comment(lib, "synchronization.lib")
 #else
 #include <time.h>
+#include <pthread.h>
 #endif
 
 /* ---------------------------------------------------------------------------
@@ -523,6 +524,35 @@ static u32 s_labels[CELL_GCM_MAX_LABEL_COUNT];
  * wait for the RSX to catch up before recycling the ring (else the frame's
  * just-written commands are lost). Updated in cellGcm_rsx_process_fifo. */
 volatile u32 g_gcm_fifo_drained_ea = 0;
+/* The ring-full recycle's wait for the walker to move on from `cur`: never
+ * longer than 2 ms, so a wake-up missed between its look and its sleep costs
+ * no more than that. The walker wakes it after every drain pass. */
+#ifdef _WIN32
+static void gcm_drained_wait(u32 cur)
+{
+    WaitOnAddress((volatile VOID*)&g_gcm_fifo_drained_ea, &cur, sizeof cur, 2);
+}
+static void gcm_drained_wake(void) { WakeByAddressAll((PVOID)&g_gcm_fifo_drained_ea); }
+#else
+static pthread_mutex_t s_drained_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t  s_drained_cv = PTHREAD_COND_INITIALIZER;
+static void gcm_drained_wait(u32 cur)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    ts.tv_nsec += 2000000;
+    if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
+    pthread_mutex_lock(&s_drained_mu);
+    if (g_gcm_fifo_drained_ea == cur) pthread_cond_timedwait(&s_drained_cv, &s_drained_mu, &ts);
+    pthread_mutex_unlock(&s_drained_mu);
+}
+static void gcm_drained_wake(void)
+{
+    pthread_mutex_lock(&s_drained_mu);
+    pthread_mutex_unlock(&s_drained_mu);
+    pthread_cond_broadcast(&s_drained_cv);
+}
+#endif
 
 /* The guest variable cellGcmInit's ctx_out pointed at -- the title's own
  * gCellGcmCurrentContext. A title that switches to a command buffer of its own
@@ -3842,10 +3872,8 @@ static void gcm_rsx_process_fifo_unlocked(void)
     }
 
     g_gcm_fifo_drained_ea = gcm_io2ea(s_fifo_getoff);
-#ifdef _WIN32
-    /* A ring-full recycle is waiting on this (WaitOnAddress): let it look now. */
-    if (s_recycle_in_progress) WakeByAddressAll((PVOID)&g_gcm_fifo_drained_ea);
-#endif
+    /* A ring-full recycle is waiting on this: let it look now. */
+    if (s_recycle_in_progress) gcm_drained_wake();
     s_last_why = why;
     /* GCM_GET_EQ_PUT=1: publish `get` as having reached `put` rather than where
      * the walker actually is. A probe, not a fix -- it removes the back-pressure
@@ -3994,43 +4022,32 @@ void cellGcm_fifo_recycle(u32 ctx_ea)
      * new shader pair synchronously, and a burst of them (a new area, a new
      * effect) held it for 8 s in one Drakengard 3 run. On hardware the title
      * would simply wait for the RSX here. */
-    int spins = 0, total = 0;
+    int total = 0;
     u32 seen = g_gcm_fifo_drained_ea;
-#ifdef _WIN32
-    /* Woken by the walker's drain (WakeByAddressAll above) instead of polling
-     * with Sleep(1): each poll cost a millisecond or two of timer granularity,
+    /* Woken by the walker's drain (gcm_drained_wake) instead of polling with
+     * Sleep(1): each poll cost a millisecond or two of timer granularity,
      * several times per ring wrap in a busy scene. The limits are kept in real
      * milliseconds. */
     {
-        ULONGLONG t_progress = GetTickCount64(), t_start = t_progress, t_log = t_start;
+        const unsigned long long t_start = ps3_ms_now();
+        unsigned long long t_progress = t_start, t_log = t_start;
         while (io_begin != 0xFFFFFFFFu &&
                (s_fifo_back_jumps == back_jumps0 || g_gcm_fifo_drained_ea != begin)) {
-            const ULONGLONG now = GetTickCount64();
+            const unsigned long long now = ps3_ms_now();
             if (now - t_progress >= 20000 || now - t_start >= 120000) break;
-            u32 cur = g_gcm_fifo_drained_ea;
+            const u32 cur = g_gcm_fifo_drained_ea;
             if (cur != seen) { seen = cur; t_progress = now; }
             if (s_recdbg && now - t_log >= 1000) {
                 t_log = now;
                 fprintf(stderr, "[REC~] %llu ms: walker get=%08X put=%08X back_jumps=%u\n",
-                        (unsigned long long)(now - t_start), s_fifo_getoff,
+                        now - t_start, s_fifo_getoff,
                         vm_read32(GCM_CONTROL_GUEST_ADDR + 0), s_fifo_back_jumps);
             }
             if (g_gcm_fifo_kick_hook) g_gcm_fifo_kick_hook();
-            WaitOnAddress((volatile VOID*)&g_gcm_fifo_drained_ea, &cur, sizeof cur, 2);
+            gcm_drained_wait(cur);
         }
-        spins = (int)(GetTickCount64() - t_start); total = spins;
+        total = (int)(ps3_ms_now() - t_start);
     }
-#else
-    while (io_begin != 0xFFFFFFFFu &&
-           (s_fifo_back_jumps == back_jumps0 || g_gcm_fifo_drained_ea != begin) &&
-           spins < 20000 && total < 120000) {
-        Sleep(1); spins++; total++;
-        if (g_gcm_fifo_drained_ea != seen) { seen = g_gcm_fifo_drained_ea; spins = 0; }
-        if (s_recdbg && total % 1000 == 0)
-            fprintf(stderr, "[REC~] %d ms: walker get=%08X put=%08X back_jumps=%u\n",
-                    total, s_fifo_getoff, vm_read32(GCM_CONTROL_GUEST_ADDR + 0), s_fifo_back_jumps);
-    }
-#endif
     if (io_begin != 0xFFFFFFFFu &&
         (s_fifo_back_jumps == back_jumps0 || g_gcm_fifo_drained_ea != begin)) {
         static int warned = 0;
@@ -4046,14 +4063,14 @@ void cellGcm_fifo_recycle(u32 ctx_ea)
     vm_write32(ctx_ea + 0x8, begin);                    /* recycle ring to base */
     atomic_thread_fence(memory_order_seq_cst);
     s_recycle_in_progress = 0;                           /* current no longer reads end */
-    if (g_gcm_trace_hook) g_gcm_trace_hook(7, (u32)spins, 0);
+    if (g_gcm_trace_hook) g_gcm_trace_hook(7, (u32)total, 0);
 
     if (s_recdbg)
         fprintf(stderr, "[REC<] tid=%lu cur-now=%08X put=%08X get=%08X drained=%08X spins=%d\n",
                 GetCurrentThreadId(), vm_read32(ctx_ea + 0x8),
                 vm_read32(GCM_CONTROL_GUEST_ADDR + 0),
                 vm_read32(GCM_CONTROL_GUEST_ADDR + 4),
-                g_gcm_fifo_drained_ea, spins);
+                g_gcm_fifo_drained_ea, total);
 }
 
 /* A host that brings its backend up on another thread -- a frame clock that

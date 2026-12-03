@@ -40,6 +40,7 @@ sys_event_flag_info  g_sys_event_flags[SYS_EVENT_FLAG_MAX];
 #ifdef _WIN32
 static CRITICAL_SECTION s_evt_table_lock;
 static INIT_ONCE        s_evt_table_lock_once = INIT_ONCE_STATIC_INIT;
+static int              s_evt_table_lock_up;
 static BOOL CALLBACK evt_table_lock_init(PINIT_ONCE once, PVOID param, PVOID* ctx)
 {
     (void)once; (void)param; (void)ctx;
@@ -55,7 +56,10 @@ static void evt_table_lock(void)
 #ifdef _WIN32
     /* Host producers (cellAudio's thread, SPURS, SPU groups) take this lock too, so the
      * first use can race: initialise exactly once. */
-    InitOnceExecuteOnce(&s_evt_table_lock_once, evt_table_lock_init, NULL, NULL);
+    if (!__atomic_load_n(&s_evt_table_lock_up, __ATOMIC_ACQUIRE)) {
+        InitOnceExecuteOnce(&s_evt_table_lock_once, evt_table_lock_init, NULL, NULL);
+        __atomic_store_n(&s_evt_table_lock_up, 1, __ATOMIC_RELEASE);
+    }
     EnterCriticalSection(&s_evt_table_lock);
 #else
     pthread_mutex_lock(&s_evt_table_lock);
@@ -1120,12 +1124,15 @@ static int event_queue_push(sys_event_queue_info* q, const sys_event_t* evt)
     q->tail = (q->tail + 1) % q->capacity;
     q->count++;
 
+    /* The lock first, then the wake-up: a woken thread's first step is to take
+     * the lock, and it went back to sleep on one still held here. The caller's
+     * pin keeps the queue's native objects. */
 #ifdef _WIN32
-    WakeConditionVariable(&q->not_empty);
     LeaveCriticalSection(&q->lock);
+    WakeConditionVariable(&q->not_empty);
 #else
-    pthread_cond_signal(&q->not_empty);
     pthread_mutex_unlock(&q->lock);
+    pthread_cond_signal(&q->not_empty);
 #endif
 
     return 0;

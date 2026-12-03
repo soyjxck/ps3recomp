@@ -245,10 +245,15 @@ static int64_t signal_cond(uint32_t id, int all)
         selected = 1;
         if (!all) break;
     }
-    /* Broadcast the host CV: only selected records return to the guest.
-     * Waking an arbitrary host waiter could leave the selected one asleep. */
-    if (selected) cond_wake(c);
     cond_unlock(c);
+    /* Broadcast the host CV: only selected records return to the guest.
+     * Waking an arbitrary host waiter could leave the selected one asleep.
+     * After the lock is let go of: the first thing a woken thread does is take
+     * it, and one that finds it held goes back to sleep for this thread to
+     * wake again. The CV outlives the condition (slots are recycled, native
+     * objects are not), and a waiter that saw `signalled` by itself in the
+     * meantime makes this a wake-up of nobody. */
+    if (selected) cond_wake(c);
     return CELL_OK;
 }
 

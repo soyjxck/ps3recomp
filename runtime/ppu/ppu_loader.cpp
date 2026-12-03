@@ -2433,59 +2433,85 @@ static uint32_t g_addr[PPU_HASH_SIZE];
 static ppu_fn   g_fn[PPU_HASH_SIZE];
 static uint32_t g_fn_count = 0;
 
-/* A small front for the registry, for ps3_indirect_call. The registry is 3 MB
- * of tables, so a lookup is two cache misses; the targets a title actually
- * calls through a pointer in a frame number in the hundreds. Each entry is
- * one word, read and written whole, so two threads filling a slot cannot
- * pair one address with the other's function: the guest address above, the
- * host function as a 32-bit distance from ps3_indirect_call below. Zero is
- * empty (address 0 is never a function). */
-#define PPU_ICALL_CACHE_BITS 12
-static uint64_t g_icall_cache[1u << PPU_ICALL_CACHE_BITS];
-static inline uint32_t icall_cache_slot(uint32_t a)
-{
-    return (a * 2654435761u) >> (32 - PPU_ICALL_CACHE_BITS);
-}
-
-/* A flat table over the low 32 MB of guest addresses, where a title's own
- * code is, for ps3_indirect_call: one load, no hash and no collisions, where
- * the cache above holds 4096 targets and a busy frame calls more than that
- * through pointers. Filled as functions are registered; each entry is the
- * host function's 32-bit distance from ps3_indirect_call, 0 empty. Code above
- * it (the PRX modules) keeps going through the cache. g_ppu_icall_flat = 0
- * (DOD3_AB=icallflat) uses the cache for everything, as before. */
+/* The two tables ps3_indirect_call finds its function in. Both hold a host
+ * function as a 32-bit distance, 0 for none.
+ *
+ * The flat one has a word for every instruction of the low 32 MB of guest
+ * addresses, where a title's own code is: a function is one load away, with no
+ * hash and no collisions, but every function's word is in a cache line and a
+ * page of its own. Filled as functions are registered.
+ *
+ * The front holds the targets called lately, in sets of two: 32 KB, in place
+ * of a 32 MB table's far corners. Drakengard 3's game thread makes 16,000
+ * indirect calls a frame, to 850 targets, and four fifths of the time spent in
+ * here was the flat table's load (0.12 ms a frame). Each entry is one word,
+ * read and written whole, so two threads filling a slot cannot pair one
+ * address with the other's function: the guest address above, the distance
+ * below. Code above 32 MB (the PRX modules) is in this one only, found in the
+ * registry when it is not. */
 #define PPU_ICALL_FLAT_END 0x02000000u
 static int32_t* g_icall_flat;
-extern "C" int g_ppu_icall_flat = 1;
-/* The flat table's distances are from this, not from ps3_indirect_call: a
- * program that registers functions without calling through pointers (the
- * lifter's tests) then links without the call path and what it needs. */
+#define PPU_ICALL_SET_BITS 11
+alignas(64) static uint64_t g_icall_front[2u << PPU_ICALL_SET_BITS];
+static inline uint64_t* icall_set(uint32_t a)
+{
+    return &g_icall_front[(size_t)((a * 2654435761u) >> (32 - PPU_ICALL_SET_BITS)) * 2];
+}
+/* What the distances are from. Not ps3_indirect_call: a program that registers
+ * functions without calling through pointers (the lifter's tests) then links
+ * without the call path and what it needs. And one byte past a function's
+ * start: the linker folds identical functions, so every empty guest function
+ * (a lone blr, and a title has many virtual ones) IS this one, and at a
+ * distance of 0 read as not registered: each call of one took the full path.
+ * No function starts at an odd address. */
 static __attribute__((noinline)) void icall_flat_anchor(void) {}
+#define ICALL_BASE ((intptr_t)(void*)&icall_flat_anchor + 1)
+static inline int32_t icall_distance(ppu_fn fn)
+{
+    const intptr_t d = fn ? (intptr_t)(void*)fn - ICALL_BASE : 0;
+    return d == (intptr_t)(int32_t)d ? (int32_t)d : 0;
+}
+/* Held by whoever registers a function or puts one into the front; the calls
+ * themselves only read. */
+static SRWLOCK s_icall_lock = SRWLOCK_INIT;
+static void icall_front_forget(uint32_t a)
+{
+    uint64_t* const set = icall_set(a);
+    for (int i = 0; i < 2; i++)
+        if ((uint32_t)(__atomic_load_n(&set[i], __ATOMIC_RELAXED) >> 32) == a)
+            __atomic_store_n(&set[i], (uint64_t)0, __ATOMIC_RELAXED);
+}
 static void icall_flat_set(uint32_t a, ppu_fn fn)
 {
     if (a >= PPU_ICALL_FLAT_END || (a & 3u)) return;
     if (!g_icall_flat) g_icall_flat = (int32_t*)calloc(PPU_ICALL_FLAT_END / 4u, sizeof(int32_t));
     if (!g_icall_flat) return;
-    const intptr_t d = fn ? (intptr_t)(void*)fn - (intptr_t)(void*)&icall_flat_anchor : 0;
-    __atomic_store_n(&g_icall_flat[a >> 2], d == (intptr_t)(int32_t)d ? (int32_t)d : 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_icall_flat[a >> 2], icall_distance(fn), __ATOMIC_RELAXED);
+}
+
+/* 0: the table is full. */
+static int registry_set(uint32_t a, ppu_fn fn)
+{
+    uint32_t i = (a * 2654435761u) & PPU_HASH_MASK;
+    /* Bounded probe: never loop past the whole table. A full table (function
+     * count >= PPU_HASH_SIZE) would otherwise spin forever here at startup. */
+    for (uint32_t probes = 0; probes < PPU_HASH_SIZE; probes++) {
+        if (g_fn[i] == nullptr) { g_addr[i] = a; g_fn[i] = fn; g_fn_count++; return 1; }
+        if (g_addr[i] == a) { g_fn[i] = fn; return 1; }   /* overwrite */
+        i = (i + 1) & PPU_HASH_MASK;
+    }
+    return 0;
 }
 
 extern "C" void ppu_register_function(uint64_t addr, ppu_fn fn)
 {
     uint32_t a = (uint32_t)addr;
+    AcquireSRWLockExclusive(&s_icall_lock);
+    const int kept = registry_set(a, fn);
     icall_flat_set(a, fn);
-    uint32_t i = (a * 2654435761u) & PPU_HASH_MASK;
-    /* Bounded probe: never loop past the whole table. A full table (function
-     * count >= PPU_HASH_SIZE) would otherwise spin forever here at startup. */
-    for (uint32_t probes = 0; probes < PPU_HASH_SIZE; probes++) {
-        if (g_fn[i] == nullptr) { g_addr[i] = a; g_fn[i] = fn; g_fn_count++; return; }
-        if (g_addr[i] == a) {                           /* overwrite */
-            g_fn[i] = fn;
-            __atomic_store_n(&g_icall_cache[icall_cache_slot(a)], (uint64_t)0, __ATOMIC_RELAXED);
-            return;
-        }
-        i = (i + 1) & PPU_HASH_MASK;
-    }
+    icall_front_forget(a);
+    ReleaseSRWLockExclusive(&s_icall_lock);
+    if (kept) return;
     static int warned = 0;
     if (PS3_LOG_FIRST(warned, 4))
         fprintf(stderr, "[ppu] function table full (%u/%u) -- raise PPU_HASH_BITS; "
@@ -2547,6 +2573,27 @@ static ppu_fn ppu_lookup(uint32_t a)
         i = (i + 1) & PPU_HASH_MASK;
     }
     return nullptr;
+}
+
+/* The distance of a target the front does not hold, which is put there; 0 when
+ * there is no such function, or it is out of reach: the full path's business.
+ * Under the registration's lock: a function read here cannot be replaced (a
+ * hook, on another thread) before it is in the front, where the registration
+ * clears it. A frame comes here a few hundred times. */
+static __attribute__((noinline)) int32_t icall_find(uint32_t a)
+{
+    static uint32_t s_turn;
+    AcquireSRWLockExclusive(&s_icall_lock);
+    const int32_t d = a < PPU_ICALL_FLAT_END && !(a & 3u) && g_icall_flat
+                    ? __atomic_load_n(&g_icall_flat[a >> 2], __ATOMIC_RELAXED)
+                    : icall_distance(ppu_lookup(a));
+    if (d) {
+        uint64_t* const set = icall_set(a);      /* a free place, or one of the two in turn */
+        const uint32_t way = !set[0] ? 0u : !set[1] ? 1u : (s_turn++ & 1u);
+        __atomic_store_n(&set[way], ((uint64_t)a << 32) | (uint32_t)d, __ATOMIC_RELAXED);
+    }
+    ReleaseSRWLockExclusive(&s_icall_lock);
+    return d;
 }
 
 extern "C" uint32_t ppu_function_count(void) { return g_fn_count; }
@@ -2964,25 +3011,19 @@ extern "C" void ps3_indirect_call_to(ppu_context* ctx, uint32_t target)
 
 extern "C" void ps3_indirect_call(ppu_context* ctx)
 {
-    /* The ordinary call: no diagnostic armed, and a target this path has
-     * resolved before. Everything else -- the first call of a target, a null
-     * or unregistered one, the OPD fixups -- is the full path's, in a
-     * function of its own: its diagnostics keep arrays on the stack, and
-     * with them in this frame every indirect call of the title set up and
-     * checked a stack cookie and a 600-byte frame it never used.
-     * PPU_ICALL_SLOW=1 takes the full path always. */
+    /* The ordinary call: no diagnostic armed, and a function that is
+     * registered. Everything else -- a null or unregistered target, the OPD
+     * fixups -- is the full path's, in a function of its own: its diagnostics
+     * keep arrays on the stack, and with them in this frame every indirect
+     * call of the title set up and checked a stack cookie and a 600-byte
+     * frame it never used. PPU_ICALL_SLOW=1 takes the full path always. */
     { if (__builtin_expect(g_ppu_icall_full < 0, 0)) g_ppu_icall_full = icall_diag_armed();
       if (__builtin_expect(!g_ppu_icall_full, 1)) {
           const uint32_t addr = (uint32_t)ctx->ctr;
-          int32_t dist = 0;
-          intptr_t base = (intptr_t)(void*)&ps3_indirect_call;
-          if (addr < PPU_ICALL_FLAT_END && !(addr & 3u) && g_icall_flat && g_ppu_icall_flat) {
-              dist = __atomic_load_n(&g_icall_flat[addr >> 2], __ATOMIC_RELAXED);
-              base = (intptr_t)(void*)&icall_flat_anchor;
-          } else {
-              const uint64_t e = __atomic_load_n(&g_icall_cache[icall_cache_slot(addr)], __ATOMIC_RELAXED);
-              if ((uint32_t)(e >> 32) == addr && e != 0) dist = (int32_t)(uint32_t)e;
-          }
+          const uint64_t* const set = icall_set(addr);
+          uint64_t e = __atomic_load_n(&set[0], __ATOMIC_RELAXED);
+          if ((uint32_t)(e >> 32) != addr) e = __atomic_load_n(&set[1], __ATOMIC_RELAXED);
+          const int32_t dist = __builtin_expect((uint32_t)(e >> 32) == addr, 1) ? (int32_t)(uint32_t)e : icall_find(addr);
           if (__builtin_expect(dist != 0, 1)) {
               /* The depth and the trampoline through one thread-local
                * lookup (s_tramp_to_depth). */
@@ -3008,7 +3049,7 @@ extern "C" void ps3_indirect_call(ppu_context* ctx)
               int* const depth = (int*)((char*)tramp + d);
 #endif
               if (__builtin_expect(*depth <= 4000, 1)) {
-                  const ppu_fn fn = (ppu_fn)(base + dist);
+                  const ppu_fn fn = (ppu_fn)(ICALL_BASE + dist);
                   ++*depth;
                   fn(ctx);
                   while (void (*tf)(void*) = *tramp) {
@@ -3306,14 +3347,6 @@ static void ps3_indirect_call_impl(ppu_context* ctx)
     }
 
     ppu_fn fn = ppu_lookup(addr);
-    if (fn) {
-        /* Remember it for ps3_indirect_call's fast path (when the function is
-         * within reach of a 32-bit distance, which in one image it is). */
-        const intptr_t d = (intptr_t)(void*)fn - (intptr_t)(void*)&ps3_indirect_call;
-        if (d == (intptr_t)(int32_t)d && d != 0)
-            __atomic_store_n(&g_icall_cache[icall_cache_slot(addr)],
-                             ((uint64_t)addr << 32) | (uint32_t)(int32_t)d, __ATOMIC_RELAXED);
-    }
     if (!fn) {
         /* OPD-swap clobber fixup: a malformed memcpy (game func_0036FA74) writes
          * some handler/vtable OPDs as {TOC, func} (code & toc SWAPPED), so lifted
