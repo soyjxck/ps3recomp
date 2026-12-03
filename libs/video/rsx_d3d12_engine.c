@@ -4206,7 +4206,10 @@ static void eng_gpu_idle(void)
  * a snapshot, a copy, the present, a readback -- still reads the
  * single-sampled resource, which the twin is resolved into (only the region
  * its draws touched) before anything reads it: when a pass reads it as a
- * texture, before any other record touches it, and at the end of a list.
+ * texture, before any other record touches it, at a readback and in the list
+ * of a present. (It was at the end of every list: a frame in eight parts then
+ * resolved a 4K target eight times that nothing read in between.
+ * RSX_MS_CARRY=0 does so.)
  * Depth is not resolved: the depth-to-colour copies read a twin's first
  * sample (ps_depth_ms). A pass without depth into a target with a twin
  * draws single-sampled and marks the twin stale; the next 3D pass refreshes
@@ -4317,7 +4320,9 @@ static void eng_ms_touch(u32 h, const D3D12_RECT* sc)
     const u32 x1 = (u32)sc->right, y1 = (u32)sc->bottom;
     if (!o->ms_dirty) {
         o->ms_x0 = x0; o->ms_y0 = y0; o->ms_x1 = x1; o->ms_y1 = y1; o->ms_dirty = 1;
-        if (s_ms_open_n < 64) s_ms_open[s_ms_open_n++] = h; else eng_ms_resolve(h);
+        u32 k = 0;
+        while (k < s_ms_open_n && s_ms_open[k] != h) k++;
+        if (k == s_ms_open_n) { if (s_ms_open_n < 64) s_ms_open[s_ms_open_n++] = h; else eng_ms_resolve(h); }
     } else {
         if (x0 < o->ms_x0) o->ms_x0 = x0;
         if (y0 < o->ms_y0) o->ms_y0 = y0;
@@ -6102,11 +6107,13 @@ static void eng_encode_records(u32 to)
 }
 
 /* The last of the batch: what its list ends with. */
-static void eng_encode_end(void)
+int g_rsx_ms_carry = -1;   /* RSX_MS_CARRY; a host may switch it in a run */
+static void eng_encode_end(int present)
 {
-    /* Every twin's draws into its target before the list ends: the present,
-     * readbacks and the next list read the targets. */
-    eng_ms_resolve_all();
+    /* Every twin's draws into its target before a present; what the next
+     * list reads is resolved there (eng_encode_records). */
+    if (g_rsx_ms_carry < 0) { const char* e = getenv("RSX_MS_CARRY"); g_rsx_ms_carry = !(e && e[0] == '0'); }
+    if (present || !g_rsx_ms_carry) eng_ms_resolve_all();
     /* Close the last pass. */
     if (s_pheap && s_pass_n[s_slot])
         CALL(s_list, EndQuery, s_pheap, D3D12_QUERY_TYPE_TIMESTAMP, s_slot * (ENG_PASS_MAX + 1u) + s_pass_n[s_slot]);
@@ -6277,7 +6284,7 @@ static void eng_enc_run(void)
         if (s_enc.at < n && s_ready) eng_encode_records(n);
         if (!closed) return;
         if (s_ready && s_enc.begun) {
-            eng_encode_end();
+            eng_encode_end(0);
             eng_batch_submit();
         } else {   /* the device is gone */
             CALL(s_queue, Signal, s_fence, b->fence);
@@ -6944,7 +6951,7 @@ static void eng_submit(u32 present_surface, int wait)
     eng_enc_drain();
     if (!s_enc.begun) eng_encode_begin();
     eng_encode_records(s_rec_count);
-    eng_encode_end();
+    eng_encode_end(present_surface != 0);
 
     u32 bbi = 0; int windowed = 0;
     if (present_surface) {
@@ -7207,6 +7214,7 @@ static void eng_readback_at(u32 surface, u32 x, u32 y, u32 w, u32 h, void* out, 
     fence_wait(s_fence_value);
     CALL0(s_aux_alloc, Reset);
     CALL(s_list, Reset, s_aux_alloc, NULL);
+    if (real->ms && real->ms_dirty) eng_ms_resolve((u32)(real - s_obj) + 1);   /* (its twin's draws first) */
     res_transition(o->res, &o->state, D3D12_RESOURCE_STATE_COPY_SOURCE);
     bar_flush();
     D3D12_TEXTURE_COPY_LOCATION dst = {0}, src = {0};
