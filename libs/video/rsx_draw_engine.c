@@ -1391,13 +1391,8 @@ static void eng_unvtc_3d_slice(u8* dst, const u8* src, u32 blocks, u32 d, u32 z,
  * single lane is one dependent 64-bit multiply per 8 bytes, latency-bound at a
  * few GB/s, and it was 13% of the draw engine's time in Drakengard 3's battle
  * areas. The lanes run in parallel and cover every byte as before. */
-static u64 eng_texture_content_hash(u32 location, u32 offset, u32 span,
-                                    int* readable)
+static u64 eng_bytes_hash(const u8* src, u32 span)
 {
-    /* in tiled main memory, every byte the texture's texels are stored in */
-    if (rsx_tiling_active()) rsx_tiling_footprint(location, offset, span, &offset, &span);
-    const u8* src = span ? eng_guest_ptr(NULL, location, offset, span) : NULL;
-    if (!src) { *readable = 0; return 0; }
     const u64 P = 1099511628211ull;
     u64 h[8];
     for (int k = 0; k < 8; k++) h[k] = 1469598103934665603ull + (u64)k;
@@ -1410,8 +1405,17 @@ static u64 eng_texture_content_hash(u32 location, u32 offset, u32 span,
     u64 hash = 1469598103934665603ull;
     for (int k = 0; k < 8; k++) hash = (hash ^ h[k]) * P;
     for (; i < span; i++) { hash ^= src[i]; hash *= P; }
-    *readable = 1;
     return hash;
+}
+static u64 eng_texture_content_hash(u32 location, u32 offset, u32 span,
+                                    int* readable)
+{
+    /* in tiled main memory, every byte the texture's texels are stored in */
+    if (rsx_tiling_active()) rsx_tiling_footprint(location, offset, span, &offset, &span);
+    const u8* src = span ? eng_guest_ptr(NULL, location, offset, span) : NULL;
+    if (!src) { *readable = 0; return 0; }
+    *readable = 1;
+    return eng_bytes_hash(src, span);
 }
 
 static int eng_staging_reserve(u32 bytes)
@@ -1960,6 +1964,87 @@ static int eng_tex_watch_arm(u32 location, u32 offset, u32 span, u64* stamp)
     return unwatched == 0;
 }
 
+/* A texture of which some pages cannot be protected.
+ *
+ * Its memory rarely starts or ends at a page's edge, and what lies beside it
+ * there -- another texture being streamed in, anything -- is written now and
+ * then: the page stays open for two seconds (vm_watch.h), and the whole
+ * texture was hashed every frame for as long, megabytes for the sake of one
+ * page. The pages that are protected, and were when the content was last
+ * known, have not been written while the stamp is the same; so only those
+ * open then or now are looked at, against what they held then. A stamp that
+ * moved, a page open that was not, or more of them than are kept: the whole
+ * texture, as before. RSX_TEX_PAGES=0: always. */
+#define ENG_TEX_OPEN 16u
+static struct { u32 n; u32 page[ENG_TEX_OPEN]; u64 hash[ENG_TEX_OPEN]; } s_tex_open[ENG_MAX_TEXTURES];   /* by entry */
+static unsigned long long s_tex_parts_total;
+int g_rsx_tex_pages = -1;   /* a host may switch it in a run */
+static int eng_tex_pages_on(void)
+{
+    if (g_rsx_tex_pages < 0) { const char* e = getenv("RSX_TEX_PAGES"); g_rsx_tex_pages = !(e && e[0] == '0'); }
+    return g_rsx_tex_pages && !s_guest_reader;
+}
+/* As eng_tex_watch_arm, and the pages left open. *base: the bytes' address in
+ * the guest's memory, and *len how many, for eng_tex_page_hash. */
+static u64 eng_tex_watch_arm_open(u32 location, u32 offset, u32 span, u32* n_open, u32* open, u32* base, u32* len)
+{
+    *n_open = ~0u;
+    if (rsx_tiling_active()) rsx_tiling_footprint(location, offset, span, &offset, &span);
+    const u32 ea = cellGcmResolveLocated(location == RSX_LOCATION_LOCAL, offset);
+    if (!ea) return 0;
+    *base = ea; *len = span;
+    return vm_watch_arm_open(ea, span, n_open, open, ENG_TEX_OPEN);
+}
+static int eng_tex_page_hash(u32 base, u32 len, u32 page, u64* out)
+{
+    const u64 size = vm_watch_page_size();
+    u64 a = ((u64)base & ~(size - 1u)) + (u64)page * size, b = a + size;
+    const u64 end = (u64)base + len;
+    if (a < base) a = base;
+    if (b > end) b = end;
+    if (a >= b || !vm_base || (ppu_vm_size && b > ppu_vm_size)) return 0;
+    *out = eng_bytes_hash(vm_base + a, (u32)(b - a));
+    return 1;
+}
+/* Whether the entry's content is what it was, from the pages open now and
+ * those open at the last look alone. `same`: the stamp is that look's. Keeps
+ * what is open now for the next. */
+static int eng_tex_parts_same(u32 entry, int same, int was_watched, u32 base, u32 len, u32 n_open, const u32* open)
+{
+    const u32 had = s_tex_open[entry].n;
+    int ok = same && n_open <= ENG_TEX_OPEN && (had || was_watched);
+    for (u32 i = 0; ok && i < had; i++) {
+        u64 h = 0;
+        ok = eng_tex_page_hash(base, len, s_tex_open[entry].page[i], &h) && h == s_tex_open[entry].hash[i];
+    }
+    for (u32 i = 0; ok && i < n_open; i++) {
+        u32 k = 0;
+        while (k < had && s_tex_open[entry].page[k] != open[i]) k++;
+        ok = k < had;
+    }
+    if (ok) {   /* those protected since are looked at no more */
+        u32 n = 0;
+        for (u32 k = 0; k < had; k++)
+            for (u32 i = 0; i < n_open; i++)
+                if (s_tex_open[entry].page[k] == open[i]) {
+                    s_tex_open[entry].page[n] = open[i]; s_tex_open[entry].hash[n] = s_tex_open[entry].hash[k];
+                    n++;
+                    break;
+                }
+        s_tex_open[entry].n = n;
+        return 1;
+    }
+    /* What they hold now, before the whole is hashed: bytes written in
+     * between are then another content at the next look, never missed. */
+    s_tex_open[entry].n = 0;
+    if (n_open && n_open <= ENG_TEX_OPEN) {
+        u32 n = 0;
+        while (n < n_open && eng_tex_page_hash(base, len, open[n], &s_tex_open[entry].hash[n])) { s_tex_open[entry].page[n] = open[n]; n++; }
+        if (n == n_open) s_tex_open[entry].n = n;
+    }
+    return 0;
+}
+
 /* The cache entry the last eng_texture_slot answered from, or ENG_INVALID;
  * and a count of the entries that were given another texture. */
 static u32 s_tex_entry = ENG_INVALID;
@@ -2031,8 +2116,20 @@ static u32 eng_texture_slot(u32 location, u32 offset, u32 fmt, u32 w, u32 h,
                 /* Armed before the hash, so a write during or after it
                  * changes next frame's stamp. */
                 u64 st = 0;
-                const int watched = eng_tex_watch_arm(location, offset, span, &st);
-                if (watched && e->watched && st == e->watch_stamp) need_hash = 0;
+                int watched;
+                if (eng_tex_pages_on()) {
+                    u32 n_open = ~0u, open[ENG_TEX_OPEN], base = 0, len = 0;
+                    st = eng_tex_watch_arm_open(location, offset, span, &n_open, open, &base, &len);
+                    watched = n_open == 0;
+                    const u32 entry = (u32)(e - g.textures);
+                    const int same = st == e->watch_stamp;
+                    if (watched && e->watched && same) need_hash = 0;
+                    else if (eng_tex_parts_same(entry, same, (int)e->watched, base, len, n_open, open)) { need_hash = 0; s_tex_parts_total++; }
+                } else {
+                    watched = eng_tex_watch_arm(location, offset, span, &st);
+                    if (watched && e->watched && st == e->watch_stamp) need_hash = 0;
+                    s_tex_open[e - g.textures].n = 0;
+                }
                 e->watch_stamp = st; e->watched = (u32)watched;
                 if (!need_hash) { s_fstat.tex_skipped++; s_tex_skips_total++; }
                 /* RSX_TEX_WATCH_CHECK=1: hash anyway, and report a texture
@@ -2079,6 +2176,7 @@ static u32 eng_texture_slot(u32 location, u32 offset, u32 fmt, u32 w, u32 h,
                     e->standin = s_upload_standin;
                 }
             }
+            if (need_hash && (!readable || e->content_hash != hash)) s_tex_open[e - g.textures].n = 0;   /* not taken in: the whole again */
         }
         e->last_use_serial = ++g.texture_use_serial;
         s_tex_entry = (u32)(e - g.textures);
@@ -2116,6 +2214,7 @@ static u32 eng_texture_slot(u32 location, u32 offset, u32 fmt, u32 w, u32 h,
     if (e.handle && evicted) g.be->texture_release(g.be->user, evicted);
     if (e.handle || !evicted) {
         g.textures[index] = e;
+        s_tex_open[index].n = 0;
         s_tex_gen++;
         if (evicted) eng_tex_index_rebuild(); else eng_tex_index_add(index);
     }

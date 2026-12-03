@@ -39,6 +39,13 @@ int      vm_watch_available(void);
  * many of the pages are not protected (recently written, or could not be):
  * a caller with unwatched pages cannot trust the stamp and hashes. */
 uint64_t vm_watch_arm(uint32_t ea, uint32_t len, uint32_t* unwatched);
+/* The same, and which pages those are: up to `cap` of them, counted from the
+ * one `ea` is in, in open[]. *unwatched may be more than `cap` (then open[] is
+ * not all of them). Every other page is protected, and while the stamp stays
+ * the same it has not been written. */
+uint64_t vm_watch_arm_open(uint32_t ea, uint32_t len, uint32_t* unwatched, uint32_t* open, uint32_t cap);
+/* Bytes a page has. */
+uint32_t vm_watch_page_size(void);
 /* The host is about to write [ea, ea+len) with a kernel call. */
 void     vm_watch_touch(uint32_t ea, uint32_t len);
 /* From the vectored exception handler: a fault at host address `addr`.

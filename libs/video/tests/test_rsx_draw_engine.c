@@ -82,8 +82,22 @@ int  rsx_capture_wants_mean(u32 frame) { (void)frame; return 0; }
 void rsx_capture_present(u32 frame, double mean, const u32* regs, u32 nregs, const u32* vp, u32 nvp,
                          const u32* constants, u32 nconst_words, const u32* dispbuf, u32 ndispbuf)
 { (void)frame; (void)mean; (void)regs; (void)nregs; (void)vp; (void)nvp; (void)constants; (void)nconst_words; (void)dispbuf; (void)ndispbuf; }
-int      vm_watch_available(void) { return 0; }
-uint64_t vm_watch_arm(uint32_t ea, uint32_t len, uint32_t* unwatched) { (void)ea; if (unwatched) *unwatched = len; return 0; }
+/* A write-watch the test sets: whether there is one, its stamp and the pages
+ * it has left open (test_texture_pages). */
+static int g_watch_on;
+static uint64_t g_watch_stamp;
+static uint32_t g_watch_open[32], g_watch_n;
+int      vm_watch_available(void) { return g_watch_on; }
+uint64_t vm_watch_arm(uint32_t ea, uint32_t len, uint32_t* unwatched)
+{ (void)ea; if (unwatched) *unwatched = g_watch_on ? g_watch_n : len; return g_watch_stamp; }
+uint64_t vm_watch_arm_open(uint32_t ea, uint32_t len, uint32_t* unwatched, uint32_t* open, uint32_t cap)
+{
+    (void)ea; (void)len;
+    for (uint32_t i = 0; i < g_watch_n && i < cap; i++) open[i] = g_watch_open[i];
+    *unwatched = g_watch_n;
+    return g_watch_stamp;
+}
+uint32_t vm_watch_page_size(void) { return 4096u; }
 void     vm_watch_stats(uint64_t* faults, uint64_t* pages_protected) { if (faults) *faults = 0; if (pages_protected) *pages_protected = 0; }
 
 /* ---- the stub backend ---------------------------------------------------- */
@@ -2226,6 +2240,82 @@ static void test_feedback_alpha(void)
     engine_down();
 }
 
+/* ---- a texture some of whose pages are open -------------------------------- */
+
+/* Such a texture is known unchanged from its open pages alone while the rest
+ * are protected and the watch's stamp stays (eng_tex_parts_same). A byte
+ * changed behind the watch's back, in a protected page, says which of the two
+ * looks was taken: the whole texture's finds it. */
+extern int g_eng_tex_watch;
+static void tp_watch(u64 stamp, u32 n, u32 a, u32 b)
+{ g_watch_stamp = stamp; g_watch_n = n; g_watch_open[0] = a; g_watch_open[1] = b; }
+static int tp_frame(void)   /* a frame that draws with it: how often it was uploaded */
+{
+    const int before = stub.n_texture_create;
+    rsx_draw_engine_present();
+    draw_triangle();
+    return stub.n_texture_create - before;
+}
+static void test_texture_pages(void)
+{
+    printf("-- a texture some of whose pages are open\n");
+    engine_up();
+    g_watch_on = 1;
+    g_eng_tex_watch = -1;
+    const u32 tex = 0x00060000u;              /* 5 pages of 4 KiB, and 64 bytes into the first */
+    u8* const at = vm_base + tex + 64u;
+    memset(vm_base + tex, 0x11, 6u * 4096u);
+    bind_texture_unit(RSX_LOCATION_MAIN, tex + 64u);
+    m(M_TEX_UNIT + 0x18, (64u << 16) | 64u);  /* 64x64, 256 bytes a row: 16 KiB */
+    m(0x1840, 256u);
+    tp_watch(1, 1, 0, 0);
+    draw_triangle();
+    const int first = stub.n_texture_create;
+    CHECK(first == 1, "the texture is uploaded (%d)", first);
+    CHECK(tp_frame() == 0, "unchanged: the whole is looked at, and the open page kept");
+    at[8192] ^= 1;                            /* a protected page, unseen by the watch */
+    CHECK(tp_frame() == 0, "then the open page alone is looked at");
+    at[8192] ^= 1;
+    at[10] ^= 1;                              /* the open page */
+    CHECK(tp_frame() == 1, "a byte changed in the open page is seen");
+    CHECK(tp_frame() == 0, "and taken in once");
+    vm_base[tex + 10u] ^= 1;                  /* that page, before the texture's first byte */
+    at[8192] ^= 1;
+    CHECK(tp_frame() == 0, "a neighbour's byte in the open page is not the texture's");
+    tp_watch(2, 1, 0, 0);                     /* a page was written: the stamp moves */
+    CHECK(tp_frame() == 1, "a moved stamp: the whole is looked at");
+    tp_watch(2, 2, 0, 3);                     /* a page open that was not, the stamp the same */
+    at[8192] ^= 1;
+    CHECK(tp_frame() == 1, "a page open that was not: the whole is looked at");
+    CHECK(tp_frame() == 0, "(both kept)");
+    at[12288] ^= 1;                           /* page 3, open */
+    tp_watch(2, 1, 0, 0);                     /* ... and protected again before the next look */
+    CHECK(tp_frame() == 1, "a byte written before its page was protected again is seen");
+    at[4096] ^= 1;
+    tp_watch(2, 0, 0, 0);
+    CHECK(tp_frame() == 0, "all protected: the page open before is looked at");
+    CHECK(tp_frame() == 0, "and nothing after that");
+    at[4096] ^= 1;
+    tp_watch(3, 1, 4, 0);
+    at[16383] ^= 1;                           /* the last page, which the texture ends in */
+    CHECK(tp_frame() == 1, "written and left open: seen");
+    CHECK(tp_frame() == 0, "once");
+    at[16383] ^= 1;
+    CHECK(tp_frame() == 1, "and again");
+    vm_base[tex + 64u + 16384u] ^= 1;         /* past its last byte */
+    CHECK(tp_frame() == 0, "what lies behind it is not the texture's");
+    tp_watch(3, 20, 0, 1);                    /* more open than are kept */
+    for (u32 i = 0; i < 20; i++) g_watch_open[i] = i;
+    at[6000] ^= 1;
+    CHECK(tp_frame() == 1, "too many open: the whole is looked at");
+    at[6000] ^= 1;
+    CHECK(tp_frame() == 1, "each time");
+    g_watch_on = 0;
+    g_watch_n = 0;
+    g_eng_tex_watch = -1;
+    engine_down();
+}
+
 /* Runs `body` with stderr captured into `out` (NUL-terminated, truncated). */
 static void capture_stderr(void (*body)(void), char* out, size_t cap)
 {
@@ -2327,6 +2417,7 @@ int main(int argc, char** argv)
     test_clear_rect();
     test_feedback_per_pass();
     test_feedback_alpha();
+    test_texture_pages();
     test_target_churn();
 
     free(vm_base);

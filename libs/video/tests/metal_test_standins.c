@@ -32,4 +32,6 @@ STANDIN void rsx_capture_present(u32 frame, double mean, const u32* regs, u32 nr
 { (void)frame; (void)mean; (void)regs; (void)nregs; (void)vp; (void)nvp; (void)constants; (void)nconst_words; (void)dispbuf; (void)ndispbuf; }
 STANDIN int      vm_watch_available(void) { return 0; }
 STANDIN uint64_t vm_watch_arm(uint32_t ea, uint32_t len, uint32_t* unwatched) { (void)ea; if (unwatched) *unwatched = len; return 0; }
+STANDIN uint64_t vm_watch_arm_open(uint32_t ea, uint32_t len, uint32_t* unwatched, uint32_t* open, uint32_t cap) { (void)ea; (void)open; (void)cap; if (unwatched) *unwatched = len; return 0; }
+STANDIN uint32_t vm_watch_page_size(void) { return 4096u; }
 STANDIN void     vm_watch_stats(uint64_t* faults, uint64_t* pages_protected) { if (faults) *faults = 0; if (pages_protected) *pages_protected = 0; }
