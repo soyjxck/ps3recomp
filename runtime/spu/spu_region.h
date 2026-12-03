@@ -296,7 +296,11 @@ extern uint64_t spr_slow_n;
 SPU_GATE int g_spu_regions = -1;        /* -1 unread */
 static inline void spu_regions_init(void) {
     const char* e = getenv("PS3_SPU_REGIONS");
-    g_spu_regions = !(e && e[0] == '0' && !e[1]);
+    int on = !(e && e[0] == '0' && !e[1]);
+#if SPU_REGIONS_OK && (defined(_WIN32) || defined(__linux__) || defined(__APPLE__)) && defined(__clang__)
+    if (!__builtin_cpu_supports("avx2") || !__builtin_cpu_supports("fma")) on = 0;   /* a build for newer processors on an older one */
+#endif
+    g_spu_regions = on;
 }
 
 #endif /* SPU_REGION_H */

@@ -97,14 +97,16 @@ def debase_includes(path):
     if new != txt:
         open(path, "w", encoding="utf-8", newline="\n").write(new)
 
-def compile_regions(elf, outdir, srcc, prefix, extra):
+def compile_regions(elf, outdir, srcc, prefix, extra, abi):
     """spu_regions.py for one image, and its hooks in the lifted code."""
     out = os.path.join(outdir, "spu_regions.c")
     rep = os.path.join(outdir, "spu_regions.json")
     cmd = [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "spu_regions.py"),
            elf, "--symbol-prefix", prefix, "--output", out, "--report", rep]
     if extra:
-        cmd += ["--extra-funcs", extra]
+        cmd += ["--extra-funcs", ",".join(x.lower().replace("0x", "") for x in extra.split(","))]
+    if abi:
+        cmd += ["--abi"]
     if subprocess.run(cmd).returncode != 0:
         sys.exit(f"[build_spu_workloads] spu_regions.py FAILED for {elf}")
     src = open(srcc).read()
@@ -169,10 +171,11 @@ def main():
                     metavar="IMAGE=ADDR:FN",
                     help="Call FN(ctx) first thing in the lifted function at ADDR of "
                          "IMAGE (see apply_native_hooks). Repeatable.")
-    ap.add_argument("--regions", action="append", default=[], metavar="IMAGE",
+    ap.add_argument("--regions", action="append", default=[], metavar="IMAGE[:abi]",
                     help="Compile IMAGE's whole functions a second time with spu_regions.py "
                          "(<lifted>/<image>/spu_regions.c, to be built with AVX2, FMA and "
-                         "-frounding-math) and hook them into the lifted ones. Repeatable.")
+                         "-frounding-math) and hook them into the lifted ones; with :abi, under "
+                         "the calling rules (spu_regions.py --abi). Repeatable.")
     ap.add_argument("--constructor", action="store_true",
                     help="also emit an __attribute__((constructor)) that calls the register fn at startup")
     ap.add_argument("--relift", action="store_true", help="re-lift even if a prior lift exists")
@@ -249,8 +252,8 @@ def main():
         # Make the lifted headers/sources location-independent.
         debase_includes(os.path.join(outdir, "spu_recomp.h"))
         debase_includes(srcc)
-        if img in args.regions or "ALL" in args.regions:
-            compile_regions(e, outdir, srcc, prefix, extra_funcs.get(img))
+        if img in args.regions or img + ":abi" in args.regions:
+            compile_regions(e, outdir, srcc, prefix, extra_funcs.get(img), img + ":abi" in args.regions)
         apply_native_hooks(srcc, prefix, native_hooks.get(img, []))
 
         sz = img_size(b)
