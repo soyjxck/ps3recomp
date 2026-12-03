@@ -763,18 +763,20 @@ static ID3D12Resource* make_texture(DXGI_FORMAT fmt, u32 w, u32 h, u32 mips, u32
 
 /* ---- where the GPU reads from ------------------------------------------------
  *
- * The vertex buffers the engine keeps across frames and everything a submit
- * stages (constants, other vertices) used to be in UPLOAD heaps, which are
- * the PC's memory: the card read every draw's vertices over PCIe, 10 to
- * 40 MB a frame, and its pipeline stood still for them -- in a heavy scene of
- * Drakengard 3 six sevenths of the GPU's frame, whatever the resolution, and
- * most of what the walker waited for at the query fence. Now they are in the
- * card's own memory: written there directly where the device has GPU upload
- * heaps (resizable BAR and a runtime that knows them), else, for the vertex
- * buffers, copied there once, by a list executed before the batch's own
+ * The vertex buffers the engine keeps across frames used to be in UPLOAD
+ * heaps, which are the PC's memory: the card read every draw's vertices over
+ * PCIe, 10 to 40 MB a frame, and its pipeline stood still for them -- in a
+ * heavy scene of Drakengard 3 most of the GPU's frame, whatever the
+ * resolution, and most of what the walker waited for at the query fence. Now
+ * they are in the card's own memory: written there directly where the device
+ * has GPU upload heaps (resizable BAR and a runtime that knows them), else
+ * copied there once, by a list executed before the batch's own
  * (eng_copy_list). On a device that shares the PC's memory, and with
- * RSX_GPU_HEAP=0, as before. RSX_VB_HEAP=upload|gpu|copy and
- * RSX_STAGE_HEAP=upload|gpu set the two by hand. */
+ * RSX_GPU_HEAP=0, as before; RSX_VB_HEAP=upload|gpu|copy sets it by hand.
+ *
+ * What a submit stages (constants, other vertices) stays in the PC's memory.
+ * RSX_STAGE_HEAP=gpu puts it in the card's: 0.1 to 0.2 ms less of the GPU's
+ * frame, and 0.3 to 1 ms more of the walker's, which writes it. */
 enum { VB_HOST, VB_GPU, VB_COPY };
 #define ENG_HEAP_GPU_UPLOAD ((D3D12_HEAP_TYPE)5)   /* D3D12_HEAP_TYPE_GPU_UPLOAD, not in older headers */
 static int s_vb_where = VB_HOST, s_stage_gpu;
@@ -788,7 +790,6 @@ static void eng_where_init(void)
     const char* e = getenv("RSX_GPU_HEAP");
     const int on = !(e && *e == '0') && !uma;
     s_vb_where = !on ? VB_HOST : up ? VB_GPU : VB_COPY;
-    s_stage_gpu = on && up;
     e = getenv("RSX_VB_HEAP");
     if (e && *e) s_vb_where = *e == 'g' && up ? VB_GPU : *e == 'c' ? VB_COPY : *e == 'u' ? VB_HOST : s_vb_where;
     e = getenv("RSX_STAGE_HEAP");
