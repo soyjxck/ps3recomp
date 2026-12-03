@@ -152,6 +152,7 @@
 #define ENG_MAX_REPORTS   4096
 #define ENG_MAX_SUBMITS   16
 #define ENG_STAGE_POOL    64
+#define ENG_STAGE_GPU     16          /* chunks in the card's memory, at most */
 #define ENG_STAGE_KEEP    8           /* chunks kept however long they go unused */
 #define ENG_STAGE_IDLE    600u        /* submits a chunk beyond those is kept unused */
 #define ENG_DEPTH_FMT     VK_FORMAT_D32_SFLOAT_S8_UINT
@@ -196,7 +197,7 @@
     X(vkCmdBindDescriptorSets) X(vkCmdBindVertexBuffers) X(vkCmdBindIndexBuffer) X(vkCmdDraw) \
     X(vkCmdDrawIndexed) X(vkCmdSetViewport) X(vkCmdSetScissor) X(vkCmdSetStencilReference) \
     X(vkCmdSetPrimitiveTopology) X(vkCmdBeginQuery) X(vkCmdEndQuery) X(vkCmdResetQueryPool) \
-    X(vkCmdCopyQueryPoolResults)
+    X(vkCmdCopyQueryPoolResults) X(vkCmdWriteTimestamp) X(vkGetQueryPoolResults) X(vkCmdCopyBuffer)
 
 #ifdef _WIN32
 static HMODULE s_vk_dll;
@@ -346,6 +347,7 @@ typedef struct {
     VkBuffer buf; MemAlloc mem; u8* mapped;
     u8* cpu_copy;      /* optional cached CPU copy of eng_stage_copy writes */
     u32 cap;
+    int gpu;          /* in the card's memory */
     u32 id;           /* names the buffer in a descriptor set's key: never used twice */
     u32 base, used;   /* in a chain: where it starts in the records' offsets, and its fill */
     u64 fence;        /* the submit that last used it */
@@ -359,6 +361,7 @@ typedef struct {
     u32 q_slot, q_count;
     u32* q_vis;
     EngVisReport* reports; u32 n_reports;
+    int waited;        /* a fence's: the walker waits for it */
     int live;
 } EngSubmit;
 
@@ -390,8 +393,9 @@ static VkFormat s_swap_fmt; static VkExtent2D s_swap_ext;
 static VkImageLayout s_swap_layout[8];
 static VkSemaphore s_sem_acq[ENG_FRAMES], s_sem_done[8];
 static VkSemaphore s_timeline; static u64 s_fence_value;
-static VkCommandPool s_pool[ENG_FRAMES]; static VkCommandBuffer s_cmdbuf[ENG_FRAMES][ENG_PARTS]; static u64 s_slot_fence[ENG_FRAMES];
+static VkCommandPool s_pool[ENG_FRAMES]; static VkCommandBuffer s_cmdbuf[ENG_FRAMES][ENG_PARTS], s_precmd[ENG_FRAMES][ENG_PARTS]; static u64 s_slot_fence[ENG_FRAMES];
 static VkCommandPool s_aux_pool; static VkCommandBuffer s_aux_cmd;
+static VkQueryPool s_tspool[ENG_FRAMES];   /* RSX_VK_STATS: a submit's first and last timestamp */
 static VkQueryPool s_qpool[ENG_FRAMES]; static VkBuffer s_qbuf[ENG_FRAMES]; static MemAlloc s_qmem[ENG_FRAMES]; static u64* s_qmap[ENG_FRAMES];
 static VkDescriptorSetLayout s_dsl; static VkPipelineLayout s_pl;
 static VkBuffer s_zero_buf; static MemAlloc s_zero_mem;
@@ -731,18 +735,24 @@ static void blk_give(MemBlock* b, VkDeviceSize off, VkDeviceSize size)
     }
 }
 
+#define HOST_MEM (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)
+#define GPU_MEM  (HOST_MEM | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)   /* the card's own, in the CPU's sight */
+#define READ_MEM (HOST_MEM | VK_MEMORY_PROPERTY_HOST_CACHED_BIT)    /* what the CPU reads */
 static int mem_alloc(const VkMemoryRequirements* req, VkMemoryPropertyFlags want, int image, MemAlloc* out)
 {
     const int type = mem_type(req->memoryTypeBits, want);
     if (type < 0) return 0;
     const int host = (want & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0;
-    const VkDeviceSize bsize = host ? ((VkDeviceSize)64 << 20) : ((VkDeviceSize)256 << 20);
+    /* (what the CPU reads is little: query counts, a frame grabbed) */
+    const VkDeviceSize bsize = (want & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) ? (VkDeviceSize)1 << 20
+                             : host || !image ? (VkDeviceSize)64 << 20 : (VkDeviceSize)256 << 20;
     AcquireSRWLockExclusive(&s_mem_lock);
     int ok = 0;
     if (req->size <= bsize / 2) {
         for (u32 b = 0; b < s_nblk && !ok; b++) {
             MemBlock* m = &s_blk[b];
             if (!m->mem || m->dedicated || m->type != (u32)type || m->image != image) continue;
+            if (host && !m->mapped) continue;   /* (a device of one kind of memory: a block of copied buffers) */
             VkDeviceSize off;
             if (blk_take(m, req->size, req->alignment ? req->alignment : 1, &off)) {
                 out->block = (int)b; out->off = off; out->size = req->size; ok = 1;
@@ -763,7 +773,8 @@ static int mem_alloc(const VkMemoryRequirements* req, VkMemoryPropertyFlags want
             m->mem = VK_NULL_HANDLE;
             ReleaseSRWLockExclusive(&s_mem_lock);
             static int n = 0;
-            if (n < 8 && ++n) fprintf(stderr, "[rsx engine/vulkan] out of device memory (%llu bytes)\n", (unsigned long long)ai.allocationSize);
+            if (want != GPU_MEM && n < 8 && ++n)   /* (that one has another memory to turn to) */
+                fprintf(stderr, "[rsx engine/vulkan] out of device memory (%llu bytes)\n", (unsigned long long)ai.allocationSize);
             return 0;
         }
         m->type = (u32)type; m->image = image; m->size = ai.allocationSize; m->dedicated = dedicated;
@@ -810,7 +821,101 @@ static VkBuffer make_buffer(VkDeviceSize bytes, VkBufferUsageFlags usage, VkMemo
     vkBindBufferMemory(s_dev, b, s_blk[mem->block].mem, mem->off);
     return b;
 }
-#define HOST_MEM (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)
+
+/* ---- where the GPU reads from ------------------------------------------------
+ *
+ * The vertex buffers the engine keeps across frames were in the PC's memory,
+ * as everything a submit stages: the card read every draw's vertices over
+ * PCIe, 10 to 40 MB a frame of Drakengard 3, and stood still for them. Now
+ * they are in the card's own memory, as the D3D12 engine's: written there
+ * directly where all of it is in the CPU's sight (resizable BAR), else copied
+ * there once, by a command buffer submitted ahead of the one whose draws read
+ * them (eng_pre_copies). They are written and never read by the CPU.
+ *
+ * What a submit stages stays in the PC's memory on such a card.
+ * RSX_STAGE_HEAP=gpu puts it in the card's, up to ENG_STAGE_GPU chunks, the
+ * larger blocks written by the encoder (eng_late_copy): 1 to 6 ms less of the
+ * GPU's frame in replays (RTX 4090), where most of it is after the query
+ * fence, and the walker's between 0.4 ms shorter and 1.8 longer.
+ *
+ * The directly written vertex buffers stop at RSX_GPU_HEAP_MB (1024; an eighth of the heap
+ * if that is less) and where the driver gives no more: what comes after is in
+ * the PC's memory. RSX_GPU_HEAP=0: all as before. RSX_VB_HEAP=upload|gpu|copy
+ * and RSX_STAGE_HEAP=upload|gpu set the kept buffers and the stage by hand.
+ *
+ * A device that shares the PC's memory has one kind and is left as it was,
+ * but for a console: on the PlayStation 5 every allocation is the same direct
+ * memory, CPU-cached and coherent both ways (its driver, winsys/ps5), so the
+ * choice decides nothing for the GPU -- but a block of the host's heap is
+ * filled with zeroes and flushed, line by line, 64 MB of it, where it is
+ * made, and one of the device's is not. So both are in the device's there. */
+enum { VB_HOST, VB_GPU, VB_COPY };
+static int s_vb_where = VB_HOST, s_stage_gpu, s_shared_mem;
+static u64 s_gpu_bytes, s_gpu_limit;      /* kept buffers written directly, and as much as there may be */
+
+static int eng_heap_of(VkMemoryPropertyFlags want)
+{
+    const int t = mem_type(~0u, want);
+    return t < 0 ? -1 : (int)s_memprops.memoryTypes[t].heapIndex;
+}
+static void eng_where_init(void)
+{
+    const int heap = eng_heap_of(GPU_MEM);
+    const u64 size = heap < 0 ? 0 : (u64)s_memprops.memoryHeaps[heap].size;
+    u64 card = 0;
+    for (u32 h = 0; h < s_memprops.memoryHeapCount; h++)
+        if ((s_memprops.memoryHeaps[h].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) && s_memprops.memoryHeaps[h].size > card)
+            card = s_memprops.memoryHeaps[h].size;
+    s_shared_mem = s_props.deviceType != VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
+    const int direct = heap >= 0 && size >= card / 2;   /* (a window of 256 MB is other things' too) */
+    const char* e = getenv("RSX_GPU_HEAP");
+    int on = !(e && *e == '0');
+    s_vb_where = VB_HOST; s_stage_gpu = 0;
+#ifdef PS3RECOMP_VULKAN_ENGINE_CONSOLE
+    if (on && direct) { s_vb_where = VB_GPU; s_stage_gpu = 1; }
+#else
+    if (on && !s_shared_mem) s_vb_where = direct ? VB_GPU : VB_COPY;
+#endif
+    e = getenv("RSX_VB_HEAP");
+    if (e && *e) s_vb_where = *e == 'g' && heap >= 0 ? VB_GPU : *e == 'c' ? VB_COPY : *e == 'u' ? VB_HOST : s_vb_where;
+    e = getenv("RSX_STAGE_HEAP");
+    if (e && *e) s_stage_gpu = *e == 'g' && heap >= 0;
+    e = getenv("RSX_GPU_HEAP_MB");
+    s_gpu_limit = (u64)(e && *e ? atoi(e) : 1024) << 20;
+    if (!(e && *e) && s_gpu_limit > size / 8) s_gpu_limit = size / 8;
+    if (s_shared_mem) s_gpu_limit = ~0ull;              /* the same memory either way */
+    s_gpu_bytes = 0;
+    fprintf(stderr, "[rsx engine/vulkan] %s: vertex buffers %s, staging %s\n",
+            s_shared_mem ? "shared memory" : direct ? "all of the card's memory in sight" : "part of the card's memory in sight",
+            s_vb_where == VB_GPU ? "in the card's memory" : s_vb_where == VB_COPY ? "copied to the card's memory" : "in the PC's memory",
+            s_stage_gpu ? "in the card's memory" : "in the PC's memory");
+}
+/* The small constant buffers beside the stage: in its memory, not a block of
+ * their own. */
+static VkBuffer make_constants(VkDeviceSize bytes, MemAlloc* mem)
+{
+    const VkBuffer b = s_stage_gpu ? make_buffer(bytes, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, GPU_MEM, mem) : VK_NULL_HANDLE;
+    return b ? b : make_buffer(bytes, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, HOST_MEM, mem);
+}
+/* A kept vertex buffer; *gpu: how many bytes of the card's it counts for. */
+static VkBuffer make_kept_buffer(u32 cap, MemAlloc* mem, u32* gpu)
+{
+    const VkBufferUsageFlags use = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT;
+    *gpu = 0;
+    if (s_vb_where == VB_COPY) {
+        const VkBuffer b = make_buffer(cap, use | VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, mem);
+        /* (that memory may happen to be in sight: written by copies all the same) */
+        if (b) return b;
+    }
+    if (s_vb_where == VB_GPU && s_gpu_bytes + cap <= s_gpu_limit) {
+        const VkBuffer b = make_buffer(cap, use, GPU_MEM, mem);
+        if (b) { *gpu = cap; s_gpu_bytes += cap; return b; }
+        s_gpu_limit = s_gpu_bytes;   /* no more to be had: not asked for again */
+        fprintf(stderr, "[rsx engine/vulkan] no more of the card's memory for vertex buffers (%.0f MB there): the PC's\n",
+                (double)s_gpu_bytes / 1048576.0);
+    }
+    return make_buffer(cap, use, HOST_MEM, mem);
+}
 
 /* ---- timeline ---------------------------------------------------------------- */
 
@@ -983,7 +1088,8 @@ static void eng_obj_destroy(EngObj* o)
 
 /* The submit an object or buffer released now may still be drawn by: the
  * last one made, or -- with records waiting that may name it -- the next. */
-static u64 eng_retire_fence(void) { return s_fence_value + (s_rec_count ? 1 : 0); }
+static u32 s_copy_n;   /* copies waiting for the next submit */
+static u64 eng_retire_fence(void) { return s_fence_value + (s_rec_count || s_copy_n ? 1 : 0); }
 
 static void eng_collect_retired(void)
 {
@@ -1045,13 +1151,19 @@ static int eng_stage_cpu_copy_enabled(void)
 }
 static int eng_stage_make(EngStage* s, u32 cap)
 {
+    u32 there = 0;
+    for (int i = 0; i < ENG_STAGE_POOL; i++) there += s_stage[i].buf && s_stage[i].gpu;
+    int gpu = s_stage_gpu && (s_shared_mem || (cap <= ENG_STAGE_CHUNK && there < ENG_STAGE_GPU));   /* (a level load's large ones are no draw's) */
     s->buf = make_buffer((VkDeviceSize)cap + ENG_UBO_RANGE,
                          VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
                          VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-                         HOST_MEM, &s->mem);
+                         gpu ? GPU_MEM : HOST_MEM, &s->mem);
+    if (!s->buf && gpu) gpu = 0, s->buf = make_buffer((VkDeviceSize)cap + ENG_UBO_RANGE,
+                                      VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
+                                      VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT, HOST_MEM, &s->mem);
     if (!s->buf) return 0;
     s->mapped = mem_ptr(&s->mem);
-    s->cap = cap;
+    s->cap = cap; s->gpu = gpu;
     { static u32 id; s->id = ++id; }
     if(s->mapped && eng_stage_cpu_copy_enabled()) s->cpu_copy=(u8*)malloc(cap);
     return s->mapped != NULL;
@@ -1134,10 +1246,11 @@ static u8* eng_stage_ptr(u32 off)
  * 8 KB a draw, 7 MB a frame of Drakengard 3's battles. A ring of bytes and
  * one of copies; with no room in either, or no encoder, the caller writes
  * the stage itself. Below ENG_LATE_MIN the write is as cheap as the copy.
- * RSX_VK_LATE_COPY=0 or 1: off or on. On but for Windows, where it measured
- * no gain (NVIDIA); with RADV it took 3 to 8% off the walker's frame. */
+ * RSX_VK_LATE_COPY=0 or 1: off or on. On but for Windows with the stage in
+ * the PC's memory, where it measured no gain (NVIDIA); with RADV it took 3 to
+ * 8% off the walker's frame. */
 #ifdef _WIN32
-#define ENG_LATE_DEFAULT 0
+#define ENG_LATE_DEFAULT s_stage_gpu
 #else
 #define ENG_LATE_DEFAULT 1
 #endif
@@ -1145,7 +1258,7 @@ static u8* eng_stage_ptr(u32 off)
 #define ENG_LATE_MAX   (64u << 10)
 #define ENG_LATE_RING  (1u << 20)
 #define ENG_LATE_COPIES 2048u
-typedef struct { u8* dst; u32 src, n, end; } EngLateCopy;
+typedef struct { u8* dst; u32 src, n, end; void* own; } EngLateCopy;   /* own: the block to copy and free, not the ring's */
 static u8* s_late_ring; static int s_late_on = -1;
 static u32 s_late_head, s_late_tail;                  /* bytes ever taken (the walker's), ever given back (the encoder's) */
 static EngLateCopy s_late[ENG_LATE_COPIES];
@@ -1166,7 +1279,17 @@ static int eng_late_copy(u8* dst, const void* src, u32 n)
     memcpy(s_late_ring + from, src, n);
     s_late_head += skip + take;
     EngLateCopy* c = &s_late[s_late_made % ENG_LATE_COPIES];
-    c->dst = dst; c->src = from; c->n = n; c->end = s_late_head;
+    c->dst = dst; c->src = from; c->n = n; c->end = s_late_head; c->own = NULL;
+    s_late_made++;
+    return 1;
+}
+/* The same for a block that is the engine's to keep and free: nothing is
+ * copied here. */
+static int eng_late_take(u8* dst, void* block, u32 n)
+{
+    if (!eng_encoder_usable() || s_late_made - __atomic_load_n(&s_late_done, __ATOMIC_ACQUIRE) >= ENG_LATE_COPIES) return 0;
+    EngLateCopy* c = &s_late[s_late_made % ENG_LATE_COPIES];
+    c->dst = dst; c->src = 0; c->n = n; c->end = s_late_head; c->own = block;
     s_late_made++;
     return 1;
 }
@@ -1187,7 +1310,8 @@ static void eng_late_copies(u32 upto)
     if (s_late_done == upto) return;
     for (u32 k = s_late_done; k != upto; k++) {
         const EngLateCopy* c = &s_late[k % ENG_LATE_COPIES];
-        memcpy(c->dst, s_late_ring + c->src, c->n);
+        memcpy(c->dst, c->own ? (const u8*)c->own : s_late_ring + c->src, c->n);
+        if (c->own) _aligned_free(c->own);
         __atomic_store_n(&s_late_tail, c->end, __ATOMIC_RELEASE);
         __atomic_store_n(&s_late_done, k + 1u, __ATOMIC_RELEASE);
     }
@@ -1243,9 +1367,24 @@ static void eng_stage_submitted(u64 fence)
 
 static u32 buf_class(u32 bytes) { u32 c = 65536u; while (c < bytes) c <<= 1; return c; }
 #define ENG_BUF_POOL 256
-static struct { VkBuffer buf; MemAlloc mem; u32 cap; } s_buf_pool[ENG_BUF_POOL];
+static u32 s_buf_gpu[ENG_MAX_BUFS];       /* what each counts for in s_gpu_bytes */
+static struct { VkBuffer buf; MemAlloc mem; u32 cap, gpu; } s_buf_pool[ENG_BUF_POOL];
 static u32 s_buf_pool_n;
 
+/* Copies from the stage into kept buffers the CPU does not see, before
+ * anything the GPU is given with them (eng_pre_copies). */
+#define ENG_MAX_COPIES 4096
+static struct { VkBuffer dst; u32 from, bytes; } s_copy[ENG_MAX_COPIES];
+static u32 s_copy_n, s_copy_fed;          /* the walker's; those the encoder may make */
+static int eng_copy_later(VkBuffer dst, const void* data, u32 bytes)
+{
+    u32 from;
+    if (s_copy_n >= ENG_MAX_COPIES || !eng_stage_copy(data, bytes, &from)) return 0;
+    /* (the stage may have submitted: counted from there on) */
+    s_copy[s_copy_n].dst = dst; s_copy[s_copy_n].from = from; s_copy[s_copy_n].bytes = bytes;
+    s_copy_n++;
+    return 1;
+}
 static u32 eng_buffer_wrap(void* user, void* data, u32 bytes)
 {
     (void)user;
@@ -1256,18 +1395,27 @@ static u32 eng_buffer_wrap(void* user, void* data, u32 bytes)
     else return 0;
     const u32 cap = buf_class(bytes);
     VkBuffer b = VK_NULL_HANDLE; MemAlloc mem; memset(&mem, 0, sizeof mem);
+    u32 gpu = 0;
     for (u32 i = 0; i < s_buf_pool_n; i++) {
         if (s_buf_pool[i].cap != cap) continue;
-        b = s_buf_pool[i].buf; mem = s_buf_pool[i].mem;
+        b = s_buf_pool[i].buf; mem = s_buf_pool[i].mem; gpu = s_buf_pool[i].gpu;
         s_buf_pool[i] = s_buf_pool[--s_buf_pool_n];
         break;
     }
-    if (!b) b = make_buffer(cap, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT, HOST_MEM, &mem);
+    if (!b) b = make_kept_buffer(cap, &mem, &gpu);
     if (!b) return 0;
-    memcpy(mem_ptr(&mem), data, bytes);
-    _aligned_free(data);
+    u8* at = mem_ptr(&mem);
+    if (!at) {
+        if (!eng_copy_later(b, data, bytes)) { vkDestroyBuffer(s_dev, b, NULL); mem_free(&mem); return 0; }
+        _aligned_free(data);
+    } else if (!eng_late_take(at, data, bytes)) {
+        memcpy(at, data, bytes);
+        _aligned_free(data);
+    }
+    s_stats_kept += bytes; s_stats_kept_n++;
     if (s_buf_free_count) s_buf_free_count--; else s_buf_count++;
     s_buf[slot] = b; s_buf_mem[slot] = mem; s_buf_bytes[slot] = bytes; s_buf_cap[slot] = cap; s_buf_retired[slot] = 0;
+    s_buf_gpu[slot] = gpu;
     return slot + 1;
 }
 static void eng_buffer_release(void* user, u32 h)
@@ -1284,9 +1432,10 @@ static void eng_collect_retired_buffers(void)
         if (!s_buf_retired[i] || !fence_done(s_buf_retired_fence[i])) continue;
         if (s_buf_pool_n < ENG_BUF_POOL) {
             s_buf_pool[s_buf_pool_n].buf = s_buf[i]; s_buf_pool[s_buf_pool_n].mem = s_buf_mem[i];
-            s_buf_pool[s_buf_pool_n].cap = s_buf_cap[i]; s_buf_pool_n++;
+            s_buf_pool[s_buf_pool_n].cap = s_buf_cap[i]; s_buf_pool[s_buf_pool_n].gpu = s_buf_gpu[i]; s_buf_pool_n++;
         } else {
             vkDestroyBuffer(s_dev, s_buf[i], NULL); mem_free(&s_buf_mem[i]);
+            s_gpu_bytes -= s_buf_gpu[i]; s_buf_gpu[i] = 0;
         }
         s_buf[i] = VK_NULL_HANDLE; s_buf_retired[i] = 0;
         memset(&s_buf_mem[i], 0, sizeof s_buf_mem[i]);
