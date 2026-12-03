@@ -62,6 +62,7 @@
 #pragma comment(lib, "dxgi.lib")
 #pragma comment(lib, "d3dcompiler.lib")
 #pragma comment(lib, "dxguid.lib")
+#pragma comment(lib, "synchronization.lib")
 
 /* COM through C: obj->lpVtbl->Method(obj, ...). */
 #define CALL(o, m, ...) ((o)->lpVtbl->m((o), __VA_ARGS__))
@@ -263,6 +264,7 @@ typedef struct {
     ID3DBlob* ps2;
     ID3D12PipelineState* pso2[3];
     int failed2[3];
+    u32 vs_blocks;   /* the vertex constants its vertex program reads (eng_vs_blocks) */
     /* Object motion (eng_velocity_draw): the vertex program's text, kept
      * while a temporal upscaler is on, and the build that runs it on this
      * frame's and the last frame's constants, by topology class. */
@@ -404,6 +406,8 @@ static ID3D12Resource* s_offscreen;              /* headless present target */
 static ID3D12Fence* s_fence; static HANDLE s_fence_event; static u64 s_fence_value;
 static ID3D12CommandAllocator* s_alloc[ENG_FRAMES]; static u64 s_alloc_fence[ENG_FRAMES];
 static ID3D12GraphicsCommandList* s_list; static int s_list_open; static u32 s_slot;
+static ID3D12CommandAllocator* s_calloc[ENG_FRAMES]; static u64 s_calloc_fence[ENG_FRAMES];   /* eng_copy_list */
+static ID3D12GraphicsCommandList* s_clist;
 static ID3D12DescriptorHeap* s_srv_cpu;          /* ENG_MAX_OBJECTS + 1 */
 static ID3D12DescriptorHeap* s_rtv_cpu;
 static ID3D12DescriptorHeap* s_dsv_cpu;
@@ -470,15 +474,42 @@ static u32 s_obj_count, s_obj_free[ENG_MAX_OBJECTS], s_obj_free_count;
 static EngPipeline s_pipe[ENG_MAX_PIPES]; static u32 s_pipe_count;
 static EngBlob s_blob[ENG_MAX_BLOBS]; static u32 s_blob_count;
 static EngSampler s_samp[ENG_MAX_SAMPLERS]; static u32 s_samp_count;
+#define ENG_SAMP_HASH 1024u              /* 2^10: the shift in eng_sampler_slot */
+static u16 s_samp_hash[ENG_SAMP_HASH];   /* sampler + 1 by its key; at most a quarter full */
 static EngView s_view[ENG_MAX_VIEWS]; static u32 s_view_count;
-static EngRecord s_rec[ENG_MAX_RECORDS]; static u32 s_rec_count, s_dropped;
+static u32 s_rec_count, s_dropped;   /* records in the batch being recorded (s_wb) */
 static EngRecord s_pending;
 static ID3D12Resource* s_buf[ENG_MAX_BUFS]; static u32 s_buf_bytes[ENG_MAX_BUFS];
 static u32 s_buf_count, s_buf_free[ENG_MAX_BUFS], s_buf_free_count; static u8 s_buf_retired[ENG_MAX_BUFS];
 static EngStage s_stage[ENG_STAGE_POOL];
-static int s_chain[ENG_STAGE_POOL]; static u32 s_chain_n;   /* the chunks of the submit being built */
 static EngSubmit s_sub[ENG_MAX_SUBMITS];
 static u32 s_submit_seq;
+/* What one submit is made of: its records, and the stage chunks they point
+ * into. The walker records one batch at a time (s_wb); the encoder's is s_eb.
+ * Without the encoder thread there is one batch, both. See "the encoder
+ * thread". */
+#define ENG_BATCHES 4
+#define ENG_MAX_COPIES 4096
+typedef struct {
+    EngRecord* rec;                    /* [ENG_MAX_RECORDS] */
+    int chain[ENG_STAGE_POOL];         /* the stage chunks, */
+    volatile LONG chain_n;             /* and how many */
+    struct { u32 page, off, from, bytes; } copy[ENG_MAX_COPIES];   /* stage -> vertex page, before the list */
+    volatile LONG copy_n;
+    u64 fence;                         /* what the submit signals; known from the start */
+    u32 seq;                           /* s_submit_seq while it was recorded */
+    int wait;                          /* the walker waits for it (RSX_GPU_TIME) */
+    EngSubmit* sub;
+    volatile LONG pub;                 /* records handed to the encoder */
+    volatile LONG closed;              /* and no more come: submit it */
+} EngBatch;
+static EngRecord s_batch_rec[ENG_BATCHES][ENG_MAX_RECORDS];
+static EngBatch s_batch[ENG_BATCHES];
+static EngBatch* s_wb = &s_batch[0];
+static EngBatch* s_eb = &s_batch[0];
+static int s_enc_on;                   /* the encoder thread is in use */
+static DWORD s_enc_tid;
+static HANDLE s_enc_event;             /* its own fence waits */
 static u32 s_vs_cb_seq = ~0u, s_vs_cb_off, s_vs_cb_bytes;
 static u64 s_vis_count[ENG_VIS_SLOTS]; static u32 s_vis_next, s_vis_cur;
 static EngVisReport s_vis_pending[ENG_MAX_REPORTS]; static u32 s_vis_npending;
@@ -730,6 +761,58 @@ static ID3D12Resource* make_texture(DXGI_FORMAT fmt, u32 w, u32 h, u32 mips, u32
     return r;
 }
 
+/* ---- where the GPU reads from ------------------------------------------------
+ *
+ * The vertex buffers the engine keeps across frames used to be in UPLOAD
+ * heaps, which are the PC's memory: the card read every draw's vertices over
+ * PCIe, 10 to 40 MB a frame, and its pipeline stood still for them -- in a
+ * heavy scene of Drakengard 3 most of the GPU's frame, whatever the
+ * resolution, and most of what the walker waited for at the query fence. Now
+ * they are in the card's own memory: written there directly where the device
+ * has GPU upload heaps (resizable BAR and a runtime that knows them), else
+ * copied there once, by a list executed before the batch's own
+ * (eng_copy_list). On a device that shares the PC's memory, and with
+ * RSX_GPU_HEAP=0, as before; RSX_VB_HEAP=upload|gpu|copy sets it by hand.
+ *
+ * What a submit stages (constants, other vertices) stays in the PC's memory.
+ * RSX_STAGE_HEAP=gpu puts it in the card's: 0.1 to 0.5 ms less of the GPU's
+ * frame, 0 to 0.3 ms more of the walker's, which writes it, and the frame as
+ * a whole about the same. */
+enum { VB_HOST, VB_GPU, VB_COPY };
+#define ENG_HEAP_GPU_UPLOAD ((D3D12_HEAP_TYPE)5)   /* D3D12_HEAP_TYPE_GPU_UPLOAD, not in older headers */
+static int s_vb_where = VB_HOST, s_stage_gpu;
+
+static void eng_where_init(void)
+{
+    struct { BOOL depth_bias, gpu_upload; } o16 = {0};   /* D3D12_FEATURE_D3D12_OPTIONS16 */
+    D3D12_FEATURE_DATA_ARCHITECTURE arch = {0};
+    const int up = SUCCEEDED(CALL(s_dev, CheckFeatureSupport, (D3D12_FEATURE)45, &o16, sizeof o16)) && o16.gpu_upload;
+    const int uma = SUCCEEDED(CALL(s_dev, CheckFeatureSupport, D3D12_FEATURE_ARCHITECTURE, &arch, sizeof arch)) && arch.UMA;
+    const char* e = getenv("RSX_GPU_HEAP");
+    const int on = !(e && *e == '0') && !uma;
+    s_vb_where = !on ? VB_HOST : up ? VB_GPU : VB_COPY;
+    e = getenv("RSX_VB_HEAP");
+    if (e && *e) s_vb_where = *e == 'g' && up ? VB_GPU : *e == 'c' ? VB_COPY : *e == 'u' ? VB_HOST : s_vb_where;
+    e = getenv("RSX_STAGE_HEAP");
+    if (e && *e) s_stage_gpu = *e == 'g' && up;
+    fprintf(stderr, "[rsx engine/d3d12] GPU upload heaps %s%s: vertex buffers %s, staging %s\n", up ? "yes" : "no",
+            uma ? ", shared memory" : "", s_vb_where == VB_GPU ? "in the card's memory" : s_vb_where == VB_COPY ? "copied to the card's memory"
+            : "in the PC's memory", s_stage_gpu ? "in the card's memory" : "in the PC's memory");
+}
+/* A buffer the CPU writes and the GPU reads; *gpu: in the card's memory, and
+ * cleared if it could not be. */
+static ID3D12Resource* make_write_buffer(u64 bytes, int* gpu)
+{
+    if (*gpu) {
+        ID3D12Resource* r = make_buffer(ENG_HEAP_GPU_UPLOAD, bytes, D3D12_RESOURCE_STATE_COMMON);
+        if (r) return r;
+        static int n = 0;
+        if (n < 4 && ++n) fprintf(stderr, "[rsx engine/d3d12] no GPU upload heap of %llu bytes: the PC's memory instead\n", (unsigned long long)bytes);
+        *gpu = 0;
+    }
+    return make_buffer(D3D12_HEAP_TYPE_UPLOAD, bytes, D3D12_RESOURCE_STATE_GENERIC_READ);
+}
+
 /* ---- memory blocks ----------------------------------------------------------
  * A committed resource is a heap of its own, and the driver's allocation
  * behind each one is what a level's first frame waited on: several hundred
@@ -893,6 +976,7 @@ static void sync_stats_add(int line, double ms)
 }
 
 extern double g_rsx_frame_gpu_wait_ms;   /* rsx_draw_engine.c: blocking GPU waits since the last present */
+static volatile u64 s_fence_exec;        /* the last batch executed (see fence_signal) */
 static void fence_wait_at(u64 v, int line)
 {
     if (!v || CALL0(s_fence, GetCompletedValue) >= v) return;
@@ -901,18 +985,23 @@ static void fence_wait_at(u64 v, int line)
     if (hl < 0) hl = getenv("RSX_HITCH_LOG") ? 1 : 0;
     LARGE_INTEGER qf, q0, q1;
     if (s_sync_stats || hl) { QueryPerformanceFrequency(&qf); QueryPerformanceCounter(&q0); }
-    CALL(s_fence, SetEventOnCompletion, v, s_fence_event);
+    const int enc = s_enc_tid && GetCurrentThreadId() == s_enc_tid;
+    const HANDLE ev = enc ? s_enc_event : s_fence_event;
+    CALL(s_fence, SetEventOnCompletion, v, ev);
     for (int tries = 0; tries < 5; tries++) {
-        if (WaitForSingleObject(s_fence_event, 2000) != WAIT_TIMEOUT) {
+        if (WaitForSingleObject(ev, 2000) != WAIT_TIMEOUT) {
             if (s_sync_stats || hl) {
                 QueryPerformanceCounter(&q1);
                 const double ms = (double)(q1.QuadPart - q0.QuadPart) * 1000.0 / (double)qf.QuadPart;
                 if (s_sync_stats) sync_stats_add(line, ms);
-                g_rsx_frame_gpu_wait_ms += ms;
+                if (!enc) g_rsx_frame_gpu_wait_ms += ms;
             }
             return;
         }
         HRESULT rr = CALL0(s_dev, GetDeviceRemovedReason);
+        /* Not submitted yet: the encoder is at it (a first frame's pipeline
+         * states can be many seconds of driver compiles). */
+        if (!enc && s_enc_on && s_ready && rr == S_OK && v > s_fence_exec) { tries--; continue; }
         fprintf(stderr, "[rsx engine/d3d12] fence %llu stuck %ds (completed %llu, removed=0x%08lX)\n",
                 (unsigned long long)v, 2 * (tries + 1),
                 (unsigned long long)CALL0(s_fence, GetCompletedValue), (long)rr);
@@ -921,23 +1010,34 @@ static void fence_wait_at(u64 v, int line)
 }
 #define fence_wait(v) fence_wait_at((v), __LINE__)
 static int fence_done(u64 v) { return !v || CALL0(s_fence, GetCompletedValue) >= v; }
+/* A batch's fence value is fixed when it is opened, so that what is released
+ * while it is recorded can wait for it: ENG_FENCE_STEP after the last one's.
+ * The values between are the other signals' -- a flush inside a batch, a wait
+ * for an idle GPU -- made by whoever has the queue (s_fence_exec: the last
+ * batch executed). */
+#define ENG_FENCE_STEP ((u64)1 << 20)
+static u32 s_fence_sub;
 static u64 fence_signal(void)
 {
-    const u64 v = ++s_fence_value;
+    const u64 v = s_fence_exec + ++s_fence_sub;
     CALL(s_queue, Signal, s_fence, v);
     return v;
 }
 
 /* ---- object table ---------------------------------------------------------- */
 
+/* The table's free slots: the encoder makes an object too (eng_fallback_depth). */
+static SRWLOCK s_obj_lock = SRWLOCK_INIT;
 static u32 eng_obj_add(ID3D12Resource* res, EngObjKind kind, DXGI_FORMAT fmt, u32 w, u32 h,
                        u32 mips, u32 faces, D3D12_RESOURCE_STATES st)
 {
     if (!res && kind != OBJ_VIEW) return 0;
     u32 slot;
+    AcquireSRWLockExclusive(&s_obj_lock);
     if (s_obj_free_count) slot = s_obj_free[--s_obj_free_count];
     else {
         if (s_obj_count >= ENG_MAX_OBJECTS) {
+            ReleaseSRWLockExclusive(&s_obj_lock);
             static unsigned long n = 0;
             if (n++ % 10000 == 0)
                 fprintf(stderr, "[rsx engine/d3d12] object table full (%u): texture creation FAILS (#%lu)\n", s_obj_count, n);
@@ -946,6 +1046,7 @@ static u32 eng_obj_add(ID3D12Resource* res, EngObjKind kind, DXGI_FORMAT fmt, u3
         }
         slot = s_obj_count++;
     }
+    ReleaseSRWLockExclusive(&s_obj_lock);
     EngObj* o = &s_obj[slot];
     memset(o, 0, sizeof *o);
     o->res = res; o->kind = kind; o->fmt = fmt; o->w = w; o->h = h;
@@ -962,14 +1063,16 @@ static u64 s_retired_fence[ENG_MAX_OBJECTS];
 
 /* The submit an object or buffer released now may still be drawn by: the
  * last one made, or -- with records waiting that may name it -- the next. */
-static u64 eng_retire_fence(void) { return s_fence_value + (s_rec_count ? 1 : 0); }
+static u64 eng_retire_fence(void) { return s_fence_value + (s_rec_count ? ENG_FENCE_STEP : 0); }
 
 static void eng_collect_retired(void)
 {
     u32 k = 0;
+    if (s_rec_count || !s_retired_count) return;
+    const u64 done = CALL0(s_fence, GetCompletedValue);
     for (u32 i = 0; i < s_retired_count; i++) {
         const u32 h = s_retired[i];
-        if (s_rec_count || !fence_done(s_retired_fence[i])) { s_retired[k] = h; s_retired_fence[k] = s_retired_fence[i]; k++; continue; }
+        if (s_retired_fence[i] > done) { s_retired[k] = h; s_retired_fence[k] = s_retired_fence[i]; k++; continue; }
         EngObj* o = &s_obj[h - 1];
         if (o->kind == OBJ_SNAPSHOT && o->has_rtv && s_snap_pool_n < ENG_SNAP_POOL) {
             s_snap_pool[s_snap_pool_n].res = o->res; s_snap_pool[s_snap_pool_n].fmt = o->fmt;
@@ -984,16 +1087,22 @@ static void eng_collect_retired(void)
         RELEASE(o->out);
         theap_done(o->heap, o->heap_off, o->heap_size);
         memset(o, 0, sizeof *o);
+        AcquireSRWLockExclusive(&s_obj_lock);
         s_obj_free[s_obj_free_count++] = h - 1;
+        ReleaseSRWLockExclusive(&s_obj_lock);
     }
     s_retired_count = k;
 }
 
+static void eng_enc_drain(void);
 static void eng_obj_release(void* user, u32 handle)
 {
     (void)user;
     EngObj* o = eng_obj(handle);
     if (!o || o->retired) return;
+    /* A target's draws look at `retired` (eng_ms_ok): those recorded so far
+     * are encoded first. Rare; textures and snapshots are not asked. */
+    if (o->kind == OBJ_COLOR || o->kind == OBJ_DEPTH) eng_enc_drain();
     o->retired = 1;
     /* Any view cut from this object stops being valid with it. */
     for (u32 i = 0; i < s_view_count; i++)
@@ -1045,6 +1154,7 @@ static void eng_write_srv_out(u32 handle, ID3D12Resource* res, DXGI_FORMAT fmt, 
  * stages (and left every arena of the pool that size afterwards). */
 
 static void eng_submit(u32 present_surface, int wait);
+static EngRecord* eng_rec_new(void);   /* the next record of the batch being recorded */
 
 static void eng_stage_free(EngStage* s)
 {
@@ -1075,7 +1185,8 @@ static int eng_stage_pick(u32 need)
     u32 cap = ENG_STAGE_CHUNK;
     while (cap < need) cap *= 2u;
     EngStage* s = &s_stage[empty];
-    s->res = make_buffer(D3D12_HEAP_TYPE_UPLOAD, cap, D3D12_RESOURCE_STATE_GENERIC_READ);
+    int gpu = s_stage_gpu && cap <= ENG_STAGE_CHUNK;   /* (a level load's large ones are no draw's) */
+    s->res = make_write_buffer(cap, &gpu);
     if (!s->res) return -1;
     D3D12_RANGE nr = {0, 0};
     if (FAILED(CALL(s->res, Map, 0, &nr, (void**)&s->mapped))) { RELEASE(s->res); return -1; }
@@ -1115,7 +1226,7 @@ static int eng_stage_reserve(u32 bytes, u32* out_off)
 {
     if (bytes > ENG_STAGE_MAX) return 0;
     for (int tries = 0; tries < 2; tries++) {
-        EngStage* s = s_chain_n ? &s_stage[s_chain[s_chain_n - 1]] : NULL;
+        EngStage* s = s_wb->chain_n ? &s_stage[s_wb->chain[s_wb->chain_n - 1]] : NULL;
         const u32 start = s ? (s->used + s_stage_align - 1u) & ~(s_stage_align - 1u) : 0;
         if (s && (u64)start + bytes <= s->cap) {
             *out_off = s->base + start;
@@ -1125,7 +1236,7 @@ static int eng_stage_reserve(u32 bytes, u32* out_off)
         /* The chain's next chunk. */
         const u32 base = s ? s->base + s->cap : 0;
         int i = -1;
-        if ((u64)base + bytes <= ENG_STAGE_MAX && s_chain_n < ENG_STAGE_POOL) i = eng_stage_pick(bytes);
+        if ((u64)base + bytes <= ENG_STAGE_MAX && s_wb->chain_n < ENG_STAGE_POOL) i = eng_stage_pick(bytes);
         if (i < 0) {
             /* More than a submit stages, or every chunk in flight: submit
              * and wait rather than drop the rest of the frame. */
@@ -1135,7 +1246,8 @@ static int eng_stage_reserve(u32 bytes, u32* out_off)
         }
         s = &s_stage[i];
         s->base = base; s->used = bytes; s->in_use = 2;
-        s_chain[s_chain_n++] = i;
+        s_wb->chain[s_wb->chain_n] = i;
+        WriteRelease(&s_wb->chain_n, s_wb->chain_n + 1);   /* (the encoder may be looking) */
         *out_off = base;
         return 1;
     }
@@ -1145,7 +1257,7 @@ static int eng_stage_reserve(u32 bytes, u32* out_off)
 /* Where to write a reservation just made: it is in the chain's last chunk. */
 static u8* eng_stage_ptr(u32 off)
 {
-    const EngStage* s = &s_stage[s_chain[s_chain_n - 1]];
+    const EngStage* s = &s_stage[s_wb->chain[s_wb->chain_n - 1]];
     return s->mapped + (off - s->base);
 }
 
@@ -1157,24 +1269,24 @@ static int eng_stage_copy(const void* src, u32 bytes, u32* out_off)
     return 1;
 }
 
-/* The chunk a record's offset is in. */
+/* The chunk a record's offset is in (a record of the batch being encoded). */
 static const EngStage* eng_stage_at(u32 off)
 {
-    for (u32 k = s_chain_n; k-- > 0;) {
-        const EngStage* s = &s_stage[s_chain[k]];
+    for (u32 k = (u32)ReadAcquire(&s_eb->chain_n); k-- > 0;) {
+        const EngStage* s = &s_stage[s_eb->chain[k]];
         if (off >= s->base) return s;
     }
     return NULL;
 }
 
-/* The chain is the submit's: its chunks are free again when that is done. */
+/* The chain is the submit's: its chunks are free again when that is done.
+ * (The chain itself is emptied when the batch is opened again.) */
 static void eng_stage_submitted(u64 fence)
 {
-    for (u32 k = 0; k < s_chain_n; k++) {
-        EngStage* s = &s_stage[s_chain[k]];
+    for (u32 k = 0; k < (u32)s_wb->chain_n; k++) {
+        EngStage* s = &s_stage[s_wb->chain[k]];
         s->fence = fence; s->seq = s_submit_seq; s->in_use = fence ? 1 : 0;
     }
-    s_chain_n = 0;
     /* A load leaves more chunks than a frame of play stages, and larger
      * ones: what no submit has used for a while is let go, one a submit. */
     u32 have = 0; int old = -1;
@@ -1228,10 +1340,15 @@ static u32 vb_page_take(u32 size, u32* off)
     }
     if (empty < 0) return 0;
     VbPage* pg = &s_vpage[empty];
-    pg->res = make_buffer(D3D12_HEAP_TYPE_UPLOAD, VB_PAGE_BYTES, D3D12_RESOURCE_STATE_GENERIC_READ);
-    if (!pg->res) return 0;
-    D3D12_RANGE nr = {0, 0};
-    if (FAILED(CALL(pg->res, Map, 0, &nr, (void**)&pg->mapped))) { RELEASE(pg->res); return 0; }
+    pg->mapped = NULL;
+    if (s_vb_where == VB_COPY) pg->res = make_buffer(D3D12_HEAP_TYPE_DEFAULT, VB_PAGE_BYTES, D3D12_RESOURCE_STATE_COMMON);
+    if (!pg->res) {
+        int gpu = s_vb_where == VB_GPU;
+        pg->res = make_write_buffer(VB_PAGE_BYTES, &gpu);
+        if (!pg->res) return 0;
+        D3D12_RANGE nr = {0, 0};
+        if (FAILED(CALL(pg->res, Map, 0, &nr, (void**)&pg->mapped))) { RELEASE(pg->res); return 0; }
+    }
     pg->va = CALL0(pg->res, GetGPUVirtualAddress);
     mem_fresh(&pg->m, VB_PAGE_BYTES);
     if (!mem_take(&pg->m, size, 256, &o)) return 0;
@@ -1247,10 +1364,26 @@ static void vb_page_done(u32 page, u32 off, u32 size)
     if (pg->m.live) return;
     for (u32 i = 0; i < VB_PAGES; i++)
         if (&s_vpage[i] != pg && s_vpage[i].res && !s_vpage[i].m.live) {
-            CALL(pg->res, Unmap, 0, NULL); RELEASE(pg->res);
+            if (pg->mapped) CALL(pg->res, Unmap, 0, NULL);
+            RELEASE(pg->res);
             pg->mapped = NULL; pg->m.nfr = 0;
             break;
         }
+}
+
+/* Data for a page the CPU does not write: staged, and copied there before
+ * the batch's draws. A new range is named by no draw yet submitted, so one
+ * copy before the list is in time for all of the batch's. */
+static int eng_page_copy(u32 page, u32 off, const void* data, u32 bytes)
+{
+    u32 from;
+    if (s_wb->copy_n >= ENG_MAX_COPIES || !eng_stage_copy(data, bytes, &from)) return 0;
+    /* (the stage may have submitted: the batch is asked after it) */
+    const LONG n = s_wb->copy_n;
+    if (n >= ENG_MAX_COPIES) return 0;
+    s_wb->copy[n].page = page; s_wb->copy[n].off = off; s_wb->copy[n].from = from; s_wb->copy[n].bytes = bytes;
+    WriteRelease(&s_wb->copy_n, n + 1);
+    return 1;
 }
 
 static u32 eng_buffer_wrap(void* user, void* data, u32 bytes)
@@ -1265,9 +1398,12 @@ static u32 eng_buffer_wrap(void* user, void* data, u32 bytes)
      * upload-heap memory and, ownership being ours, freed here. */
     const u32 size = (bytes + 4095u) & ~4095u;
     u32 off = 0;
-    const u32 page = g_eng_vb_pages && size <= VB_PAGE_BYTES / 2 ? vb_page_take(size, &off) : 0;
+    u32 page = g_eng_vb_pages && size <= VB_PAGE_BYTES / 2 ? vb_page_take(size, &off) : 0;
     if (page) {
-        memcpy(s_vpage[page - 1].mapped + off, data, bytes);
+        if (s_vpage[page - 1].mapped) memcpy(s_vpage[page - 1].mapped + off, data, bytes);
+        else if (!eng_page_copy(page, off, data, bytes)) { vb_page_done(page, off, size); page = 0; off = 0; }
+    }
+    if (page) {
         _aligned_free(data);
         s_stat_buf++;
         if (s_buf_free_count) s_buf_free_count--; else s_buf_count++;
@@ -1300,11 +1436,15 @@ static u32 eng_buffer_wrap(void* user, void* data, u32 bytes)
 }
 
 static u64 s_buf_retired_fence[ENG_MAX_BUFS];
+static u32 s_buf_ret[ENG_MAX_BUFS], s_buf_ret_n;   /* the retired ones */
 static void eng_collect_retired_buffers(void)
 {
-    if (s_rec_count) return;
-    for (u32 i = 0; i < s_buf_count; i++) {
-        if (!s_buf_retired[i] || !fence_done(s_buf_retired_fence[i])) continue;
+    if (s_rec_count || !s_buf_ret_n) return;
+    const u64 done = CALL0(s_fence, GetCompletedValue);
+    u32 keep = 0;
+    for (u32 k = 0; k < s_buf_ret_n; k++) {
+        const u32 i = s_buf_ret[k];
+        if (s_buf_retired_fence[i] > done) { s_buf_ret[keep++] = i; continue; }
         s_buf_retired[i] = 0;
         if (s_buf_page[i]) {
             vb_page_done(s_buf_page[i], s_buf_off[i], s_buf_cap[i]);
@@ -1318,6 +1458,7 @@ static void eng_collect_retired_buffers(void)
         }
         s_buf_free[s_buf_free_count++] = i;
     }
+    s_buf_ret_n = keep;
 }
 static void eng_buffer_release(void* user, u32 h)
 {
@@ -1325,6 +1466,7 @@ static void eng_buffer_release(void* user, u32 h)
     if (!h || h > s_buf_count || !s_buf[h - 1] || s_buf_retired[h - 1]) return;
     s_buf_retired[h - 1] = 1;
     s_buf_retired_fence[h - 1] = eng_retire_fence();
+    s_buf_ret[s_buf_ret_n++] = h - 1;   /* (once each: at most the table) */
 }
 
 /* ---- window ---------------------------------------------------------------- */
@@ -2301,6 +2443,7 @@ static int eng_init_device(u32 width, u32 height)
                 s_copy_relaxed ? "yes" : "no", s_copy_strict_test ? " (held to the strict rule: RSX_D3D12_STRICT_COPY)" : "",
                 s_stage_align);
     }
+    eng_where_init();
     D3D12_COMMAND_QUEUE_DESC qd = {0}; qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
     if (FAILED(CALL(s_dev, CreateCommandQueue, &qd, &IID_ID3D12CommandQueue, (void**)&s_queue))) { RELEASE(factory); return -1; }
 
@@ -2532,9 +2675,11 @@ static int eng_init(void* user, u32 width, u32 height)
     return s_dev ? 0 : -1;
 }
 
+static void eng_enc_stop(void);
 static void eng_shutdown(void* user)
 {
     (void)user;
+    eng_enc_stop();
     if (s_queue && s_fence) fence_wait(fence_signal());
     eng_pso_list_shutdown();
     for (u32 i = 0; i < s_obj_count; i++) { RELEASE(s_obj[i].res); memset(&s_obj[i], 0, sizeof s_obj[i]); }
@@ -2548,17 +2693,19 @@ static void eng_shutdown(void* user)
     s_pipe_count = 0;
     for (u32 i = 0; i < s_blob_count; i++) RELEASE(s_blob[i].blob);
     s_blob_count = s_samp_count = s_view_count = s_rec_count = 0;
+    memset(s_samp_hash, 0, sizeof s_samp_hash);
     for (u32 i = 0; i < s_buf_count; i++) { if (s_buf_page[i]) s_buf[i] = NULL; else RELEASE(s_buf[i]); }
     memset(s_buf_page, 0, sizeof s_buf_page);
     for (u32 i = 0; i < VB_PAGES; i++) {
-        if (s_vpage[i].res) { CALL(s_vpage[i].res, Unmap, 0, NULL); RELEASE(s_vpage[i].res); }
+        if (s_vpage[i].mapped) CALL(s_vpage[i].res, Unmap, 0, NULL);
+        RELEASE(s_vpage[i].res);
         free(s_vpage[i].m.fr); memset(&s_vpage[i], 0, sizeof s_vpage[i]);
     }
     for (u32 i = 0; i < s_buf_pool_n; i++) RELEASE(s_buf_pool[i].res);
     s_buf_pool_n = 0; s_buf_pool_bytes = 0;
-    s_buf_count = s_buf_free_count = 0; memset(s_buf_retired, 0, sizeof s_buf_retired);
+    s_buf_count = s_buf_free_count = s_buf_ret_n = 0; memset(s_buf_retired, 0, sizeof s_buf_retired);
     for (int i = 0; i < ENG_STAGE_POOL; i++) eng_stage_free(&s_stage[i]);
-    s_chain_n = 0;
+    for (int i = 0; i < ENG_BATCHES; i++) s_batch[i].chain_n = s_batch[i].copy_n = 0;
     for (int i = 0; i < ENG_MAX_SUBMITS; i++) { free(s_sub[i].q_vis); free(s_sub[i].reports); memset(&s_sub[i], 0, sizeof s_sub[i]); }
     s_vs_cb_seq = ~0u; s_vis_npending = 0; s_fallback_n = 0;
     for (u32 i = 0; i < s_snap_pool_n; i++) RELEASE(s_snap_pool[i].res);
@@ -2596,7 +2743,7 @@ static void eng_upload_rows(u32 handle, u32 sub, u32 w, u32 h, const void* src, 
     u8* dst = eng_stage_ptr(off);
     if (pitch == row_bytes) memcpy(dst, src, (size_t)row_bytes * rows);
     else for (u32 y = 0; y < rows; y++) memcpy(dst + (size_t)y * pitch, (const u8*)src + (size_t)y * row_bytes, row_bytes);
-    EngRecord* r = &s_rec[s_rec_count++];
+    EngRecord* r = eng_rec_new();
     memset(r, 0, sizeof *r);
     r->kind = ENG_REC_UPLOAD;
     r->depth = handle;
@@ -2774,7 +2921,7 @@ static u32 eng_color_snapshot(void* user, u32 surface)
         if (slot == npool) { if (npool >= 32) return 0; npool++; }
         pool[slot].surface = surface; pool[slot].snap = dst;
     }
-    EngRecord* r = &s_rec[s_rec_count++];
+    EngRecord* r = eng_rec_new();
     memset(r, 0, sizeof *r);
     r->kind = ENG_REC_COLOR_COPY;
     r->depth = surface;
@@ -2812,7 +2959,7 @@ static u32 eng_depth_snapshot_common(u32 depth, u32 w, u32 h, int packed)
     eng_write_srv(dst, r, df, 1, 1, D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING);
     CALL(s_dev, CreateRenderTargetView, r, NULL, obj_rtv(dst));
     s_obj[dst - 1].has_rtv = 1;
-    EngRecord* rec = &s_rec[s_rec_count++];
+    EngRecord* rec = eng_rec_new();
     memset(rec, 0, sizeof *rec);
     rec->kind = ENG_REC_DEPTH_RESOLVE;
     rec->depth = depth;
@@ -2970,6 +3117,27 @@ static ID3DBlob* eng_fp_blob_at(const char* ps_hlsl, float scale)
 }
 static ID3DBlob* eng_fp_blob(const char* ps_hlsl) { return eng_fp_blob_at(ps_hlsl, s_scale); }
 
+/* The vertex constants a vertex program's text reads, a bit for every
+ * ENG_VS_BLOCK rows of vp_c: all of them if it indexes them by an address
+ * register, or is not of the decompiler's shape. */
+#define ENG_VS_BLOCK      32u
+#define ENG_VS_BLOCKS_ALL 0xFFFFu
+static u32 eng_vs_blocks(const char* vs)
+{
+    static const char kDecl[] = "float4 vp_c[512];";
+    u32 m = 0;
+    int decl = 0;
+    for (const char* q = vs; q && (q = strstr(q, "vp_c")) != NULL; q += 4) {
+        if (q >= vs + 7 && !strncmp(q - 7, kDecl, sizeof kDecl - 1)) { decl++; continue; }
+        if (q[4] != '[' || q[5] < '0' || q[5] > '9') return ENG_VS_BLOCKS_ALL;
+        char* end;
+        const unsigned long row = strtoul(q + 5, &end, 10);
+        if (*end != ']' || row > 511u) return ENG_VS_BLOCKS_ALL;
+        m |= 1u << (row / ENG_VS_BLOCK);
+    }
+    return decl == 1 ? m : ENG_VS_BLOCKS_ALL;
+}
+
 /* The entry, from shaders already compiled (eng_pipeline_create). */
 static u32 eng_pipeline_create_locked(ID3DBlob* vs, ID3DBlob* ps, const char* vs_hlsl, const char* ps_hlsl,
                                       const rsx_be_render_state* rs,
@@ -2987,6 +3155,7 @@ static u32 eng_pipeline_create_locked(ID3DBlob* vs, ID3DBlob* ps, const char* vs
     CALL0(vs, AddRef); CALL0(ps, AddRef);
     p->vs = vs; p->ps = ps;
     if (wp) p->ps_plain = _strdup(ps_hlsl);   /* at any scale: a rescale rebuilds from it */
+    p->vs_blocks = eng_vs_blocks(vs_hlsl);
     if (g_rsx_motion_on && vs_hlsl) p->vs_text = _strdup(vs_hlsl);
     p->hdr_plane = strstr(ps_hlsl, "rsx_hdr_plane") != NULL;
     /* Input slot i carries attribute attrs[i] at i*16: the layout SLOT, as
@@ -3278,8 +3447,9 @@ static int eng_sampler_slot(const rsx_be_sampler_desc* d, int aniso_ok)
                   | ((u64)d->wrap_s << 4) | ((u64)d->wrap_t << 8) | ((u64)d->wrap_r << 12)
                   | ((u64)(u32)(d->min_lod * 256.0f) << 16)
                   | ((u64)(u32)(d->max_lod * 256.0f) << 32);
-    for (u32 i = 0; i < s_samp_count; i++)
-        if (s_samp[i].key == key) return (int)i;
+    u32 hi = (u32)((key * 0x9E3779B97F4A7C15ull) >> 54);
+    for (; s_samp_hash[hi]; hi = (hi + 1u) & (ENG_SAMP_HASH - 1u))
+        if (s_samp[s_samp_hash[hi] - 1].key == key) return (int)s_samp_hash[hi] - 1;
     if (s_samp_count >= ENG_MAX_SAMPLERS) return -1;
     D3D12_SAMPLER_DESC sd = {0};
     const D3D12_FILTER_TYPE mnf = d->min_linear ? D3D12_FILTER_TYPE_LINEAR : D3D12_FILTER_TYPE_POINT;
@@ -3301,6 +3471,7 @@ static int eng_sampler_slot(const rsx_be_sampler_desc* d, int aniso_ok)
     const int slot = (int)s_samp_count++;
     CALL(s_dev, CreateSampler, &sd, cpu_handle(s_smp_cpu, s_smp_step, (u32)slot + 1));
     s_samp[slot].key = key;
+    s_samp_hash[hi] = (u16)(slot + 1);
     return slot;
 }
 
@@ -3346,10 +3517,43 @@ static void eng_bind_targets(void* user, const u32* surfaces, u32 count, u32 dep
 }
 static void eng_bind_pipeline(void* user, u32 pipeline) { (void)user; s_pending.pipeline = pipeline; }
 
+/* The vertex constants are 512 rows and a few of the engine's own after them,
+ * 8 KiB into write-combined memory for nearly every draw; most programs read
+ * a few dozen rows. Of the block, what the draw's program reads is written
+ * (EngPipeline.vs_blocks); the rest of it is never read. A later draw takes
+ * the same block (reuse_vs_constants) only if what its program reads is
+ * there. RSX_VS_PART=0: all of it every time. */
+static u32 s_vs_cb_blocks, s_vs_cb_more;
+static int s_vs_part = -1;
+static u32 eng_vs_need(void)
+{
+    if (s_vs_part < 0) { const char* e = getenv("RSX_VS_PART"); s_vs_part = !(e && e[0] == '0'); }
+    const u32 p = s_pending.pipeline;
+    return s_vs_part && p && p <= s_pipe_count ? s_pipe[p - 1].vs_blocks : ENG_VS_BLOCKS_ALL;
+}
 static void eng_bind_vs_constants(void* user, const void* data, u32 bytes)
 {
     (void)user;
-    if (!eng_stage_copy(data, bytes, &s_pending.vs_cb_off)) bytes = 0;
+    const u32 rows = 512u * 16u, step = ENG_VS_BLOCK * 16u;
+    /* (a program that did not find its rows in the block before this one:
+     * what both read, so that the next of either finds its own) */
+    u32 need = eng_vs_need() | (s_vs_cb_seq == s_submit_seq ? s_vs_cb_more : 0u);
+    if (bytes < rows) need = ENG_VS_BLOCKS_ALL;
+    s_vs_cb_more = 0;
+    if (need == ENG_VS_BLOCKS_ALL) {
+        if (!eng_stage_copy(data, bytes, &s_pending.vs_cb_off)) bytes = 0;
+    } else if (eng_stage_reserve(bytes, &s_pending.vs_cb_off)) {
+        u8* dst = eng_stage_ptr(s_pending.vs_cb_off);
+        for (u32 b = 0; b < 16u;) {
+            if (!((need >> b) & 1u)) { b++; continue; }
+            u32 e = b + 1u;
+            while (e < 16u && ((need >> e) & 1u)) e++;
+            memcpy(dst + b * step, (const u8*)data + b * step, (size_t)(e - b) * step);
+            b = e;
+        }
+        if (bytes > rows) memcpy(dst + rows, (const u8*)data + rows, bytes - rows);
+    } else bytes = 0;
+    s_vs_cb_blocks = need;
     s_pending.vs_cb_bytes = bytes;
     s_vs_cb_seq = s_submit_seq;        /* read after the copy: it may have submitted */
     s_vs_cb_off = s_pending.vs_cb_off;
@@ -3359,6 +3563,7 @@ static int eng_reuse_vs_constants(void* user)
 {
     (void)user;
     if (s_vs_cb_seq != s_submit_seq || !s_vs_cb_bytes) return 0;
+    if (eng_vs_need() & ~s_vs_cb_blocks) { s_vs_cb_more = s_vs_cb_blocks; return 0; }
     s_pending.vs_cb_off = s_vs_cb_off;
     s_pending.vs_cb_bytes = s_vs_cb_bytes;
     return 1;
@@ -3379,17 +3584,25 @@ static void eng_bind_ps_constants(void* user, const void* data, u32 bytes)
 static void eng_bind_textures(void* user, const u32* textures, const rsx_be_sampler_desc* samplers, u32 mask)
 {
     (void)user;
-    for (u32 u = 0; u < RSX_BE_MAX_TEXTURES; u++) {
-        s_pending.tex[u]  = ((mask >> u) & 1u) ? textures[u] : 0;
-        s_pending.samp[u] = ((mask >> u) & 1u) ? eng_sampler_slot(&samplers[u], eng_aniso_tex(textures[u])) : -1;
+    memset(s_pending.tex, 0, sizeof s_pending.tex);
+    memset(s_pending.samp, 0xFF, sizeof s_pending.samp);   /* -1 */
+    mask &= (1u << RSX_BE_MAX_TEXTURES) - 1u;
+    for (unsigned long u; mask; mask &= mask - 1u) {
+        _BitScanForward(&u, mask);
+        s_pending.tex[u]  = textures[u];
+        s_pending.samp[u] = eng_sampler_slot(&samplers[u], eng_aniso_tex(textures[u]));
     }
 }
 static void eng_bind_vertex_textures(void* user, const u32* textures, const rsx_be_sampler_desc* samplers, u32 mask)
 {
     (void)user;
-    for (u32 u = 0; u < RSX_BE_MAX_VERTEX_TEXTURES; u++) {
-        s_pending.vtex[u]  = ((mask >> u) & 1u) ? textures[u] : 0;
-        s_pending.vsamp[u] = ((mask >> u) & 1u) ? eng_sampler_slot(&samplers[u], 0) : -1;
+    memset(s_pending.vtex, 0, sizeof s_pending.vtex);
+    memset(s_pending.vsamp, 0xFF, sizeof s_pending.vsamp);
+    mask &= (1u << RSX_BE_MAX_VERTEX_TEXTURES) - 1u;
+    for (unsigned long u; mask; mask &= mask - 1u) {
+        _BitScanForward(&u, mask);
+        s_pending.vtex[u]  = textures[u];
+        s_pending.vsamp[u] = eng_sampler_slot(&samplers[u], 0);
     }
 }
 /* Viewport and scissor are kept in guest pixels; eng_vp_sc scales them for
@@ -3409,7 +3622,7 @@ static void eng_draw(void* user, rsx_topology topology, const void* vertices, u3
     u32 vb_off = 0, ib_off = 0;
     if (!eng_stage_copy(vertices, vertex_count * stride, &vb_off)) return;
     if (indices && index_count && !eng_stage_copy(indices, index_count * (u32)sizeof(u32), &ib_off)) return;
-    EngRecord* r = &s_rec[s_rec_count++];
+    EngRecord* r = eng_rec_new();
     *r = s_pending;
     r->kind = ENG_REC_DRAW; r->topology = topology; r->vbuf = 0;
     r->vb_off = vb_off; r->stride = stride; r->vertex_count = vertex_count;
@@ -3423,7 +3636,7 @@ static void eng_draw_buffer(void* user, rsx_topology topology, u32 buffer, u32 v
     (void)user;
     if (!vertex_count || !stride || !buffer || buffer > s_buf_count || !s_buf[buffer - 1]) return;
     if (s_rec_count >= ENG_MAX_RECORDS) { s_dropped++; return; }
-    EngRecord* r = &s_rec[s_rec_count++];
+    EngRecord* r = eng_rec_new();
     *r = s_pending;
     r->kind = ENG_REC_DRAW; r->topology = topology; r->vbuf = buffer;
     r->vb_off = vb_off; r->stride = stride; r->vertex_count = vertex_count;
@@ -3438,7 +3651,7 @@ static void eng_clear_color(void* user, u32 surface, const float rgba[4])
     s_clear_argb = ((u32)(rgba[3] * 255.0f + 0.5f) << 24) | ((u32)(rgba[0] * 255.0f + 0.5f) << 16) |
                    ((u32)(rgba[1] * 255.0f + 0.5f) <<  8) |  (u32)(rgba[2] * 255.0f + 0.5f);
     if (s_rec_count >= ENG_MAX_RECORDS) { s_dropped++; return; }
-    EngRecord* r = &s_rec[s_rec_count++];
+    EngRecord* r = eng_rec_new();
     memset(r, 0, sizeof *r);
     r->kind = ENG_REC_CLEAR_COLOR; r->rt[0] = surface; r->nrt = 1;
     memcpy(r->clear_rgba, rgba, sizeof r->clear_rgba);
@@ -3447,7 +3660,7 @@ static void eng_clear_depth_stencil(void* user, u32 depth, u32 flags, float dept
 {
     (void)user;
     if (s_rec_count >= ENG_MAX_RECORDS) { s_dropped++; return; }
-    EngRecord* r = &s_rec[s_rec_count++];
+    EngRecord* r = eng_rec_new();
     memset(r, 0, sizeof *r);
     r->kind = ENG_REC_CLEAR_DS; r->depth = depth; r->clear_flags = flags;
     r->clear_depth = depth_value; r->clear_stencil = stencil;
@@ -3459,7 +3672,7 @@ static void eng_clear_depth_stencil_rect(void* user, u32 depth, u32 flags, float
     if (!w || !h) return;
     if (s_rec_count >= ENG_MAX_RECORDS) { s_dropped++; return; }
     if (eng_obj_scaled(depth)) sc_rect(&x, &y, &w, &h);
-    EngRecord* r = &s_rec[s_rec_count++];
+    EngRecord* r = eng_rec_new();
     memset(r, 0, sizeof *r);
     r->kind = ENG_REC_CLEAR_DS_RECT; r->depth = depth; r->clear_flags = flags;
     r->clear_depth = depth_value; r->clear_stencil = stencil;
@@ -3496,9 +3709,36 @@ static void obj_transition(u32 handle, D3D12_RESOURCE_STATES to)
 static ID3D12PipelineState* s_cur_pso; static int s_cur_helper_rs;
 static u32 s_cur_rt[RSX_BE_MAX_COLOR_TARGETS], s_cur_nrt, s_cur_depth; static int s_cur_targets_valid;
 static D3D_PRIMITIVE_TOPOLOGY s_cur_topo;
-static D3D12_CPU_DESCRIPTOR_HANDLE s_srv_last_src[ENG_SRV_TABLE]; static D3D12_GPU_DESCRIPTOR_HANDLE s_srv_last_gpu; static int s_srv_last_valid;
+/* The rest of it, for the draws and the snapshot-copy draws alike: what
+ * either sets is kept here, so the other skips it when it is the same.
+ * Everything that binds outside the two clears s_cur_targets_valid (helper
+ * passes, root signature switches, a new list), and the next of them then
+ * forgets all of it (eng_bound_check): every byte 0xFF, which no state it
+ * sets has. s_cur_nrt is the count of a draw's colour targets, or one of
+ * these: a copy draw's snapshot (s_cur_rt[0]), or something else. */
+/* Bumped by every new command list: a caller that took descriptor tables
+ * can tell whether a flush started another list under it. */
+static u32 s_list_gen;
+#define ENG_NRT_COPY  0xFFFFFFFEu
+#define ENG_NRT_OTHER 0xFFFFFFFFu
+static struct {
+    D3D12_VIEWPORT vp; D3D12_RECT sc; u32 sref;
+    D3D12_VERTEX_BUFFER_VIEW vbv; D3D12_INDEX_BUFFER_VIEW ibv;
+    D3D12_GPU_VIRTUAL_ADDRESS cb0, cb4;
+    UINT64 t1, t2, t3, t5;
+} s_bound;
+static int s_bound_ok;
+/* Descriptor tables of the open list, by content: a draw with the same
+ * textures as one before it -- every other one, between the copy draws --
+ * takes that one's table instead of copying the descriptors again. Direct
+ * mapped; `gen` is the list's. The vertex units' tables (all null, mostly)
+ * are apart from the fragment units'. RSX_TABLE_REUSE=0: only the last one. */
+typedef struct { u32 gen; D3D12_GPU_DESCRIPTOR_HANDLE gpu; SIZE_T src[RSX_BE_MAX_TEXTURES]; } EngSrvTab;
+#define ENG_SRV_TABS 256u
+static EngSrvTab s_srv_tab[ENG_SRV_TABS], s_vsrv_tab[16];
+static int s_tab_reuse = -1;
 typedef struct { int slots[ENG_SRV_TABLE]; D3D12_GPU_DESCRIPTOR_HANDLE gpu; } EngSmpTable;
-static EngSmpTable s_smp_tab[ENG_SMP_PER_SLOT / ENG_SRV_TABLE]; static u32 s_smp_ntab;
+static EngSmpTable s_smp_tab[ENG_SMP_PER_SLOT / ENG_SRV_TABLE]; static u32 s_smp_ntab, s_smp_last;
 static ID3D12Resource* s_zero_cb;            /* bound where a draw stages no constants */
 static D3D12_RESOURCE_STATES s_offscreen_state = D3D12_RESOURCE_STATE_RENDER_TARGET;
 
@@ -3506,7 +3746,7 @@ static void eng_reset_bind_state(void)
 {
     s_cur_pso = NULL; s_cur_helper_rs = 0; s_cur_targets_valid = 0;
     s_cur_topo = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
-    s_srv_last_valid = 0; s_smp_ntab = 0;
+    s_smp_ntab = s_smp_last = 0;
     s_srv_used = s_smp_used = 0; s_q_used = 0;
 }
 
@@ -3597,9 +3837,6 @@ static void eng_gpu_time_collect(u32 slot)
     }
 }
 
-/* Bumped by every new command list: a caller that took descriptor tables
- * can tell whether a flush started another list under it. */
-static u32 s_list_gen;
 static void eng_list_begin(void)
 {
     s_list_gen++;
@@ -3635,18 +3872,18 @@ static void eng_helper_constants(const float* v, u32 n)
 
 /* The list's descriptor rings ran dry mid-frame: submit what is encoded,
  * wait, and continue on the same slot with fresh rings. */
-static void eng_submit_list(u64* out_fence);
+static u64 eng_submit_list(u64 batch_fence);
 static void eng_hard_flush(void)
 {
-    u64 f = 0;
-    eng_submit_list(&f);
-    fence_wait(f);
+    fence_wait(eng_submit_list(0));
     /* The queries of the partial list, synchronously. */
     if (s_q_used && s_qread) {
         D3D12_RANGE rg = { (SIZE_T)s_slot * ENG_QUERIES_PER_SLOT * 8u, ((SIZE_T)s_slot * ENG_QUERIES_PER_SLOT + s_q_used) * 8u };
         u64* p = NULL;
         if (SUCCEEDED(CALL(s_qread, Map, 0, &rg, (void**)&p))) {
-            for (u32 i = 0; i < s_q_used; i++) s_vis_count[s_q_vis[i] & ENG_Q_INDEX] += eng_q_count(s_q_vis[i], p[s_slot * ENG_QUERIES_PER_SLOT + i]);
+            for (u32 i = 0; i < s_q_used; i++)
+                InterlockedExchangeAdd64((volatile LONG64*)&s_vis_count[s_q_vis[i] & ENG_Q_INDEX],
+                                         (LONG64)eng_q_count(s_q_vis[i], p[s_slot * ENG_QUERIES_PER_SLOT + i]));
             D3D12_RANGE wr = {0, 0}; CALL(s_qread, Unmap, 0, &wr);
         }
     }
@@ -3666,10 +3903,37 @@ static D3D12_GPU_DESCRIPTOR_HANDLE eng_srv_table(const D3D12_CPU_DESCRIPTOR_HAND
     return gpu_handle(s_srv_gpu, s_srv_step, base);
 }
 
+/* The table of these n descriptors: one made before in this list, or a new
+ * one. tab has 2^bits entries. */
+static D3D12_GPU_DESCRIPTOR_HANDLE eng_srv_table_of(const D3D12_CPU_DESCRIPTOR_HANDLE* src, u32 n, EngSrvTab* tab, u32 bits)
+{
+    u64 h = 0;
+    for (u32 i = 0; i < n; i++) h = (h ^ (u64)src[i].ptr) * 0x9E3779B97F4A7C15ull;
+    EngSrvTab* t = &tab[h >> (64u - bits)];
+    if (t->gen == s_list_gen && memcmp(t->src, src, n * sizeof src[0]) == 0) return t->gpu;
+    const D3D12_GPU_DESCRIPTOR_HANDLE g = eng_srv_table(src, n);   /* (may start another list) */
+    t->gen = s_list_gen; t->gpu = g;
+    memcpy(t->src, src, n * sizeof src[0]);
+    return g;
+}
+/* A draw's fragment units' table, and its vertex units'. */
+static D3D12_GPU_DESCRIPTOR_HANDLE eng_ps_table(const D3D12_CPU_DESCRIPTOR_HANDLE* src)
+{
+    if (s_tab_reuse < 0) { const char* e = getenv("RSX_TABLE_REUSE"); s_tab_reuse = !(e && e[0] == '0'); }
+    if (!s_tab_reuse) return eng_srv_table_of(src, RSX_BE_MAX_TEXTURES, s_srv_tab, 1);
+    return eng_srv_table_of(src, RSX_BE_MAX_TEXTURES, s_srv_tab, 8);
+}
+static D3D12_GPU_DESCRIPTOR_HANDLE eng_vs_table(const D3D12_CPU_DESCRIPTOR_HANDLE* src)
+{
+    return eng_srv_table_of(src, RSX_BE_MAX_VERTEX_TEXTURES, s_vsrv_tab, 4);
+}
+
 static D3D12_GPU_DESCRIPTOR_HANDLE eng_smp_table(const int* slots)
 {
+    if (s_smp_last < s_smp_ntab && memcmp(s_smp_tab[s_smp_last].slots, slots, sizeof(int) * ENG_SRV_TABLE) == 0)
+        return s_smp_tab[s_smp_last].gpu;
     for (u32 i = 0; i < s_smp_ntab; i++)
-        if (memcmp(s_smp_tab[i].slots, slots, sizeof(int) * ENG_SRV_TABLE) == 0) return s_smp_tab[i].gpu;
+        if (memcmp(s_smp_tab[i].slots, slots, sizeof(int) * ENG_SRV_TABLE) == 0) { s_smp_last = i; return s_smp_tab[i].gpu; }
     if (s_smp_used + ENG_SRV_TABLE > ENG_SMP_PER_SLOT) { eng_hard_flush(); }
     const u32 base = s_smp_used;
     s_smp_used += ENG_SRV_TABLE;
@@ -3678,6 +3942,7 @@ static D3D12_GPU_DESCRIPTOR_HANDLE eng_smp_table(const int* slots)
     D3D12_CPU_DESCRIPTOR_HANDLE dst = cpu_handle(s_smp_gpu[s_slot], s_smp_step, base);
     UINT dst_size = ENG_SRV_TABLE;
     CALL(s_dev, CopyDescriptors, 1, &dst, &dst_size, ENG_SRV_TABLE, src, NULL, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
+    s_smp_last = s_smp_ntab;
     EngSmpTable* t = &s_smp_tab[s_smp_ntab++];
     memcpy(t->slots, slots, sizeof t->slots);
     t->gpu = gpu_handle(s_smp_gpu[s_slot], s_smp_step, base);
@@ -3766,17 +4031,57 @@ static int eng_draw_buffers(const EngRecord* r, D3D12_GPU_VIRTUAL_ADDRESS* vb, D
     const EngStage* s = eng_stage_at(r->vb_off);
     const EngStage* si = r->index_count ? eng_stage_at(r->ib_off) : s;
     if (!s || !si) return 0;
-    const u32 lo = r->vb_off - s->base;
-    *vb = s->va + lo; *ib = si->va + (r->ib_off - si->base);
-    *vleft = lo < s->used ? s->used - lo : 0;
+    *vb = s->va + (r->vb_off - s->base); *ib = si->va + (r->ib_off - si->base);
+    *vleft = r->vertex_count * r->stride;   /* what eng_draw staged */
     return 1;
 }
 
 /* A draw's staged constants, or the zeroes where it staged none. */
+static D3D12_GPU_VIRTUAL_ADDRESS s_zero_va;
 static D3D12_GPU_VIRTUAL_ADDRESS eng_cb_va(u32 off, u32 bytes)
 {
     const EngStage* s = bytes ? eng_stage_at(off) : NULL;
-    return s ? s->va + (off - s->base) : CALL0(s_zero_cb, GetGPUVirtualAddress);
+    return s ? s->va + (off - s->base) : s_zero_va;
+}
+
+/* Before anything is bound for a draw or a copy draw. RSX_D3D12_REBIND=1
+ * sets everything every time. */
+static void eng_bound_check(void)
+{
+    static int rebind = -1;
+    if (rebind < 0) rebind = getenv("RSX_D3D12_REBIND") ? 1 : 0;
+    if (s_bound_ok && s_cur_targets_valid && !rebind) return;
+    memset(&s_bound, 0xFF, sizeof s_bound);
+    s_bound_ok = 1;
+}
+static void eng_bind_pso_topo(ID3D12PipelineState* pso, rsx_topology topology)
+{
+    if (pso != s_cur_pso) { CALL(s_list, SetPipelineState, pso); s_cur_pso = pso; s_gt_pso++; }
+    const D3D_PRIMITIVE_TOPOLOGY topo = topo_d3d(topology);
+    if (topo != s_cur_topo) { CALL(s_list, IASetPrimitiveTopology, topo); s_cur_topo = topo; }
+}
+static void eng_bind_vp_sc(const D3D12_VIEWPORT* vp, const D3D12_RECT* sc)
+{
+    if (memcmp(vp, &s_bound.vp, sizeof *vp)) { CALL(s_list, RSSetViewports, 1, vp); s_bound.vp = *vp; }
+    if (memcmp(sc, &s_bound.sc, sizeof *sc)) { CALL(s_list, RSSetScissorRects, 1, sc); s_bound.sc = *sc; }
+}
+static void eng_bind_geometry(const EngRecord* r, D3D12_GPU_VIRTUAL_ADDRESS vb_va, D3D12_GPU_VIRTUAL_ADDRESS ib_va, u32 vleft)
+{
+    D3D12_VERTEX_BUFFER_VIEW vbv = { vb_va, vleft, r->stride };
+    if (vbv.SizeInBytes > (u64)r->vertex_count * r->stride && !r->index_count) vbv.SizeInBytes = r->vertex_count * r->stride;
+    if (memcmp(&vbv, &s_bound.vbv, sizeof vbv)) { CALL(s_list, IASetVertexBuffers, 0, 1, &vbv); s_bound.vbv = vbv; }
+    if (r->index_count) {
+        D3D12_INDEX_BUFFER_VIEW ibv = { ib_va, r->index_count * 4u, DXGI_FORMAT_R32_UINT };
+        if (memcmp(&ibv, &s_bound.ibv, sizeof ibv)) { CALL(s_list, IASetIndexBuffer, &ibv); s_bound.ibv = ibv; }
+    }
+}
+static void eng_bind_cb0(D3D12_GPU_VIRTUAL_ADDRESS va)
+{
+    if (va != s_bound.cb0) { CALL(s_list, SetGraphicsRootConstantBufferView, 0, va); s_bound.cb0 = va; }
+}
+static void eng_bind_table(u32 param, UINT64* have, D3D12_GPU_DESCRIPTOR_HANDLE t)
+{
+    if (t.ptr != *have) { CALL(s_list, SetGraphicsRootDescriptorTable, param, t); *have = t.ptr; }
 }
 
 static void eng_encode_upload(const EngRecord* r)
@@ -3802,6 +4107,17 @@ static void eng_encode_upload(const EngRecord* r)
     eng_check_copy(src.PlacedFootprint.Offset, r->up_pitch, "texture upload");
     CALL(s_list, CopyTextureRegion, &dst, 0, 0, 0, &src, NULL);
     s_gt_copies++;
+}
+
+/* Nothing submitted is running, and no list is open that names anything: for
+ * what makes resources again. Records not yet submitted are still waiting,
+ * except with the encoder thread, which may have encoded some already:
+ * then they are submitted first. */
+static void eng_enc_settle(void);
+static void eng_gpu_idle(void)
+{
+    eng_enc_settle();
+    fence_wait(fence_signal());
 }
 
 /* ---- MSAA ----------------------------------------------------------------------
@@ -4025,7 +4341,7 @@ static int eng_hdr_plane_ready(u32 surface, u32 w, u32 h)
          * or one in flight; released once the submit after it has run. */
         static ID3D12Resource* dead; static u64 dead_fence;
         if (dead) { fence_wait(dead_fence); RELEASE(dead); }
-        if (s_plane) { dead = s_plane; dead_fence = eng_retire_fence(); s_plane = NULL; }
+        if (s_plane) { dead = s_plane; dead_fence = s_eb->fence; s_plane = NULL; }
         D3D12_CLEAR_VALUE cv = {0}; cv.Format = DXGI_FORMAT_R32G32_UINT;
         s_plane = make_texture(DXGI_FORMAT_R32G32_UINT, w, h, 1, 1, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
                                D3D12_RESOURCE_STATE_RENDER_TARGET, &cv);
@@ -4109,7 +4425,7 @@ static ID3D12PipelineState* eng_pso_ms(u32 pipeline, int cls)
  * are made again at their next MSAA pass. Lists are drained first. */
 static void eng_ms_apply(int want)
 {
-    fence_wait(fence_signal());
+    eng_gpu_idle();
     for (u32 i = 0; i < s_obj_count; i++) {
         EngObj* o = &s_obj[i];
         RELEASE(o->ms);
@@ -4697,7 +5013,7 @@ static void eng_framegen_frame(const int rect[4], DXGI_FORMAT fmt)
     ID3D12DescriptorHeap* heaps[2] = { s_srv_gpu, s_smp_gpu[s_slot] };
     CALL(s_list, SetDescriptorHeaps, 2, heaps);
     CALL(s_list, SetGraphicsRootSignature, s_cur_helper_rs ? s_helper_rootsig : s_rootsig);
-    s_cur_pso = NULL; s_cur_targets_valid = 0; s_srv_last_valid = 0;
+    s_cur_pso = NULL; s_cur_targets_valid = 0;
     s_cur_topo = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
 }
 
@@ -4909,7 +5225,7 @@ static int eng_vendor_upscale(u32 dh, const EngTemporal* t, u32 hdr_in)
         ID3D12DescriptorHeap* heaps[2] = { s_srv_gpu, s_smp_gpu[s_slot] };
         CALL(s_list, SetDescriptorHeaps, 2, heaps);
         CALL(s_list, SetGraphicsRootSignature, s_cur_helper_rs ? s_helper_rootsig : s_rootsig);
-        s_cur_pso = NULL; s_cur_targets_valid = 0; s_srv_last_valid = 0;
+        s_cur_pso = NULL; s_cur_targets_valid = 0;
         s_cur_topo = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
     }
     if (!ran) return 0;
@@ -5157,33 +5473,16 @@ static void eng_encode_draw(const EngRecord* r)
     int smp[ENG_SRV_TABLE];
     for (u32 u = 0; u < RSX_BE_MAX_TEXTURES; u++) smp[u] = r->samp[u];
     for (u32 u = 0; u < RSX_BE_MAX_VERTEX_TEXTURES; u++) smp[RSX_BE_MAX_TEXTURES + u] = r->vsamp[u];
+    D3D12_GPU_DESCRIPTOR_HANDLE vt;
     for (int tries = 0;; tries++) {
         const u32 gen = s_list_gen;
-        if (s_srv_last_valid && memcmp(s_srv_last_src, srv, sizeof srv) == 0) st = s_srv_last_gpu;
-        else {
-            st = eng_srv_table(srv, ENG_SRV_TABLE);
-            memcpy(s_srv_last_src, srv, sizeof srv); s_srv_last_gpu = st; s_srv_last_valid = 1;
-        }
+        st = eng_ps_table(srv);
+        vt = eng_vs_table(srv + RSX_BE_MAX_TEXTURES);
         sm = eng_smp_table(smp);
         if (gen == s_list_gen || tries) break;
     }
-    D3D12_GPU_DESCRIPTOR_HANDLE vt = st; vt.ptr += (UINT64)RSX_BE_MAX_TEXTURES * s_srv_step;
     D3D12_GPU_DESCRIPTOR_HANDLE vsm = sm; vsm.ptr += (UINT64)RSX_BE_MAX_TEXTURES * s_smp_step;
-
-    /* What the previous draw left bound, so a draw sets only what differs.
-     * Everything that binds outside this function clears s_cur_targets_valid
-     * (helper passes, root signature switches, a new list), and that clears
-     * this too. RSX_D3D12_REBIND=1 sets everything on every draw. */
-    static struct {
-        int valid;
-        D3D12_VIEWPORT vp; D3D12_RECT sc; u32 sref;
-        D3D12_VERTEX_BUFFER_VIEW vbv; D3D12_INDEX_BUFFER_VIEW ibv;
-        D3D12_GPU_VIRTUAL_ADDRESS cb0, cb4;
-        UINT64 t1, t2, t3, t5;
-    } b;
-    static int rebind = -1;
-    if (rebind < 0) rebind = getenv("RSX_D3D12_REBIND") ? 1 : 0;
-    if (!s_cur_targets_valid || rebind) b.valid = 0;
+    eng_bound_check();
 
     static int s_cur_ms, s_cur_out;
     int same_targets = s_cur_targets_valid && s_cur_nrt == nrt && s_cur_depth == depth && s_cur_ms == ms && !plane &&
@@ -5202,34 +5501,23 @@ static void eng_encode_draw(const EngRecord* r)
         for (u32 k = 0; k < RSX_BE_MAX_COLOR_TARGETS; k++) s_cur_rt[k] = k < nrt ? r->rt[k] : 0;
         s_cur_nrt = nrt; s_cur_depth = depth; s_cur_targets_valid = 1;
     }
-    if (pso != s_cur_pso) { CALL(s_list, SetPipelineState, pso); s_cur_pso = pso; s_gt_pso++; }
-    const D3D_PRIMITIVE_TOPOLOGY topo = topo_d3d(r->topology);
-    if (topo != s_cur_topo) { CALL(s_list, IASetPrimitiveTopology, topo); s_cur_topo = topo; }
+    eng_bind_pso_topo(pso, r->topology);
 
     D3D12_VIEWPORT vp; D3D12_RECT sc;
     eng_vp_sc(r, factor, tw, th, &vp, &sc);
-    if (!b.valid || memcmp(&vp, &b.vp, sizeof vp)) { CALL(s_list, RSSetViewports, 1, &vp); b.vp = vp; }
-    if (!b.valid || memcmp(&sc, &b.sc, sizeof sc)) { CALL(s_list, RSSetScissorRects, 1, &sc); b.sc = sc; }
-    if (!b.valid || r->stencil_ref != b.sref) { CALL(s_list, OMSetStencilRef, r->stencil_ref); b.sref = r->stencil_ref; }
+    eng_bind_vp_sc(&vp, &sc);
+    if (r->stencil_ref != s_bound.sref) { CALL(s_list, OMSetStencilRef, r->stencil_ref); s_bound.sref = r->stencil_ref; }
 
     D3D12_GPU_VIRTUAL_ADDRESS vb_va, ib_va; u32 vleft;
-    if (!eng_draw_buffers(r, &vb_va, &ib_va, &vleft)) { b.valid = 0; return; }
-    D3D12_VERTEX_BUFFER_VIEW vbv = { vb_va, vleft, r->stride };
-    if (vbv.SizeInBytes > (u64)r->vertex_count * r->stride && !r->index_count) vbv.SizeInBytes = r->vertex_count * r->stride;
-    if (!b.valid || memcmp(&vbv, &b.vbv, sizeof vbv)) { CALL(s_list, IASetVertexBuffers, 0, 1, &vbv); b.vbv = vbv; }
-    if (r->index_count) {
-        D3D12_INDEX_BUFFER_VIEW ibv = { ib_va, r->index_count * 4u, DXGI_FORMAT_R32_UINT };
-        if (!b.valid || memcmp(&ibv, &b.ibv, sizeof ibv)) { CALL(s_list, IASetIndexBuffer, &ibv); b.ibv = ibv; }
-    }
-    const D3D12_GPU_VIRTUAL_ADDRESS cb0 = eng_cb_va(r->vs_cb_off, r->vs_cb_bytes);
+    if (!eng_draw_buffers(r, &vb_va, &ib_va, &vleft)) { s_bound_ok = 0; return; }
+    eng_bind_geometry(r, vb_va, ib_va, vleft);
+    eng_bind_cb0(eng_cb_va(r->vs_cb_off, r->vs_cb_bytes));
     const D3D12_GPU_VIRTUAL_ADDRESS cb4 = eng_cb_va(r->ps_cb_off, r->ps_cb_bytes);
-    if (!b.valid || cb0 != b.cb0) { CALL(s_list, SetGraphicsRootConstantBufferView, 0, cb0); b.cb0 = cb0; }
-    if (!b.valid || cb4 != b.cb4) { CALL(s_list, SetGraphicsRootConstantBufferView, 4, cb4); b.cb4 = cb4; }
-    if (!b.valid || st.ptr != b.t1)  { CALL(s_list, SetGraphicsRootDescriptorTable, 1, st);  b.t1 = st.ptr; }
-    if (!b.valid || vt.ptr != b.t3)  { CALL(s_list, SetGraphicsRootDescriptorTable, 3, vt);  b.t3 = vt.ptr; }
-    if (!b.valid || sm.ptr != b.t2)  { CALL(s_list, SetGraphicsRootDescriptorTable, 2, sm);  b.t2 = sm.ptr; }
-    if (!b.valid || vsm.ptr != b.t5) { CALL(s_list, SetGraphicsRootDescriptorTable, 5, vsm); b.t5 = vsm.ptr; }
-    b.valid = 1;
+    if (cb4 != s_bound.cb4) { CALL(s_list, SetGraphicsRootConstantBufferView, 4, cb4); s_bound.cb4 = cb4; }
+    eng_bind_table(1, &s_bound.t1, st);
+    eng_bind_table(3, &s_bound.t3, vt);
+    eng_bind_table(2, &s_bound.t2, sm);
+    eng_bind_table(5, &s_bound.t5, vsm);
 
     const int query = s_qheap && r->vis && s_q_used < ENG_QUERIES_PER_SLOT;
     const u32 qi = s_slot * ENG_QUERIES_PER_SLOT + s_q_used;
@@ -5267,7 +5555,7 @@ static void eng_encode_draw(const EngRecord* r)
             if (r->index_count) CALL(s_list, DrawIndexedInstanced, r->index_count, 1, 0, 0, 0);
             else                CALL(s_list, DrawInstanced, r->vertex_count, 1, 0, 0);
             /* the next draw sets its own pipeline and targets; the rest it left bound still is */
-            s_cur_pso = NULL; s_cur_nrt = 0xFFFFFFFFu;
+            s_cur_pso = NULL; s_cur_nrt = ENG_NRT_OTHER;
             s_gt_draws++;
         }
     }
@@ -5420,7 +5708,6 @@ static int eng_encode_copy_draw(const EngRecord* r, u32 T, u32 S)
     if (!pso) return 0;
     D3D12_GPU_VIRTUAL_ADDRESS vb_va, ib_va; u32 vleft;
     if (!eng_draw_buffers(r, &vb_va, &ib_va, &vleft)) return 0;
-    /* Tables first: a full descriptor ring flushes the list and rebinds. */
     D3D12_CPU_DESCRIPTOR_HANDLE srv[ENG_SRV_TABLE];
     for (u32 u = 0; u < ENG_SRV_TABLE; u++) srv[u] = obj_srv(0);
     srv[0] = ms ? obj_srv_ms((u32)(t - s_obj) + 1) : obj_srv(T);
@@ -5429,11 +5716,9 @@ static int eng_encode_copy_draw(const EngRecord* r, u32 T, u32 S)
         EngObj* o = eng_owner(r->vtex[u]);
         if (o && o != t && o != sn) { srv[RSX_BE_MAX_TEXTURES + u] = obj_srv(r->vtex[u]); vt_h[u] = r->vtex[u]; }
     }
-    const D3D12_GPU_DESCRIPTOR_HANDLE st = eng_srv_table(srv, ENG_SRV_TABLE);
     int smp[ENG_SRV_TABLE];
     for (u32 u = 0; u < RSX_BE_MAX_TEXTURES; u++) smp[u] = r->samp[u];
     for (u32 u = 0; u < RSX_BE_MAX_VERTEX_TEXTURES; u++) smp[RSX_BE_MAX_TEXTURES + u] = r->vsamp[u];
-    const D3D12_GPU_DESCRIPTOR_HANDLE sm = eng_smp_table(smp);
 
     if (ms) res_transition(t->ms, &t->ms_state, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
     else    res_transition(t->res, &t->state, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
@@ -5441,35 +5726,35 @@ static int eng_encode_copy_draw(const EngRecord* r, u32 T, u32 S)
     for (u32 u = 0; u < RSX_BE_MAX_VERTEX_TEXTURES; u++) if (vt_h[u]) obj_transition(vt_h[u], ENG_SHADER_READ);
     bar_flush();
     eng_use_main_rootsig();
-    const D3D12_CPU_DESCRIPTOR_HANDLE rtv = obj_rtv(S);
-    CALL(s_list, OMSetRenderTargets, 1, &rtv, FALSE, NULL);
-    CALL(s_list, SetPipelineState, pso);
-    CALL(s_list, IASetPrimitiveTopology, topo_d3d(r->topology));
+    /* The tables before what is bound: as eng_encode_draw. */
+    D3D12_GPU_DESCRIPTOR_HANDLE st, vt, sm;
+    for (int tries = 0;; tries++) {
+        const u32 gen = s_list_gen;
+        st = eng_ps_table(srv);
+        vt = eng_vs_table(srv + RSX_BE_MAX_TEXTURES);
+        sm = eng_smp_table(smp);
+        if (gen == s_list_gen || tries) break;
+    }
+    eng_bound_check();
+    if (!s_cur_targets_valid || s_cur_nrt != ENG_NRT_COPY || s_cur_rt[0] != S) {
+        const D3D12_CPU_DESCRIPTOR_HANDLE rtv = obj_rtv(S);
+        CALL(s_list, OMSetRenderTargets, 1, &rtv, FALSE, NULL);
+        s_cur_targets_valid = 1; s_cur_nrt = ENG_NRT_COPY; s_cur_rt[0] = S;
+    }
+    eng_bind_pso_topo(pso, r->topology);
     D3D12_VIEWPORT vp; D3D12_RECT sc;
     eng_vp_sc(r, eng_obj_scaled(T) ? s_scale : 1.0f, t->w, t->h, &vp, &sc);
-    CALL(s_list, RSSetViewports, 1, &vp);
-    CALL(s_list, RSSetScissorRects, 1, &sc);
-    D3D12_VERTEX_BUFFER_VIEW vbv = { vb_va, vleft, r->stride };
-    if (vbv.SizeInBytes > (u64)r->vertex_count * r->stride && !r->index_count) vbv.SizeInBytes = r->vertex_count * r->stride;
-    CALL(s_list, IASetVertexBuffers, 0, 1, &vbv);
-    if (r->index_count) {
-        D3D12_INDEX_BUFFER_VIEW ibv = { ib_va, r->index_count * 4u, DXGI_FORMAT_R32_UINT };
-        CALL(s_list, IASetIndexBuffer, &ibv);
-    }
-    const D3D12_GPU_VIRTUAL_ADDRESS zero_va = CALL0(s_zero_cb, GetGPUVirtualAddress);
-    CALL(s_list, SetGraphicsRootConstantBufferView, 0, eng_cb_va(r->vs_cb_off, r->vs_cb_bytes));
-    CALL(s_list, SetGraphicsRootConstantBufferView, 4, zero_va);
-    D3D12_GPU_DESCRIPTOR_HANDLE vt = st; vt.ptr += (UINT64)RSX_BE_MAX_TEXTURES * s_srv_step;
+    eng_bind_vp_sc(&vp, &sc);
+    eng_bind_geometry(r, vb_va, ib_va, vleft);
+    eng_bind_cb0(eng_cb_va(r->vs_cb_off, r->vs_cb_bytes));
+    if (s_bound.cb4 == ~0ull) { CALL(s_list, SetGraphicsRootConstantBufferView, 4, s_zero_va); s_bound.cb4 = s_zero_va; }
     D3D12_GPU_DESCRIPTOR_HANDLE vsm = sm; vsm.ptr += (UINT64)RSX_BE_MAX_TEXTURES * s_smp_step;
-    CALL(s_list, SetGraphicsRootDescriptorTable, 1, st);
-    CALL(s_list, SetGraphicsRootDescriptorTable, 3, vt);
-    CALL(s_list, SetGraphicsRootDescriptorTable, 2, sm);
-    CALL(s_list, SetGraphicsRootDescriptorTable, 5, vsm);
+    eng_bind_table(1, &s_bound.t1, st);
+    eng_bind_table(3, &s_bound.t3, vt);
+    eng_bind_table(2, &s_bound.t2, sm);
+    eng_bind_table(5, &s_bound.t5, vsm);
     if (r->index_count) CALL(s_list, DrawIndexedInstanced, r->index_count, 1, 0, 0, 0);
     else                CALL(s_list, DrawInstanced, r->vertex_count, 1, 0, 0);
-    /* Everything the draw path caches is stale now. */
-    s_cur_pso = NULL; s_cur_targets_valid = 0; s_srv_last_valid = 0;
-    s_cur_topo = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
     s_snap_copy_draws++;
     return 1;
 }
@@ -5508,20 +5793,39 @@ static void eng_pass_mark(const EngRecord* r, u64* cur_key)
     if (kind == 0 && *n) s_pass[s_slot][*n - 1].draws++;
 }
 
-static void eng_encode_records(void)
+/* Where the encoder is in the batch being encoded (s_eb). */
+enum { ENG_SY_MAX = 8, ENG_SY_DRAWS = 16 };
+static struct {
+    int begun;        /* its list is open */
+    u32 at;           /* records encoded */
+    u32 copied;       /* and copies made */
+    u64 pass_key;
+    /* Per target with a snapshot: whether the snapshot was brought up to date
+     * earlier in this submit, and the draws into the target since. */
+    struct { u32 surf, snap, n; int valid; u32 idx[ENG_SY_DRAWS]; } sy[ENG_SY_MAX];
+    u32 nsy;
+} s_enc;
+
+static void eng_encode_begin(void)
 {
-    u64 pass_key = ~0ull;
+    s_slot = s_eb->seq % ENG_FRAMES;
+    fence_wait(s_alloc_fence[s_slot]);
+    eng_list_begin();
+    s_enc.begun = 1; s_enc.at = 0; s_enc.copied = 0; s_enc.nsy = 0; s_enc.pass_key = ~0ull;
+}
+
+/* The batch's records up to `to`. */
+static void eng_encode_records(u32 to)
+{
+    if (!s_enc.begun) eng_encode_begin();
+    EngRecord* const rec = s_eb->rec;
     /* g_rsx_snap_incr: -1 until read from RSX_SNAP_INCR; the host A/B (DOD3_AB=snapincr) flips it. */
     if (g_rsx_snap_incr < 0) { const char* e = getenv("RSX_SNAP_INCR"); g_rsx_snap_incr = !(e && e[0] == '0'); }
     const int incr = g_rsx_snap_incr;
-    /* Per target with a snapshot: whether the snapshot was brought up to date
-     * earlier in this submit, and the draws into the target since. */
-    enum { SY_MAX = 8, SY_DRAWS = 16 };
-    struct { u32 surf, snap, n; int valid; u32 idx[SY_DRAWS]; } sy[SY_MAX];
-    u32 nsy = 0;
-    for (u32 i = 0; i < s_rec_count; i++) {
-        const EngRecord* r = &s_rec[i];
-        if (s_pheap) eng_pass_mark(r, &pass_key);
+    for (; s_enc.at < to; s_enc.at++) {
+        const u32 i = s_enc.at;
+        const EngRecord* r = &rec[i];
+        if (s_pheap) eng_pass_mark(r, &s_enc.pass_key);
         if (r->kind == ENG_REC_COLOR_COPY) {
             const u32 T = r->depth, S = r->resolve_dst;
             /* The copy draws read the twin while it is the newer of the two
@@ -5531,32 +5835,32 @@ static void eng_encode_records(void)
             const int tms = g_rsx_ms_twin > 0 && tobj && tobj->ms && tobj->ms_dirty;
             if (!tms && tobj && tobj->ms && tobj->ms_dirty) eng_ms_resolve((u32)(tobj - s_obj) + 1);   /* RSX_MS_TWIN=0: as before */
             u32 k = 0;
-            while (k < nsy && sy[k].surf != T) k++;
+            while (k < s_enc.nsy && s_enc.sy[k].surf != T) k++;
             int done = 0;
             EngObj* sobj = eng_owner(S);
             { static int dbg = -1; if (dbg < 0) dbg = getenv("RSX_SNAP_DEBUG") ? 1 : 0;
               static unsigned nd = 0;
               if (dbg && nd++ < 60)
                   fprintf(stderr, "[snap-debug] rec %u T=%u S=%u: entry %s valid %d snap-match %d rtv %d pending %u\n",
-                          i, T, S, k < nsy ? "yes" : "no", k < nsy ? sy[k].valid : -1, k < nsy ? (sy[k].snap == S) : -1,
-                          sobj ? sobj->has_rtv : -1, k < nsy ? sy[k].n : 0); }
+                          i, T, S, k < s_enc.nsy ? "yes" : "no", k < s_enc.nsy ? s_enc.sy[k].valid : -1, k < s_enc.nsy ? (s_enc.sy[k].snap == S) : -1,
+                          sobj ? sobj->has_rtv : -1, k < s_enc.nsy ? s_enc.sy[k].n : 0); }
             int ready = 1;
-            if (incr && k < nsy && sy[k].valid && sy[k].snap == S && sobj && sobj->has_rtv) {
+            if (incr && k < s_enc.nsy && s_enc.sy[k].valid && s_enc.sy[k].snap == S && sobj && sobj->has_rtv) {
                 /* Every copy pipeline ready, or the full copy this time. */
-                for (u32 j = 0; j < sy[k].n; j++)
-                    if (!eng_copy_pso(s_rec[sy[k].idx[j]].pipeline, topo_class(s_rec[sy[k].idx[j]].topology), sobj->fmt, tms)) { ready = 0; break; }
+                for (u32 j = 0; j < s_enc.sy[k].n; j++)
+                    if (!eng_copy_pso(rec[s_enc.sy[k].idx[j]].pipeline, topo_class(rec[s_enc.sy[k].idx[j]].topology), sobj->fmt, tms)) { ready = 0; break; }
             }
-            if (incr && ready && k < nsy && sy[k].valid && sy[k].snap == S && sobj && sobj->has_rtv) {
+            if (incr && ready && k < s_enc.nsy && s_enc.sy[k].valid && s_enc.sy[k].snap == S && sobj && sobj->has_rtv) {
                 done = 1;
-                for (u32 j = 0; j < sy[k].n; j++)
-                    if (!eng_encode_copy_draw(&s_rec[sy[k].idx[j]], T, S)) { done = 0; break; }
+                for (u32 j = 0; j < s_enc.sy[k].n; j++)
+                    if (!eng_encode_copy_draw(&rec[s_enc.sy[k].idx[j]], T, S)) { done = 0; break; }
             }
             if (done) {
                 s_snap_incr_n++;
                 static int said = 0;
                 if (said < 2 && ++said)
                     fprintf(stderr, "[rsx engine/d3d12] own-target snapshot brought up to date by %u copy draw(s) instead of a full copy\n",
-                            sy[k].n);
+                            s_enc.sy[k].n);
             }
             else if (tobj && sobj && eng_reads_out(tobj)) {
                 /* A display buffer whose frame is its full-size image: the
@@ -5580,32 +5884,32 @@ static void eng_encode_records(void)
                     s_snap_full_n++;
                 }
             }
-            if (k == nsy && nsy < SY_MAX) nsy++;
-            if (k < nsy) { sy[k].surf = T; sy[k].snap = S; sy[k].n = 0; sy[k].valid = (src_ok_for_sync(T, S)); }
+            if (k == s_enc.nsy && s_enc.nsy < ENG_SY_MAX) s_enc.nsy++;
+            if (k < s_enc.nsy) { s_enc.sy[k].surf = T; s_enc.sy[k].snap = S; s_enc.sy[k].n = 0; s_enc.sy[k].valid = (src_ok_for_sync(T, S)); }
             continue;
         }
         /* Writes to a tracked target: a draw as attachment A is replayable,
          * anything else is not. */
-        for (u32 k = 0; k < nsy; k++) {
-            if (!sy[k].valid) continue;
-            const u32 T = sy[k].surf, S = sy[k].snap;
+        for (u32 k = 0; k < s_enc.nsy; k++) {
+            if (!s_enc.sy[k].valid) continue;
+            const u32 T = s_enc.sy[k].surf, S = s_enc.sy[k].snap;
             switch (r->kind) {
             case ENG_REC_DRAW:
                 for (u32 a = 0; a < r->nrt && a < RSX_BE_MAX_COLOR_TARGETS; a++) {
-                    if (r->rt[a] == S) sy[k].valid = 0;
+                    if (r->rt[a] == S) s_enc.sy[k].valid = 0;
                     if (r->rt[a] != T) continue;
-                    if (a == 0 && sy[k].n < SY_DRAWS) sy[k].idx[sy[k].n++] = i;
-                    else sy[k].valid = 0;
+                    if (a == 0 && s_enc.sy[k].n < ENG_SY_DRAWS) s_enc.sy[k].idx[s_enc.sy[k].n++] = i;
+                    else s_enc.sy[k].valid = 0;
                 }
                 break;
             case ENG_REC_CLEAR_COLOR:
-                if (r->rt[0] == T || r->rt[0] == S) sy[k].valid = 0;
+                if (r->rt[0] == T || r->rt[0] == S) s_enc.sy[k].valid = 0;
                 break;
             case ENG_REC_DEPTH_RESOLVE:
-                if (r->resolve_dst == T || r->resolve_dst == S) sy[k].valid = 0;
+                if (r->resolve_dst == T || r->resolve_dst == S) s_enc.sy[k].valid = 0;
                 break;
             case ENG_REC_UPLOAD:
-                if (r->depth == T || r->depth == S) sy[k].valid = 0;
+                if (r->depth == T || r->depth == S) s_enc.sy[k].valid = 0;
                 break;
             default:
                 break;
@@ -5712,6 +6016,11 @@ static void eng_encode_records(void)
             break; }
         }
     }
+}
+
+/* The last of the batch: what its list ends with. */
+static void eng_encode_end(void)
+{
     /* Every twin's draws into its target before the list ends: the present,
      * readbacks and the next list read the targets. */
     eng_ms_resolve_all();
@@ -5722,9 +6031,51 @@ static void eng_encode_records(void)
 
 /* ---- submit ---------------------------------------------------------------- */
 
-/* Close and execute the open list; signal its fence. Rings and queries of
- * the list are the caller's to account for. */
-static void eng_submit_list(u64* out_fence)
+/* The batch's copies into the vertex pages, those not made yet, as a list of
+ * their own to execute before the open one; NULL if there are none. Pages are
+ * buffers: they decay to the common state after every execute, so the first
+ * copy needs no barrier and the list ends with the one to what draws read. */
+static ID3D12GraphicsCommandList* eng_copy_list(void)
+{
+    const u32 n = (u32)ReadAcquire(&s_eb->copy_n);
+    if (s_enc.copied >= n) return NULL;
+    /* (a second one in this slot: after a flush, which waited) */
+    fence_wait(s_calloc_fence[s_slot]);
+    if (!s_calloc[s_slot] &&
+        FAILED(CALL(s_dev, CreateCommandAllocator, D3D12_COMMAND_LIST_TYPE_DIRECT, &IID_ID3D12CommandAllocator, (void**)&s_calloc[s_slot])))
+        return NULL;
+    CALL0(s_calloc[s_slot], Reset);
+    if (!s_clist) {
+        if (FAILED(CALL(s_dev, CreateCommandList, 0, D3D12_COMMAND_LIST_TYPE_DIRECT, s_calloc[s_slot], NULL,
+                        &IID_ID3D12GraphicsCommandList, (void**)&s_clist))) { s_clist = NULL; return NULL; }
+    } else CALL(s_clist, Reset, s_calloc[s_slot], NULL);
+    u64 touched = 0;
+    for (; s_enc.copied < n; s_enc.copied++) {
+        const u32 k = s_enc.copied, pg = s_eb->copy[k].page - 1;
+        const EngStage* st = eng_stage_at(s_eb->copy[k].from);
+        if (!st || !s_vpage[pg].res) continue;
+        CALL(s_clist, CopyBufferRegion, s_vpage[pg].res, s_eb->copy[k].off, st->res, s_eb->copy[k].from - st->base, s_eb->copy[k].bytes);
+        touched |= (u64)1 << pg;
+    }
+    D3D12_RESOURCE_BARRIER bar[VB_PAGES]; u32 nb = 0;
+    for (u32 pg = 0; pg < VB_PAGES; pg++) {
+        if (!((touched >> pg) & 1u)) continue;
+        memset(&bar[nb], 0, sizeof bar[nb]);
+        bar[nb].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        bar[nb].Transition.pResource = s_vpage[pg].res;
+        bar[nb].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        bar[nb].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+        bar[nb].Transition.StateAfter = D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER | D3D12_RESOURCE_STATE_INDEX_BUFFER;
+        nb++;
+    }
+    if (nb) CALL(s_clist, ResourceBarrier, nb, bar);
+    return SUCCEEDED(CALL0(s_clist, Close)) ? s_clist : NULL;
+}
+
+/* Close and execute the open list; signal the batch's fence (0: the list
+ * goes on in another, and it is a value between). Rings and queries of the
+ * list are the caller's to account for. */
+static u64 eng_submit_list(u64 batch_fence)
 {
     bar_flush();
     if (s_q_used && s_qread)
@@ -5741,17 +6092,252 @@ static void eng_submit_list(u64* out_fence)
     if (SUCCEEDED(hr) && s_list_bad_copy && s_copy_strict_test) hr = E_INVALIDARG;   /* as a runtime without the relaxation fails it */
     s_list_bad_copy = 0;
     s_list_open = 0;
+    int copies = 0;
     if (FAILED(hr)) {
         fprintf(stderr, "[rsx engine/d3d12] command list Close failed: 0x%08lX (removed 0x%08lX)\n",
                 (long)hr, (long)CALL0(s_dev, GetDeviceRemovedReason));
-        s_ready = 0; *out_fence = 0; return;
+        s_ready = 0;
+    } else {
+        ID3D12CommandList* lists[2] = { (ID3D12CommandList*)eng_copy_list(), (ID3D12CommandList*)s_list };
+        copies = lists[0] != NULL;
+        if (s_tsheap) QueryPerformanceCounter(&s_ts_slot[s_slot].cpu_exec);
+        CALL(s_queue, ExecuteCommandLists, copies ? 2u : 1u, copies ? lists : lists + 1);
     }
-    ID3D12CommandList* lists[1] = { (ID3D12CommandList*)s_list };
-    if (s_tsheap) QueryPerformanceCounter(&s_ts_slot[s_slot].cpu_exec);
-    CALL(s_queue, ExecuteCommandLists, 1, lists);
-    *out_fence = fence_signal();
-    s_alloc_fence[s_slot] = *out_fence;
-    if (s_tsheap) { s_ts_slot[s_slot].fence = *out_fence; s_ts_slot[s_slot].kind = s_submit_kind; }
+    u64 f = batch_fence;
+    if (f) { CALL(s_queue, Signal, s_fence, f); s_fence_exec = f; s_fence_sub = 0; }
+    else f = fence_signal();
+    if (FAILED(hr)) return f;
+    s_alloc_fence[s_slot] = f;
+    if (copies) s_calloc_fence[s_slot] = f;
+    if (s_tsheap) { s_ts_slot[s_slot].fence = f; s_ts_slot[s_slot].kind = s_submit_kind; }
+    return f;
+}
+
+/* The queries of the list about to be submitted, for eng_poll_submits. */
+static void eng_sub_queries(EngSubmit* sub)
+{
+    sub->q_slot = s_slot; sub->q_count = s_q_used;
+    if (s_q_used) {
+        sub->q_vis = (u32*)malloc(s_q_used * sizeof(u32));
+        if (sub->q_vis) memcpy(sub->q_vis, s_q_vis, s_q_used * sizeof(u32)); else sub->q_count = 0;
+    }
+}
+
+/* Submit the batch being encoded, all of whose records are. */
+static void eng_batch_submit(void)
+{
+    eng_sub_queries(s_eb->sub);
+    s_submit_kind = s_eb->wait;
+    eng_submit_list(s_eb->fence);
+    s_submit_kind = 0;
+    s_enc.begun = 0; s_enc.at = 0;
+}
+
+/* ---- the encoder thread ------------------------------------------------------
+ *
+ * Turning the records into a command list -- barriers, tables, pipeline
+ * states, the driver behind each -- and submitting it is as much work as
+ * recording them, a millisecond to four a frame, and it was all done on the
+ * walker at the submit. With RSX_ENCODE_THREAD=1 a thread of its own does it
+ * while the walker goes on: every ENG_PUB records, and at each submit, the
+ * walker hands over what it recorded; the encoder appends it to the open list
+ * and, when the batch is closed, submits it. The records, their order and
+ * where the lists end are the same, and so is the picture. What the walker
+ * waits for is as before: the fence of a submit whose reports it needs, and
+ * at a present the encoder itself (eng_enc_drain), after which the walker has
+ * the open list to itself and ends it with the present passes.
+ *
+ * Whose is what: the encoder has the list, the rings, the queries of the
+ * list, the objects' states and everything else eng_encode_* keeps; the
+ * walker the tables (objects, views, samplers, buffers, stage chunks), where
+ * it only fills slots no record in flight names and frees them by the fence
+ * of the batch that may (known before the batch is submitted). Where the
+ * walker needs the list -- a present, a readback, resources made again -- it
+ * drains the encoder first. Not used while the scene is drawn at another
+ * size than the frame (an upscaler): that code makes and releases objects as
+ * it encodes, and reads the draw engine's view. */
+#define ENG_PUB 16u
+static __declspec(align(64)) volatile LONG s_tick;     /* bumped by the walker when there is work */
+static __declspec(align(64)) volatile LONG s_tock;     /* the last of those the encoder is done with */
+static __declspec(align(64)) volatile LONG s_ebi;      /* batches submitted */
+static __declspec(align(64)) volatile LONG s_enc_sleep;
+static volatile LONG s_enc_waited, s_enc_quit;
+static __declspec(align(64)) LONG s_wbi;               /* the batch being recorded */
+static u32 s_pub_at;                                   /* records of it handed over */
+static HANDLE s_enc_thread;
+int g_rsx_encode_thread = -1;   /* RSX_ENCODE_THREAD; a host may switch it in a run */
+static u64 s_spin_cycles;
+
+/* A short spin (about 40 us) before a sleep: the other side is usually a few
+ * records away, and a sleep and its wake cost more than that. */
+static int spin_while_equal(volatile LONG* v, LONG seen)
+{
+    const u64 t0 = __rdtsc();
+    while (ReadAcquire(v) == seen) {
+        if (__rdtsc() - t0 > s_spin_cycles) return 0;
+        YieldProcessor();
+    }
+    return 1;
+}
+
+/* Everything handed over so far. */
+static void eng_enc_run(void)
+{
+    for (;;) {
+        EngBatch* b = s_eb;
+        const LONG closed = ReadAcquire(&b->closed);   /* before pub, which is then the last */
+        const u32 n = (u32)ReadAcquire(&b->pub);
+        if (s_enc.at < n && s_ready) eng_encode_records(n);
+        if (!closed) return;
+        if (s_ready && s_enc.begun) {
+            eng_encode_end();
+            eng_batch_submit();
+        } else {   /* the device is gone */
+            CALL(s_queue, Signal, s_fence, b->fence);
+            s_fence_exec = b->fence; s_fence_sub = 0;
+            s_enc.begun = 0; s_enc.at = 0;
+        }
+        b->pub = 0; b->closed = 0;
+        s_eb = &s_batch[(u32)(s_ebi + 1) % ENG_BATCHES];
+        WriteRelease(&s_ebi, s_ebi + 1);
+    }
+}
+
+static DWORD WINAPI eng_encoder(LPVOID arg)
+{
+    (void)arg;
+    LONG seen = 0;
+    s_enc_tid = GetCurrentThreadId();
+    for (;;) {
+        const LONG t = ReadAcquire(&s_tick);
+        if (t == seen) {
+            if (!spin_while_equal(&s_tick, seen)) {
+                InterlockedExchange(&s_enc_sleep, 1);
+                if (ReadAcquire(&s_tick) == seen) WaitOnAddress(&s_tick, &seen, sizeof seen, INFINITE);
+                InterlockedExchange(&s_enc_sleep, 0);
+            }
+            continue;
+        }
+        if (s_enc_quit) return 0;
+        eng_enc_run();
+        seen = t;
+        InterlockedExchange(&s_tock, t);
+        if (s_enc_waited) WakeByAddressAll((void*)&s_tock);
+    }
+}
+
+static void eng_enc_wake(void)
+{
+    WriteRelease(&s_tick, s_tick + 1);
+    MemoryBarrier();
+    if (s_enc_sleep) WakeByAddressSingle((void*)&s_tick);
+}
+/* Whether the encoder may be given work now. Once it may not (an upscaler was
+ * switched on), the rest of the batch is the walker's to encode, and the next
+ * batch is opened without it. */
+static int eng_enc_wanted(void)
+{
+    if (g_rsx_encode_thread < 0) {
+        const char* e = getenv("RSX_ENCODE_THREAD");
+        g_rsx_encode_thread = e && *e && *e != '0';
+    }
+    return g_rsx_encode_thread && s_ready && !s_split && s_up_mode < RSX_UPSCALE_TAA && !s_fg_on;
+}
+/* The records so far, to the encoder. */
+static void eng_enc_publish(void)
+{
+    if (s_pub_at == s_rec_count || !eng_enc_wanted()) return;
+    s_pub_at = s_rec_count;
+    WriteRelease(&s_wb->pub, (LONG)s_rec_count);
+    eng_enc_wake();
+}
+/* The walker waits until the encoder has done all it was given: `done` says. */
+static void eng_enc_wait_tock(void)
+{
+    const LONG want = s_tick;
+    for (;;) {
+        const LONG have = ReadAcquire(&s_tock);
+        if (have == want) return;
+        if (spin_while_equal(&s_tock, have)) continue;
+        InterlockedExchange(&s_enc_waited, 1);
+        if (ReadAcquire(&s_tock) == have) WaitOnAddress(&s_tock, (void*)&have, sizeof have, 100);
+        InterlockedExchange(&s_enc_waited, 0);
+    }
+}
+/* Every record so far encoded and every batch before this one submitted. The
+ * batch being recorded may have its list open, and it is the caller's. */
+static void eng_enc_drain(void)
+{
+    if (!s_enc_on || GetCurrentThreadId() == s_enc_tid) return;
+    eng_enc_publish();
+    eng_enc_wait_tock();
+}
+/* ... and no list open: what is recorded is submitted. */
+static void eng_enc_settle(void)
+{
+    if (!s_enc_on) return;
+    eng_enc_drain();
+    if (s_enc.begun) eng_submit(0, 1);
+    eng_enc_drain();
+}
+
+static int eng_enc_start(void)
+{
+    if (s_enc_thread) return 1;
+    if (!s_enc_event) s_enc_event = CreateEventA(NULL, FALSE, FALSE, NULL);
+    if (!s_enc_event) return 0;
+    /* (time stamps run at the base clock: 2 to 4.5 GHz) */
+    SYSTEM_INFO si; GetSystemInfo(&si);
+    s_spin_cycles = si.dwNumberOfProcessors >= 6 ? 120000u : 0;
+    s_tick = s_tock = 0; s_enc_quit = 0;
+    s_enc_thread = CreateThread(NULL, 1u << 20, eng_encoder, NULL, 0, NULL);
+    if (!s_enc_thread) return 0;
+    SetThreadDescription(s_enc_thread, L"rsx encoder");
+    return 1;
+}
+static void eng_enc_stop(void)
+{
+    if (!s_enc_thread) return;
+    if (s_enc_on) eng_enc_settle();
+    s_enc_quit = 1;
+    eng_enc_wake();
+    WaitForSingleObject(s_enc_thread, 5000);
+    CloseHandle(s_enc_thread); s_enc_thread = NULL; s_enc_tid = 0;
+    if (s_enc_event) { CloseHandle(s_enc_event); s_enc_event = NULL; }
+    s_enc_on = 0;
+}
+
+/* The next batch to record into; the last one (if any) is submitted, or the
+ * encoder's to submit. */
+static void eng_batch_open(void)
+{
+    for (u32 i = 0; i < ENG_BATCHES; i++) s_batch[i].rec = s_batch_rec[i];
+    const int want = eng_enc_wanted();
+    if (want != s_enc_on) {
+        eng_enc_drain();
+        s_enc_on = want && eng_enc_start();
+        if (s_enc_on != want) g_rsx_encode_thread = 0;
+        s_wbi = 0; s_ebi = 0; s_eb = &s_batch[0];
+        for (u32 i = 0; i < ENG_BATCHES; i++) { s_batch[i].pub = s_batch[i].closed = 0; s_batch[i].chain_n = s_batch[i].copy_n = 0; }
+        fprintf(stderr, "[RSX d3d12] encoder thread %s\n", s_enc_on ? "on" : "off");
+    }
+    while (s_enc_on) {   /* a free one */
+        const LONG have = ReadAcquire(&s_ebi);
+        if (s_wbi - have < ENG_BATCHES) break;
+        if (!spin_while_equal(&s_ebi, have)) SwitchToThread();
+    }
+    s_wb = &s_batch[s_enc_on ? (u32)s_wbi % ENG_BATCHES : 0];
+    s_wb->chain_n = 0; s_wb->copy_n = 0;
+    s_wb->fence = s_fence_value + ENG_FENCE_STEP;
+    s_wb->seq = s_submit_seq;
+    s_wb->sub = NULL; s_wb->wait = 0;
+    s_pub_at = 0;
+}
+
+static EngRecord* eng_rec_new(void)
+{
+    if (s_enc_on && s_rec_count - s_pub_at >= ENG_PUB) eng_enc_publish();
+    return &s_wb->rec[s_rec_count++];
 }
 
 /* A completed submit: its query counts and the reports waiting on them. */
@@ -5770,7 +6356,9 @@ static void eng_poll_submits(void)
             D3D12_RANGE rg = { (SIZE_T)s->q_slot * ENG_QUERIES_PER_SLOT * 8u, ((SIZE_T)s->q_slot * ENG_QUERIES_PER_SLOT + s->q_count) * 8u };
             u64* p = NULL;
             if (SUCCEEDED(CALL(s_qread, Map, 0, &rg, (void**)&p))) {
-                for (u32 k = 0; k < s->q_count; k++) s_vis_count[s->q_vis[k] & ENG_Q_INDEX] += eng_q_count(s->q_vis[k], p[s->q_slot * ENG_QUERIES_PER_SLOT + k]);
+                for (u32 k = 0; k < s->q_count; k++)
+                    InterlockedExchangeAdd64((volatile LONG64*)&s_vis_count[s->q_vis[k] & ENG_Q_INDEX],
+                                             (LONG64)eng_q_count(s->q_vis[k], p[s->q_slot * ENG_QUERIES_PER_SLOT + k]));
                 D3D12_RANGE wr = {0, 0}; CALL(s_qread, Unmap, 0, &wr);
             }
         }
@@ -5928,7 +6516,7 @@ static void eng_display_reload(void)
     /* on another display now (a windowed window keeps its place) */
     const int moved = s_display != DISP_WINDOWED && (om.left != s_mon_rect.left || om.top != s_mon_rect.top);
     if (s_display == od && s_win_w == ow && s_win_h == oh && !hdr_new && !moved) return;
-    fence_wait(fence_signal());
+    eng_gpu_idle();
     const EngDisplayMode nd = s_display;
     s_display = od;
     eng_swapchain_release();
@@ -5967,7 +6555,7 @@ static void eng_display_reload(void)
  * nearly all of them every frame, so this is a frame or two of black. */
 static void eng_rescale(void)
 {
-    fence_wait(fence_signal());
+    eng_gpu_idle();
     AcquireSRWLockExclusive(&s_pipe_lock);
     u32 np = 0;
     for (u32 i = 0; i < s_pipe_count; i++) {
@@ -6062,7 +6650,7 @@ static void eng_fullscreen_restore(void)
     eng_present_join();
     BOOL fs = FALSE;
     if (FAILED(CALL(s_swap, GetFullscreenState, &fs, NULL)) || fs) return;
-    fence_wait(fence_signal());
+    eng_gpu_idle();
     if (FAILED(CALL(s_swap, SetFullscreenState, TRUE, NULL))) {
         fprintf(stderr, "[rsx engine/d3d12] could not re-enter full screen; staying windowed\n");
         return;
@@ -6191,7 +6779,7 @@ static void eng_overlay_draw(D3D12_CPU_DESCRIPTOR_HANDLE rtv)
     ID3D12DescriptorHeap* heaps[2] = { s_srv_gpu, s_smp_gpu[s_slot] };
     CALL(s_list, SetDescriptorHeaps, 2, heaps);
     CALL(s_list, SetGraphicsRootSignature, s_cur_helper_rs ? s_helper_rootsig : s_rootsig);
-    s_cur_pso = NULL; s_cur_targets_valid = 0; s_srv_last_valid = 0;
+    s_cur_pso = NULL; s_cur_targets_valid = 0;
     s_cur_topo = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
     if (hdr) {
         res_transition(s_ovl, &s_ovl_state, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
@@ -6203,19 +6791,72 @@ static void eng_overlay_draw(D3D12_CPU_DESCRIPTOR_HANDLE rtv)
     }
 }
 
+/* What completed submits deliver and free. */
+static void eng_submit_done(void)
+{
+    if (s_dropped) {
+        fprintf(stderr, "[rsx engine/d3d12] dropped %u record(s) (cap %d)\n", s_dropped, ENG_MAX_RECORDS);
+        s_dropped = 0;
+    }
+    eng_poll_submits();
+    eng_collect_retired();
+    eng_collect_retired_buffers();
+}
+
 static void eng_submit(u32 present_surface, int wait)
 {
     if (!s_walker_tid) s_walker_tid = GetCurrentThreadId();
-    if (!s_ready) { s_rec_count = 0; eng_stage_submitted(0); s_vis_npending = 0; return; }
+    if (!s_ready) {
+        eng_enc_drain();
+        s_wb->pub = 0; s_pub_at = 0; s_enc.at = 0;
+        s_rec_count = 0; eng_stage_submitted(0); s_wb->chain_n = s_wb->copy_n = 0; s_vis_npending = 0;
+        return;
+    }
     if (s_fs_restore && present_surface) eng_fullscreen_restore();
     if (!s_rec_count && !present_surface) return;
     eng_poll_submits();
 
-    s_slot = s_submit_seq % ENG_FRAMES;
-    fence_wait(s_alloc_fence[s_slot]);
-    eng_list_begin();
+    /* The submit record: what completion has to deliver. */
+    EngSubmit* sub = NULL;
+    for (int i = 0; i < ENG_MAX_SUBMITS && !sub; i++) if (!s_sub[i].live) sub = &s_sub[i];
+    if (!sub) {   /* every slot in flight: wait for the oldest */
+        int oldest = 0;
+        for (int i = 1; i < ENG_MAX_SUBMITS; i++) if (s_sub[i].fence < s_sub[oldest].fence) oldest = i;
+        fence_wait(s_sub[oldest].fence);
+        eng_poll_submits();
+        sub = &s_sub[oldest];
+    }
+    memset(sub, 0, sizeof *sub);
+    if (s_vis_npending) {
+        sub->reports = (EngVisReport*)malloc(s_vis_npending * sizeof(EngVisReport));
+        if (sub->reports) { memcpy(sub->reports, s_vis_pending, s_vis_npending * sizeof(EngVisReport)); sub->n_reports = s_vis_npending; }
+        s_vis_npending = 0;
+    }
+    const u64 f = s_wb->fence;
+    sub->fence = f;
+    s_wb->sub = sub; s_wb->wait = wait;
 
-    eng_encode_records();
+    if (s_enc_on && !present_surface && eng_enc_wanted()) {
+        /* The encoder's to submit. */
+        sub->live = 1;
+        s_pub_at = s_rec_count;
+        WriteRelease(&s_wb->pub, (LONG)s_rec_count);
+        WriteRelease(&s_wb->closed, 1);
+        eng_enc_wake();
+        eng_stage_submitted(f);
+        s_fence_value = f;
+        s_rec_count = s_pub_at = 0;
+        s_submit_seq++;
+        s_wbi++;
+        eng_batch_open();
+        if (wait) fence_wait(f);
+        eng_submit_done();
+        return;
+    }
+    eng_enc_drain();
+    if (!s_enc.begun) eng_encode_begin();
+    eng_encode_records(s_rec_count);
+    eng_encode_end();
 
     u32 bbi = 0; int windowed = 0;
     if (present_surface) {
@@ -6362,32 +7003,20 @@ static void eng_submit(u32 present_surface, int wait)
         eng_jitter_next();
     }
 
-    /* The submit record: what completion has to deliver. */
-    EngSubmit* sub = NULL;
-    for (int i = 0; i < ENG_MAX_SUBMITS && !sub; i++) if (!s_sub[i].live) sub = &s_sub[i];
-    if (!sub) {   /* every slot in flight: wait for the oldest */
-        int oldest = 0;
-        for (int i = 1; i < ENG_MAX_SUBMITS; i++) if (s_sub[i].fence < s_sub[oldest].fence) oldest = i;
-        fence_wait(s_sub[oldest].fence);
-        eng_poll_submits();
-        sub = &s_sub[oldest];
-    }
-    memset(sub, 0, sizeof *sub);
-    sub->q_slot = s_slot; sub->q_count = s_q_used;
-    if (s_q_used) { sub->q_vis = (u32*)malloc(s_q_used * sizeof(u32)); if (sub->q_vis) memcpy(sub->q_vis, s_q_vis, s_q_used * sizeof(u32)); else sub->q_count = 0; }
-    if (s_vis_npending) {
-        sub->reports = (EngVisReport*)malloc(s_vis_npending * sizeof(EngVisReport));
-        if (sub->reports) { memcpy(sub->reports, s_vis_pending, s_vis_npending * sizeof(EngVisReport)); sub->n_reports = s_vis_npending; }
-        s_vis_npending = 0;
-    }
-    u64 f = 0;
-    s_submit_kind = wait;
-    eng_submit_list(&f);
-    s_submit_kind = 0;
-    sub->fence = f; sub->live = 1;
+    eng_batch_submit();
+    sub->live = 1;
     eng_stage_submitted(f);
-    s_rec_count = 0;
+    s_fence_value = f;
+    s_rec_count = s_pub_at = 0;
     s_submit_seq++;
+    s_wb->pub = 0;
+    s_wb->closed = 0;
+    if (s_enc_on) {   /* the encoder is idle: this batch was submitted for it */
+        s_wbi++;
+        s_eb = &s_batch[(u32)s_wbi % ENG_BATCHES];
+        WriteRelease(&s_ebi, s_wbi);
+    }
+    eng_batch_open();
 
     if (windowed) {
         /* RSX_HITCH_LOG=<ms>: a Present or a pacing wait that took more than
@@ -6431,13 +7060,7 @@ static void eng_submit(u32 present_surface, int wait)
         }
     }
     if (wait || (present_surface && s_headless)) fence_wait(f);
-    if (s_dropped) {
-        fprintf(stderr, "[rsx engine/d3d12] dropped %u record(s) (cap %d)\n", s_dropped, ENG_MAX_RECORDS);
-        s_dropped = 0;
-    }
-    eng_poll_submits();
-    eng_collect_retired();
-    eng_collect_retired_buffers();
+    eng_submit_done();
 }
 
 static void eng_submit_and_wait(void* user, u32 reason)
@@ -6491,6 +7114,7 @@ static void eng_readback_at(u32 surface, u32 x, u32 y, u32 w, u32 h, void* out, 
         return;
     /* Everything submitted so far has to have run, including whatever list
      * last used the aux allocator. */
+    eng_enc_settle();
     fence_wait(s_fence_value);
     CALL0(s_aux_alloc, Reset);
     CALL(s_list, Reset, s_aux_alloc, NULL);
@@ -6659,6 +7283,7 @@ static const rsx_draw_backend s_engine_backend = {
 
 static void eng_release_device(void)
 {
+    eng_enc_stop();
     eng_present_thread_stop();
     if (s_swap && s_display == DISP_FULLSCREEN) CALL(s_swap, SetFullscreenState, FALSE, NULL);
     RELEASE(s_zero_cb); RELEASE(s_readback); s_readback_cap = 0; RELEASE(s_aux_alloc);
@@ -6675,13 +7300,17 @@ static void eng_release_device(void)
     RELEASE(s_helper_vs_blob); RELEASE(s_helper_blit_blob);
     RELEASE(s_rootsig); RELEASE(s_helper_rootsig);
     RELEASE(s_qheap); RELEASE(s_qread); RELEASE(s_tsheap); RELEASE(s_tsread); RELEASE(s_pheap); RELEASE(s_pread);
-    for (u32 i = 0; i < ENG_FRAMES; i++) { RELEASE(s_smp_gpu[i]); RELEASE(s_alloc[i]); s_alloc_fence[i] = 0; }
+    for (u32 i = 0; i < ENG_FRAMES; i++) {
+        RELEASE(s_smp_gpu[i]); RELEASE(s_alloc[i]); s_alloc_fence[i] = 0;
+        RELEASE(s_calloc[i]); s_calloc_fence[i] = 0;
+    }
+    RELEASE(s_clist);
     RELEASE(s_srv_gpu); RELEASE(s_srv_cpu); RELEASE(s_rtv_cpu); RELEASE(s_dsv_cpu); RELEASE(s_smp_cpu);
     RELEASE(s_rtv_ms); RELEASE(s_dsv_ms); RELEASE(s_srv_ms);
     RELEASE(s_rtv_out); RELEASE(s_srv_out);
     RELEASE(s_list);
     if (s_fence_event) { CloseHandle(s_fence_event); s_fence_event = NULL; }
-    RELEASE(s_fence); s_fence_value = 0;
+    RELEASE(s_fence); s_fence_value = s_fence_exec = 0; s_fence_sub = 0;
     for (u32 i = 0; i < 3; i++) RELEASE(s_backbuf[i]);
     RELEASE(s_backbuf_rtv_heap); RELEASE(s_offscreen); RELEASE(s_swap);
     RELEASE(s_queue); RELEASE(s_dev);
@@ -6731,7 +7360,9 @@ int rsx_d3d12_engine_init(u32 width, u32 height, const char* title)
     if (eng_ms_want() > 1) eng_ms_apply(eng_ms_want());
     s_zero_cb = make_buffer(D3D12_HEAP_TYPE_UPLOAD, 16384, D3D12_RESOURCE_STATE_GENERIC_READ);
     if (s_zero_cb) { void* m = NULL; D3D12_RANGE nr = {0, 0}; if (SUCCEEDED(CALL(s_zero_cb, Map, 0, &nr, &m))) { memset(m, 0, 16384); CALL(s_zero_cb, Unmap, 0, NULL); } }
+    s_zero_va = s_zero_cb ? CALL0(s_zero_cb, GetGPUVirtualAddress) : 0;
     s_ready = 1;
+    eng_batch_open();
     if (rsx_draw_engine_init(s_width, s_height) != 0) {
         fprintf(stderr, "[RSX d3d12] draw engine init failed\n");
         eng_release_device();
