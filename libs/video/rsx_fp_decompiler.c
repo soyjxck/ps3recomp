@@ -254,6 +254,189 @@ int rsx_fp_scan(const u8* ucode, u32 max_bytes, rsx_fp_constant_block* out, u64*
     return -1;
 }
 
+/* ---- programs seen before ------------------------------------------------ */
+
+#define FP_KNOWN_MAX     8192u              /* programs kept                    */
+#define FP_KNOWN_KEYS    4096u              /* chains by key, a power of two    */
+#define FP_KNOWN_PLACES  4096u              /* by address, a power of two       */
+#define FP_KNOWN_STARTS  512u               /* by the first two instructions    */
+#define FP_KNOWN_WAYS    4u
+static rsx_fp_program* s_fpk_key[FP_KNOWN_KEYS];
+static struct { u64 where; const rsx_fp_program* p; } s_fpk_place[FP_KNOWN_PLACES];
+static const rsx_fp_program* s_fpk_start[FP_KNOWN_STARTS][FP_KNOWN_WAYS];
+static const rsx_fp_program* s_fpk_last;
+static u32 s_fpk_n;
+
+/* Whether the instructions at `uc` are p's. It stops at the first 64 bytes
+ * that differ, so it never reads a 64-byte line the program does not reach: a
+ * line is read only when everything before it was the same, and then the
+ * program goes on into it. */
+static int fp_known_same(const rsx_fp_program* p, const u8* uc)
+{
+    const u64* want = p->want;
+    const u64* mask = p->mask;
+    u32 left = p->size / 8u;
+    while (left >= 8u) {
+        u64 x[8];
+        memcpy(x, uc, sizeof x);
+        u64 d = 0;
+        for (u32 k = 0; k < 8u; k++) d |= (x[k] & mask[k]) ^ want[k];
+        if (d) return 0;
+        uc += 64; want += 8; mask += 8; left -= 8u;
+    }
+    while (left) {
+        u64 x[2];
+        memcpy(x, uc, sizeof x);
+        if (((x[0] & mask[0]) ^ want[0]) | ((x[1] & mask[1]) ^ want[1])) return 0;
+        uc += 16; want += 2; mask += 2; left -= 2u;
+    }
+    return 1;
+}
+
+/* p's constants out of `uc`: rsx_fp_read_word's byte order (the bytes of each
+ * half word swapped) and rsx_fp_sanitize_constant_word, four words at a time. */
+static void fp_known_constants(const rsx_fp_program* p, const u8* uc, rsx_fp_constant_block* out)
+{
+    static const float kLargest = 3.0e38f;
+    u32 largest;
+    memcpy(&largest, &kLargest, 4);
+    const u32 n = p->count;
+    out->count = n;
+    for (u32 i = 0; i < n; i++) {
+        const u8* s = uc + (size_t)p->const_at[i] * 16u;
+        u32 w[4], bad = 0;
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+        for (u32 k = 0; k < 4; k++) w[k] = rsx_fp_read_word(s + k * 4u);
+#else
+        memcpy(w, s, 16);
+        for (u32 k = 0; k < 4; k++) w[k] = ((w[k] & 0x00FF00FFu) << 8) | ((w[k] >> 8) & 0x00FF00FFu);
+#endif
+        for (u32 k = 0; k < 4; k++) bad |= (u32)((w[k] & 0x7FFFFFFFu) > largest);   /* too large, infinite or no number */
+        if (bad)
+            for (u32 k = 0; k < 4; k++) w[k] = rsx_fp_sanitize_constant_word(w[k]);
+        memcpy(out->values[i], w, 16);
+    }
+}
+
+/* Where a program that begins as this one does is looked for: its first two
+ * instructions (the first 48 bytes at most, so never past its first line). */
+static u32 fp_known_start(const u8* uc)
+{
+    u64 lo, hi;
+    memcpy(&lo, uc, 8); memcpy(&hi, uc + 8, 8);
+    u64 h = fp_scan_mix(lo ^ 0xe7037ed1a0b428dbull, hi ^ 0x8ebc6af09c88c6e3ull);
+    const u32 w0 = rsx_fp_read_word(uc);
+    if (!(w0 & FP_END)) {
+        const u8* at = uc + 16;
+        if (fp_instruction_has_constant(rsx_fp_read_word(uc + 4), rsx_fp_read_word(uc + 8),
+                                        rsx_fp_read_word(uc + 12)))
+            at += 16;
+        memcpy(&lo, at, 8); memcpy(&hi, at + 8, 8);
+        h = fp_scan_mix(lo ^ h ^ 0xe7037ed1a0b428dbull, hi ^ 0x8ebc6af09c88c6e3ull);
+    }
+    return (u32)(h ^ (h >> 32)) & (FP_KNOWN_STARTS - 1u);
+}
+
+/* A program not seen before, kept. `key`, `size`, `tex` and `count` are the
+ * scan's. */
+static rsx_fp_program* fp_known_add(const u8* uc, u32 size, u64 key, u32 tex, u32 count)
+{
+    if (s_fpk_n >= FP_KNOWN_MAX) return NULL;
+    const size_t words = size / 8u;
+    u8* m = (u8*)calloc(1, sizeof(rsx_fp_program) + words * 16u + (size_t)count * sizeof(u16));
+    if (!m) return NULL;
+    rsx_fp_program* p = (rsx_fp_program*)m;
+    u64* want = (u64*)(void*)(m + sizeof *p);
+    u64* mask = want + words;
+    u16* at = (u16*)(void*)(mask + words);
+    u32 n = 0, ended = 0;
+    for (u32 off = 0; off + 16u <= size && !ended;) {
+        memcpy(&want[off / 8u], uc + off, 16);
+        mask[off / 8u] = mask[off / 8u + 1u] = ~0ull;
+        const u32 w0 = rsx_fp_read_word(uc + off);
+        const int has = fp_instruction_has_constant(rsx_fp_read_word(uc + off + 4u), rsx_fp_read_word(uc + off + 8u),
+                                                    rsx_fp_read_word(uc + off + 12u));
+        off += 16u;
+        if (has) {
+            if (off + 16u > size || n >= count) { free(m); return NULL; }
+            at[n++] = (u16)(off / 16u);
+            off += 16u;
+        }
+        if (w0 & FP_END) ended = off == size;
+    }
+    /* The bytes changed under the scan: not kept. */
+    if (!ended || n != count) { free(m); return NULL; }
+    p->key = key; p->size = size; p->count = count; p->tex = tex;
+    p->want = want; p->mask = mask; p->const_at = at;
+    p->id = ++s_fpk_n;
+    rsx_fp_program** head = &s_fpk_key[(u32)(key ^ (key >> 32)) & (FP_KNOWN_KEYS - 1u)];
+    p->next = *head;
+    *head = p;
+    return p;
+}
+
+const rsx_fp_program* rsx_fp_program_known(const u8* ucode, u32 max_bytes, u64 where,
+                                           rsx_fp_constant_block* out)
+{
+    if (!ucode || !out || ((uintptr_t)ucode & 63u)) return NULL;
+    const rsx_fp_program* p = s_fpk_last;
+    if (p && p->size <= max_bytes && fp_known_same(p, ucode)) goto found;
+    const u64 wh = where * 0x9E3779B97F4A7C15ull;
+    const u32 wi = (u32)(wh >> 40) & (FP_KNOWN_PLACES - 1u);
+    if (s_fpk_place[wi].where == where && s_fpk_place[wi].p && s_fpk_place[wi].p != p) {
+        p = s_fpk_place[wi].p;
+        if (p->size <= max_bytes && fp_known_same(p, ucode)) goto found_last;
+    }
+    const rsx_fp_program** way = s_fpk_start[fp_known_start(ucode)];
+    for (u32 i = 0; i < FP_KNOWN_WAYS && way[i]; i++) {
+        p = way[i];
+        if (p == s_fpk_last || p->size > max_bytes || !fp_known_same(p, ucode)) continue;
+        for (; i; i--) way[i] = way[i - 1];
+        way[0] = p;
+        goto found_place;
+    }
+    {
+        u64 key = 0;
+        u32 tex = ~0u;
+        const u32 size = rsx_fp_program_size(ucode, max_bytes);
+        if (!size) return NULL;
+        const int count = rsx_fp_scan(ucode, size, out, &key, &tex);
+        if (count < 0) return NULL;
+        for (p = s_fpk_key[(u32)(key ^ (key >> 32)) & (FP_KNOWN_KEYS - 1u)]; p; p = p->next)
+            if (p->key == key && p->size == size && fp_known_same(p, ucode)) break;
+        if (!p) p = fp_known_add(ucode, size, key, tex, (u32)count);
+        if (!p) return NULL;
+        for (u32 i = FP_KNOWN_WAYS - 1u; i; i--) way[i] = way[i - 1];
+        way[0] = p;
+        s_fpk_place[wi].where = where;
+        s_fpk_place[wi].p = p;
+        s_fpk_last = p;
+        return p;                /* the scan collected its constants */
+    }
+found_place:
+    s_fpk_place[wi].where = where;
+    s_fpk_place[wi].p = p;
+found_last:
+    s_fpk_last = p;
+found:
+    fp_known_constants(p, ucode, out);
+    return p;
+}
+
+void rsx_fp_programs_forget(void)
+{
+    for (u32 i = 0; i < FP_KNOWN_KEYS; i++)
+        while (s_fpk_key[i]) {
+            rsx_fp_program* p = s_fpk_key[i];
+            s_fpk_key[i] = p->next;
+            free(p);
+        }
+    memset(s_fpk_place, 0, sizeof s_fpk_place);
+    memset(s_fpk_start, 0, sizeof s_fpk_start);
+    s_fpk_last = NULL;
+    s_fpk_n = 0;
+}
+
 static u64 fp_hash_bytes(const void* data, u32 size, u64 hash)
 {
     const u8* bytes = (const u8*)data;

@@ -2442,7 +2442,72 @@ static struct {
     int hash_valid; u64 hash;
     int bb_valid, bb_used;   /* rsx_vp_uses_branch_bits */
     int view_valid, view;    /* reads the view-projection constants (eng_view_first) */
+    u32 id;                  /* the known program's (eng_vp_known), 0 none */
 } s_vpi;
+
+/* The vertex programs seen before, by their words: what s_vpi holds about
+ * each, so that a program uploaded again -- a title uploads the one it is
+ * about to use, the same few hundred over and over -- is looked up instead of
+ * worked out again. Found by a hash of its words and then compared word for
+ * word. RSX_VP_KNOWN=0 works every upload out again. */
+typedef struct eng_vprog {
+    struct eng_vprog* next;
+    u64 h, hash;
+    u32 id, instrs, input_mask;
+    int bb_used;
+    u32 words[];             /* instrs * 4 */
+} eng_vprog;
+#define ENG_VPROG_BUCKETS 1024u
+#define ENG_VPROG_MAX     4096u
+static eng_vprog* s_vprog[ENG_VPROG_BUCKETS];
+static u32 s_vprog_n;
+
+static inline u64 eng_vc_mum(u64 a, u64 b);
+static u32 eng_vp_input_mask(const u8* uc, u32 instrs);
+
+static const eng_vprog* eng_vp_known(const u32* uc, u32 max_instrs)
+{
+    static int on = -1;
+    if (on < 0) { const char* e = getenv("RSX_VP_KNOWN"); on = !(e && e[0] == '0'); }
+    if (!on || eng_slow()) return NULL;
+    u64 h = 0xa0761d6478bd642full;
+    u32 n = 0, end = 0;
+    while (n < max_instrs && !end) {
+        u64 w[2];
+        memcpy(w, uc + (size_t)n * 4u, 16);
+        h = eng_vc_mum(w[0] ^ h ^ 0xe7037ed1a0b428dbull, w[1] ^ 0x8ebc6af09c88c6e3ull);
+        end = uc[(size_t)n * 4u + 3u] & 1u;   /* D3.end */
+        n++;
+    }
+    if (!end) return NULL;
+    eng_vprog** head = &s_vprog[(u32)(h ^ (h >> 32)) & (ENG_VPROG_BUCKETS - 1u)];
+    for (eng_vprog* p = *head; p; p = p->next)
+        if (p->h == h && p->instrs == n && !memcmp(p->words, uc, (size_t)n * 16u)) return p;
+    if (s_vprog_n >= ENG_VPROG_MAX) return NULL;
+    eng_vprog* p = (eng_vprog*)malloc(sizeof *p + (size_t)n * 16u);
+    if (!p) return NULL;
+    memcpy(p->words, uc, (size_t)n * 16u);
+    p->h = h;
+    p->instrs = n;
+    p->input_mask = eng_vp_input_mask((const u8*)uc, n);
+    p->hash = eng_fnv1a(uc, n * 16u, 1469598103934665603ull);
+    p->bb_used = rsx_vp_uses_branch_bits((const u8*)uc, n * 16u) ? 1 : 0;
+    p->id = ++s_vprog_n;
+    p->next = *head;
+    *head = p;
+    return p;
+}
+
+static void eng_vp_known_forget(void)
+{
+    for (u32 i = 0; i < ENG_VPROG_BUCKETS; i++)
+        while (s_vprog[i]) {
+            eng_vprog* p = s_vprog[i];
+            s_vprog[i] = p->next;
+            free(p);
+        }
+    s_vprog_n = 0;
+}
 
 static int eng_vp_info_current(u32 start)
 {
@@ -2452,6 +2517,7 @@ static int eng_vp_info_current(u32 start)
         return 1;
     s_vpi.valid = 0;
     s_vpi.mask_valid = s_vpi.hash_valid = s_vpi.bb_valid = s_vpi.view_valid = 0;
+    s_vpi.id = 0;
     return 0;
 }
 
@@ -2492,24 +2558,65 @@ static u32 eng_vp_branch_bits(const u8* vp_uc, u32 vp_instrs)
 static int s_draw_open;
 static struct { int valid, ret; const u8* vp; u32 vp_instrs; const u8* fp; u32 fp_size;
                 int tex_valid; u32 tex;
-                int scanned, scan_ok; u64 fp_key; } s_progs;
+                int scanned, scan_ok; u64 fp_key;
+                const rsx_fp_program* known; } s_progs;
+
+/* The draw's fragment program among those seen before (rsx_fp_program_known),
+ * its constants in g.fp_constants; NULL for one that has to be scanned.
+ * RSX_FP_KNOWN=0 scans every draw's. RSX_FP_KNOWN_CHECK=1 scans them all the
+ * same and reports any that differs from what was kept. */
+static const rsx_fp_program* eng_fp_known(const u8* uc, u32 location, u32 offset)
+{
+    static int on = -1, check = 0;
+    if (on < 0) {
+        const char* e = getenv("RSX_FP_KNOWN");
+        on = !(e && e[0] == '0');
+        check = getenv("RSX_FP_KNOWN_CHECK") ? 1 : 0;
+    }
+    if (!on) return NULL;
+    const rsx_fp_program* p = rsx_fp_program_known(uc, ENG_FP_MAX_BYTES, ((u64)location << 32) | offset,
+                                                   &g.fp_constants);
+    if (p && check) {
+        static rsx_fp_constant_block cb;
+        static unsigned long long n, bad;
+        u64 key = 0; u32 tex = ~0u;
+        const u32 size = rsx_fp_program_size(uc, ENG_FP_MAX_BYTES);
+        const int count = rsx_fp_scan(uc, size, &cb, &key, &tex);
+        n++;
+        if (size != p->size || key != p->key || tex != p->tex || count != (int)g.fp_constants.count ||
+            memcmp(cb.values, g.fp_constants.values, (size_t)g.fp_constants.count * 16u)) {
+            if (bad++ < 20)
+                fprintf(stderr, "[fp-known] MISMATCH frame %u at %u:%08X: size %u/%u constants %d/%u\n", g.frames,
+                        location, offset, size, p->size, count, g.fp_constants.count);
+        }
+        if ((n & 0x3FFF) == 0)
+            fprintf(stderr, "[fp-known] %llu programs checked, %llu wrong\n", n, bad);
+    }
+    return p;
+}
 
 static int eng_guest_programs_uncached(const u8** out_vp, u32* out_vp_instrs,
-                                       const u8** out_fp, u32* out_fp_size);
+                                       const u8** out_fp, u32* out_fp_size,
+                                       const rsx_fp_program** out_known);
 static int eng_guest_programs(const u8** out_vp, u32* out_vp_instrs,
                               const u8** out_fp, u32* out_fp_size)
 {
     if (!s_draw_open || eng_slow())
-        return eng_guest_programs_uncached(out_vp, out_vp_instrs, out_fp, out_fp_size);
+        return eng_guest_programs_uncached(out_vp, out_vp_instrs, out_fp, out_fp_size, NULL);
     if (!s_progs.valid) {
+        s_progs.known = NULL;
         s_progs.ret = eng_guest_programs_uncached(&s_progs.vp, &s_progs.vp_instrs,
-                                                  &s_progs.fp, &s_progs.fp_size);
+                                                  &s_progs.fp, &s_progs.fp_size, &s_progs.known);
         s_progs.valid = 1;
         /* The fragment program's one pass, here where the draw first asks:
          * its constants (into g.fp_constants, which only this draw reads),
          * its pipeline key and the units it samples. */
         s_progs.scanned = 0;
-        if (s_progs.fp && s_progs.fp_size) {
+        if (s_progs.known) {
+            s_progs.scan_ok = s_progs.scanned = 1;
+            s_progs.fp_key = s_progs.known->key;
+            if (s_progs.known->tex != ~0u) { s_progs.tex = s_progs.known->tex; s_progs.tex_valid = 1; }
+        } else if (s_progs.fp && s_progs.fp_size) {
             u32 tex = ~0u;
             s_progs.scan_ok = rsx_fp_scan(s_progs.fp, s_progs.fp_size, &g.fp_constants, &s_progs.fp_key, &tex) >= 0;
             s_progs.scanned = 1;
@@ -2547,8 +2654,10 @@ static u32 eng_fp_reads(void)
 }
 
 static int eng_guest_programs_uncached(const u8** out_vp, u32* out_vp_instrs,
-                                       const u8** out_fp, u32* out_fp_size)
+                                       const u8** out_fp, u32* out_fp_size,
+                                       const rsx_fp_program** out_known)
 {
+    const rsx_fp_program* known = NULL;
     const u8* vp_uc = NULL;
     u32 vp_instrs = 0;
     const u32 start = rsx_dsp_vp_start(&g.rsx);
@@ -2557,12 +2666,20 @@ static int eng_guest_programs_uncached(const u8** out_vp, u32* out_vp_instrs,
         if (eng_vp_info_current(start)) {
             vp_instrs = s_vpi.instrs;
         } else {
-            vp_instrs = rsx_vp_program_size_instrs(
+            const eng_vprog* p = eng_vp_known(g.rsx.vp + start * 4u, RSX_DSP_VP_INSTR - start);
+            vp_instrs = p ? p->instrs : rsx_vp_program_size_instrs(
                 vp_uc, (RSX_DSP_VP_INSTR - start) * 16u);
             s_vpi.valid = 1;
             s_vpi.gen = g.rsx.vp_gen;
             s_vpi.start = start;
             s_vpi.instrs = vp_instrs;
+            if (p) {
+                s_vpi.mask_valid = s_vpi.hash_valid = s_vpi.bb_valid = 1;
+                s_vpi.input_mask = p->input_mask;
+                s_vpi.hash = p->hash;
+                s_vpi.bb_used = p->bb_used;
+                s_vpi.id = p->id;
+            }
         }
     }
 
@@ -2578,10 +2695,12 @@ static int eng_guest_programs_uncached(const u8** out_vp, u32* out_vp_instrs,
         /* in tiled main memory: as far as the size scan may look, detiled */
         const int fp_tiled = fp_uc && eng_tiled(fp_loc, fp_off, ENG_FP_MAX_BYTES);
         if (fp_tiled) fp_uc = eng_fetch_detiled(fp_loc, fp_off, ENG_FP_MAX_BYTES);
-        fp_size = fp_uc ? rsx_fp_program_size(fp_uc, ENG_FP_MAX_BYTES) : 0;
+        if (fp_uc && !fp_tiled && out_known) known = eng_fp_known(fp_uc, fp_loc, fp_off);
+        fp_size = known ? known->size : fp_uc ? rsx_fp_program_size(fp_uc, ENG_FP_MAX_BYTES) : 0;
         if (fp_size && !fp_tiled) fp_uc = eng_guest_ptr(NULL, fp_loc, fp_off, fp_size);
-        if (!fp_uc) fp_size = 0;
+        if (!fp_uc) { fp_size = 0; known = NULL; }
     }
+    if (out_known) *out_known = known;
 
     if (out_vp) *out_vp = vp_uc;
     if (out_vp_instrs) *out_vp_instrs = vp_instrs;
@@ -2592,6 +2711,15 @@ static int eng_guest_programs_uncached(const u8** out_vp, u32* out_vp_instrs,
 
 /* The layout the active vertex program actually reads. An uncertain analysis
  * falls back to all sixteen registers (rsx_live_draw.c:3625-3643). */
+static u32 eng_vp_input_mask(const u8* uc, u32 instrs)
+{
+    rsx_vp_input_analysis analysis = { 0xFFFFu, 0 };
+    if (rsx_vp_analyze_inputs(uc, instrs * 16u, &analysis) == (int)instrs &&
+        analysis.exact && analysis.input_mask)
+        return analysis.input_mask;
+    return 0xFFFFu;
+}
+
 static void eng_vertex_layout(rsx_vertex_layout_plan* layout)
 {
     u32 mask = 0xFFFFu;
@@ -2601,14 +2729,15 @@ static void eng_vertex_layout(rsx_vertex_layout_plan* layout)
         if (s_vpi.valid && s_vpi.mask_valid) {
             mask = s_vpi.input_mask;
         } else {
-            rsx_vp_input_analysis analysis = { 0xFFFFu, 0 };
-            if (rsx_vp_analyze_inputs(uc, instrs * 16u, &analysis) == (int)instrs &&
-                analysis.exact && analysis.input_mask)
-                mask = analysis.input_mask;
+            mask = eng_vp_input_mask(uc, instrs);
             if (s_vpi.valid) { s_vpi.input_mask = mask; s_vpi.mask_valid = 1; }
         }
     }
-    rsx_vertex_layout_plan_init(layout, mask);
+    /* A plan depends on the mask alone: the last one again when it is the same. */
+    static rsx_vertex_layout_plan last;
+    static int have;
+    if (!have || last.mask != mask) { rsx_vertex_layout_plan_init(&last, mask); have = 1; }
+    *layout = last;
 }
 
 /* What a draw runs before a title has loaded programs of its own.
@@ -6158,6 +6287,10 @@ void rsx_draw_engine_shutdown(void)
         free(s_vc); s_vc = NULL; s_vc_count = 0; s_vc_bytes = 0;
     }
     if (g.ready && g.be->shutdown) g.be->shutdown(g.be->user);
+    eng_vp_known_forget();
+    rsx_fp_programs_forget();
+    s_vpi.valid = 0;
+    s_progs.valid = 0;
 
     rsx_draw_engine_set_guest_memory(NULL, NULL);
     free(dc.refs); free(dc.cuts); free(dc.verts);
