@@ -210,6 +210,7 @@ static VkDescriptorSet eng_set(const EngSetDesc* d)
     for (u32 u = 0; u < 4; u++) WR(RSX_SPV_BIND_VS_SAMP + u, 0, 1, VK_DESCRIPTOR_TYPE_SAMPLER, &vss[u], NULL);
 #undef WR
     vkUpdateDescriptorSets(s_dev, n, w, 0, NULL);
+    s_stats_sets++;
     s_cur_set = set; s_cur_set_key = key;
     return set;
 }
@@ -600,6 +601,7 @@ static void eng_encode_draw(const EngRecord* r)
     }
     if (!vbuf) return;
     vkCmdBindVertexBuffers(s_cmd, 0, 1, &vbuf, &voff);
+    s_stats_draws++;
     const int query = r->vis && s_q_used < ENG_QUERIES_PER_SLOT;
     if (query) vkCmdBeginQuery(s_cmd, s_qpool[s_slot], s_q_used, s_query_precise ? VK_QUERY_CONTROL_PRECISE_BIT : 0);
     if (r->index_count) {
@@ -946,7 +948,7 @@ static void eng_submit(u32 present_surface, int wait)
     if (!s_walker_tid) s_walker_tid = GetCurrentThreadId();
     if (!s_ready) { s_rec_count = 0; eng_stage_submitted(0); s_vis_npending = 0; return; }
     if (!s_rec_count && !present_surface) return;
-    if (present_surface) eng_snap_stats_frame();
+    if (present_surface) { eng_snap_stats_frame(); eng_stats_present(); }
     eng_poll_submits();
 
     s_slot = s_submit_seq % ENG_FRAMES;
@@ -961,6 +963,7 @@ static void eng_submit(u32 present_surface, int wait)
     vkCmdResetQueryPool(s_cmd, s_qpool[s_slot], 0, ENG_QUERIES_PER_SLOT);
     s_q_used = 0;
 
+    const double enc0 = s_stats_every ? eng_now_ms() : 0.0;
     eng_encode_records();
 
     /* Query results into the slot's readback buffer. */
@@ -1048,6 +1051,10 @@ static void eng_submit(u32 present_surface, int wait)
         }
     }
     vkEndCommandBuffer(s_cmd);
+    if (s_stats_every) {
+        s_stats_encode += eng_now_ms() - enc0;
+        s_stats_submits++; s_stats_records += s_rec_count; s_stats_queries += s_q_used;
+    }
 
     EngSubmit* sub = NULL;
     for (int i = 0; i < ENG_MAX_SUBMITS && !sub; i++) if (!s_sub[i].live) sub = &s_sub[i];
@@ -1080,7 +1087,9 @@ static void eng_submit(u32 present_surface, int wait)
     si.waitSemaphoreCount = presenting ? 1 : 0; si.pWaitSemaphores = &s_sem_acq[s_slot]; si.pWaitDstStageMask = &wstage;
     si.commandBufferCount = 1; si.pCommandBuffers = &s_cmd;
     si.signalSemaphoreCount = presenting ? 2 : 1; si.pSignalSemaphores = sig;
+    const double sub0 = s_stats_every ? eng_now_ms() : 0.0;
     const VkResult sr = vkQueueSubmit(s_queue, 1, &si, VK_NULL_HANDLE);
+    if (s_stats_every) s_stats_submit += eng_now_ms() - sub0;
     if (sr != VK_SUCCESS) {
         static int n = 0;
         if (n < 8 && ++n) fprintf(stderr, "[rsx engine/vulkan] submit failed: %d\n", (int)sr);
@@ -1658,6 +1667,7 @@ static int eng_init_device(void)
 #define VK_LOAD_D(n) n = (PFN_##n)vkGetDeviceProcAddr(s_dev, #n);
     VK_DEVICE_FNS(VK_LOAD_D)
 #undef VK_LOAD_D
+    eng_stats_install();
     vkGetDeviceQueue(s_dev, s_qfam, 0, &s_queue);
 
     /* The timeline, the per-slot pools, query pools and semaphores. */

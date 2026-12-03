@@ -30,7 +30,9 @@
  * RSX_WINDOW and RSX_VSYNC as the D3D12 backend (exclusive full screen is
  * borderless here); RSX_HDR and the rest of its settings as the D3D12
  * backend too (eng_read_hdr), in scRGB or, where the driver offers no scRGB,
- * HDR10.
+ * HDR10. RSX_VK_STATS=<n>: every n presents (1: 60), the driver calls a frame
+ * came to, by name, and the time spent encoding, submitting and waiting
+ * (rsx_vulkan_stats.inc).
  *
  * The scene-feedback copies (a draw that samples the target it draws into
  * samples a snapshot of it, copied whole each time; Drakengard 3's Chapter 5
@@ -199,6 +201,8 @@ static PFN_vkGetInstanceProcAddr vkGetInstanceProcAddr;
 VK_GLOBAL_FNS(VK_DECL) VK_INSTANCE_FNS(VK_DECL) VK_DEVICE_FNS(VK_DECL)
 static PFN_vkCreateDebugUtilsMessengerEXT vkCreateDebugUtilsMessengerEXT;
 static PFN_vkDestroyDebugUtilsMessengerEXT vkDestroyDebugUtilsMessengerEXT;
+
+#include "rsx_vulkan_stats.inc"
 
 /* ---- internal resolution (as rsx_d3d12_engine.c) ---------------------------- */
 
@@ -814,6 +818,7 @@ static void fence_wait(u64 v)
         if (r == VK_SUCCESS) {
             QueryPerformanceCounter(&q1);
             g_rsx_frame_gpu_wait_ms += (double)(q1.QuadPart - q0.QuadPart) * 1000.0 / (double)qf.QuadPart;
+            s_stats_wait += (double)(q1.QuadPart - q0.QuadPart) * 1000.0 / (double)qf.QuadPart;
             return;
         }
         fprintf(stderr, "[rsx engine/vulkan] submit %llu stuck %ds (result %d)\n", (unsigned long long)v, 2 * (tries + 1), (int)r);
