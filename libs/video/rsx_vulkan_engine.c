@@ -152,6 +152,7 @@
 #define ENG_MAX_REPORTS   4096
 #define ENG_MAX_SUBMITS   16
 #define ENG_STAGE_POOL    64
+#define ENG_STAGE_GPU     16          /* chunks in the card's memory, at most */
 #define ENG_STAGE_KEEP    8           /* chunks kept however long they go unused */
 #define ENG_STAGE_IDLE    600u        /* submits a chunk beyond those is kept unused */
 #define ENG_DEPTH_FMT     VK_FORMAT_D32_SFLOAT_S8_UINT
@@ -346,6 +347,7 @@ typedef struct {
     VkBuffer buf; MemAlloc mem; u8* mapped;
     u8* cpu_copy;      /* optional cached CPU copy of eng_stage_copy writes */
     u32 cap;
+    int gpu;          /* in the card's memory */
     u32 id;           /* names the buffer in a descriptor set's key: never used twice */
     u32 base, used;   /* in a chain: where it starts in the records' offsets, and its fill */
     u64 fence;        /* the submit that last used it */
@@ -829,7 +831,12 @@ static VkBuffer make_buffer(VkDeviceSize bytes, VkBufferUsageFlags usage, VkMemo
  * there once, by a command buffer submitted ahead of the one whose draws read
  * them (eng_pre_copies). They are written and never read by the CPU.
  *
- * The directly written stop at RSX_GPU_HEAP_MB (1024; an eighth of the heap
+ * What a submit stages is there too where it is written directly: 1 to 5 ms
+ * less of the GPU's frame (RTX 4090). The larger blocks are written by the
+ * encoder (eng_late_copy): the walker's frame is then 0.4 ms shorter to 0.8
+ * longer, without it 0.3 to 1.9 longer. Up to ENG_STAGE_GPU chunks; a load's others are the PC's.
+ *
+ * The directly written vertex buffers stop at RSX_GPU_HEAP_MB (1024; an eighth of the heap
  * if that is less) and where the driver gives no more: what comes after is in
  * the PC's memory. RSX_GPU_HEAP=0: all as before. RSX_VB_HEAP=upload|gpu|copy
  * and RSX_STAGE_HEAP=upload|gpu set the kept buffers and the stage by hand.
@@ -865,7 +872,7 @@ static void eng_where_init(void)
 #ifdef PS3RECOMP_VULKAN_ENGINE_CONSOLE
     if (on && direct) { s_vb_where = VB_GPU; s_stage_gpu = 1; }
 #else
-    if (on && !s_shared_mem) s_vb_where = direct ? VB_GPU : VB_COPY;
+    if (on && !s_shared_mem) { s_vb_where = direct ? VB_GPU : VB_COPY; s_stage_gpu = direct; }
 #endif
     e = getenv("RSX_VB_HEAP");
     if (e && *e) s_vb_where = *e == 'g' && heap >= 0 ? VB_GPU : *e == 'c' ? VB_COPY : *e == 'u' ? VB_HOST : s_vb_where;
@@ -1142,16 +1149,19 @@ static int eng_stage_cpu_copy_enabled(void)
 }
 static int eng_stage_make(EngStage* s, u32 cap)
 {
+    u32 there = 0;
+    for (int i = 0; i < ENG_STAGE_POOL; i++) there += s_stage[i].buf && s_stage[i].gpu;
+    int gpu = s_stage_gpu && (s_shared_mem || (cap <= ENG_STAGE_CHUNK && there < ENG_STAGE_GPU));   /* (a level load's large ones are no draw's) */
     s->buf = make_buffer((VkDeviceSize)cap + ENG_UBO_RANGE,
                          VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
                          VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-                         s_stage_gpu && (cap <= ENG_STAGE_CHUNK || s_shared_mem) ? GPU_MEM : HOST_MEM, &s->mem);   /* (a level load's large ones are no draw's) */
-    if (!s->buf) s->buf = make_buffer((VkDeviceSize)cap + ENG_UBO_RANGE,
+                         gpu ? GPU_MEM : HOST_MEM, &s->mem);
+    if (!s->buf && gpu) gpu = 0, s->buf = make_buffer((VkDeviceSize)cap + ENG_UBO_RANGE,
                                       VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
                                       VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT, HOST_MEM, &s->mem);
     if (!s->buf) return 0;
     s->mapped = mem_ptr(&s->mem);
-    s->cap = cap;
+    s->cap = cap; s->gpu = gpu;
     { static u32 id; s->id = ++id; }
     if(s->mapped && eng_stage_cpu_copy_enabled()) s->cpu_copy=(u8*)malloc(cap);
     return s->mapped != NULL;
@@ -1234,10 +1244,11 @@ static u8* eng_stage_ptr(u32 off)
  * 8 KB a draw, 7 MB a frame of Drakengard 3's battles. A ring of bytes and
  * one of copies; with no room in either, or no encoder, the caller writes
  * the stage itself. Below ENG_LATE_MIN the write is as cheap as the copy.
- * RSX_VK_LATE_COPY=0 or 1: off or on. On but for Windows, where it measured
- * no gain (NVIDIA); with RADV it took 3 to 8% off the walker's frame. */
+ * RSX_VK_LATE_COPY=0 or 1: off or on. On but for Windows with the stage in
+ * the PC's memory, where it measured no gain (NVIDIA); with RADV it took 3 to
+ * 8% off the walker's frame. */
 #ifdef _WIN32
-#define ENG_LATE_DEFAULT 0
+#define ENG_LATE_DEFAULT s_stage_gpu
 #else
 #define ENG_LATE_DEFAULT 1
 #endif
