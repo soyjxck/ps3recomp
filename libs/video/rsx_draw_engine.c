@@ -4123,20 +4123,25 @@ static void eng_vfetch_check_summary(void)
  * only cause a miss later, never a stale hit. RSX_VCACHE=0 turns it off;
  * RSX_VCACHE_CHECK=1 converts every hit again and compares. */
 typedef struct { u32 location, start, len; } EngVCSpan;
+/* What a hit reads is in the entry's first 128 bytes (with up to three spans),
+ * and the table starts on a cache line: at a thousand draws a frame the misses
+ * of these reads were a fifth of the draw preparation's own time, and
+ * sink_end_impl asks for both lines ahead of the lookup. */
 typedef struct {
     u64 key, content;                       /* key 0: empty slot            */
+    u64 watch_stamp;                        /* write-watch stamp at the last hash */
+    int watched;                            /* 1: every page was watched then */
     u32 last_frame;
     u32 n_verts, stride, n_source_refs, n_draw;
     int indexed;
     u32 n_spans;
-    EngVCSpan span[RSX_DSP_NUM_VERTEX_ATTR];
+    u32 buf;                                /* backend buffer, or 0          */
+    u32 ib_off;                             /* the indices' offset in it     */
     u8* verts;
     u32* indices;
     size_t bytes;
-    u32 buf;                                /* backend buffer, or 0          */
-    u32 ib_off;                             /* the indices' offset in it     */
-    u64 watch_stamp;                        /* write-watch stamp at the last hash */
-    int watched;                            /* 1: every page was watched then */
+    EngVCSpan span[RSX_DSP_NUM_VERTEX_ATTR];
+    u8 pad[40];                             /* a whole number of 64-byte lines */
 } EngVCEntry;
 typedef struct {
     int ok;
@@ -4148,6 +4153,7 @@ typedef struct {
 #define ENG_VC_BUDGET ((size_t)384 << 20)
 #define ENG_VC_GPU_MIN ((size_t)64 << 10)    /* entries this big get a buffer */
 static EngVCEntry* s_vc;
+static void* s_vc_mem;                      /* what it was allocated as      */
 static u32 s_vc_count;
 static size_t s_vc_bytes;
 static struct { unsigned long long hit, miss, stored, uncacheable, check_bad, stale, hit_watch; } s_vcstat;
@@ -4217,21 +4223,25 @@ static u64 eng_vc_key(const rsx_vertex_layout_plan* layout, u32 prim, int rebuil
      * through the tiling (eng_fetch_ptr), from other bytes than the range the
      * cache hashes and watches. */
     if (rsx_tiling_active()) return 0;
-    rsx_vertex_fetch_plan plan;
-    rsx_vertex_fetch_plan_init(&plan, &g.rsx, layout, eng_guest_ptr, NULL);
-    u32 m[8 + RSX_DSP_NUM_VERTEX_ATTR * 13 + 2 * ENG_MAX_BATCHES * 2 + 16];
+    u32 m[8 + RSX_DSP_NUM_VERTEX_ATTR * 6 + 2 * ENG_MAX_BATCHES * 2 + 16];
     u32 n = 0;
     m[n++] = prim; m[n++] = (u32)rebuild;
-    m[n++] = layout->mask; m[n++] = layout->stride; m[n++] = layout->count;
-    m[n++] = plan.base_offset; m[n++] = plan.divider_mask;
+    m[n++] = layout->mask;                  /* the stride and the slots follow from it */
+    m[n++] = rsx_dsp_vertex_data_base_offset(&g.rsx); m[n++] = rsx_dsp_reg(&g.rsx, 0x1FC0);
+    /* The registers rsx_dsp_get_vertex_attr decodes (VTXFMT without its one
+     * unused bit, VTXBUF_OFFSET with the location). The current value only
+     * for an attribute that has no array: it feeds nothing else a cached
+     * draw can hold (an array that cannot be read is not cached). */
     for (u32 slot = 0; slot < layout->count; slot++) {
         const u32 attr = layout->attrs[slot];
-        const rsx_vertex_fetch_attr* f = &plan.attr[attr];
-        m[n++] = attr;
-        m[n++] = f->desc.type; m[n++] = f->desc.size; m[n++] = f->desc.stride;
-        m[n++] = f->desc.frequency; m[n++] = f->desc.offset; m[n++] = f->desc.location;
-        m[n++] = f->elem_size; m[n++] = f->stride;
-        memcpy(&m[n], f->default_value, 16); n += 4;
+        const u32 fmt = rsx_dsp_reg(&g.rsx, 0x1740u + attr * 4u) & ~8u;
+        m[n++] = fmt;
+        m[n++] = rsx_dsp_reg(&g.rsx, 0x1680u + attr * 4u);
+        if (!(fmt & 7u) || !(fmt & 0xF0u)) {
+            float value[4];
+            rsx_vertex_fetch_default(&g.rsx, attr, value);
+            memcpy(&m[n], value, 16); n += 4;
+        }
     }
     m[n++] = dc.n_arr;
     for (u32 b = 0; b < dc.n_arr; b++) { m[n++] = dc.arr[b].first; m[n++] = dc.arr[b].count; }
@@ -4280,12 +4290,27 @@ static int eng_vc_hash_spans(const EngVCSpan* sp, u32 n, u64* h)
     return 1;
 }
 
+/* An empty table in s_vc, on a cache line; 0 when there is no memory. */
+static int eng_vc_table(void)
+{
+    void* m = calloc(1, (size_t)ENG_VC_SLOTS * sizeof(EngVCEntry) + 64u);
+    if (!m) return 0;
+    s_vc_mem = m;
+    s_vc = (EngVCEntry*)(void*)(((uintptr_t)m + 63u) & ~(uintptr_t)63u);
+    return 1;
+}
+
+static inline void eng_vc_prefetch(u64 key)
+{
+    if (!s_vc) return;
+    const u8* p = (const u8*)&s_vc[(u32)key & (ENG_VC_SLOTS - 1u)];
+    __builtin_prefetch(p);
+    __builtin_prefetch(p + 64);
+}
+
 static EngVCEntry* eng_vc_slot(u64 key)
 {
-    if (!s_vc) {
-        s_vc = (EngVCEntry*)calloc(ENG_VC_SLOTS, sizeof *s_vc);
-        if (!s_vc) return NULL;
-    }
+    if (!s_vc && !eng_vc_table()) return NULL;
     u32 i = (u32)key & (ENG_VC_SLOTS - 1u);
     for (u32 probe = 0; probe < ENG_VC_SLOTS; probe++) {
         EngVCEntry* e = &s_vc[i];
@@ -4447,8 +4472,8 @@ static void eng_vc_evict(void)
         if (s_vc[i].key && s_vc[i].last_frame + 1u >= g.frames) { recent += s_vc[i].bytes; n_recent++; }
     const int keep_none = recent > ENG_VC_BUDGET / 2u || n_recent > ENG_VC_SLOTS / 2u;
     EngVCEntry* old = s_vc;
-    s_vc = (EngVCEntry*)calloc(ENG_VC_SLOTS, sizeof *s_vc);
-    if (!s_vc) { s_vc = old; return; }
+    void* old_mem = s_vc_mem;
+    if (!eng_vc_table()) return;
     s_vc_count = 0;
     for (u32 i = 0; i < ENG_VC_SLOTS; i++) {
         EngVCEntry* e = &old[i];
@@ -4459,7 +4484,7 @@ static void eng_vc_evict(void)
         *d = *e;
         s_vc_count++;
     }
-    free(old);
+    free(old_mem);
     s_fstat.vc_evicts++; s_fstat.vc_evict_ms += eng_now_ms() - t0; s_fstat.vc_evicted += before - s_vc_count;
 }
 
@@ -4665,7 +4690,10 @@ static void dc_fetch(const rsx_vertex_layout_plan* layout, int allow_remap,
     /* Only a topology this engine rebuilds through an index buffer may share
      * repeated references. A line strip or a point list is drawn in the order
      * it arrived, so collapsing duplicates would reorder it. */
-    if (allow_remap && dc.n_refs > 1) {
+    int repeats = dc.n_idx != 0;    /* array draws whose ranges follow one another repeat no vertex */
+    for (u32 b = 1; b < dc.n_arr && !repeats; b++)
+        repeats = (u64)dc.arr[b].first < (u64)dc.arr[b - 1].first + dc.arr[b - 1].count;
+    if (allow_remap && dc.n_refs > 1 && (repeats || eng_slow())) {
         u32 unique = dc.n_refs;
         if (rsx_vertex_remap_build(&dc.ref_remap, dc.refs, dc.n_refs, &unique)) {
             dc.refs_remapped = unique < dc.n_refs;
@@ -5395,6 +5423,14 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
      * a miss converts and, once the indices are written, stores both. Under
      * RSX_VCACHE_CHECK a hit is converted anyway and compared at that point. */
     const u64 vc_key = eng_vc_key(&layout, prim, rebuild);
+    /* The entry is on its way from memory while the render state is found.
+     * (Not earlier: a draw dropped above reads no program and no vertices.) */
+    if (vc_key) eng_vc_prefetch(vc_key);
+    u32 rs_id = 0;
+    const rsx_be_render_state* const rs = eng_draw_render_state(&rs_id);
+    rsx_dsp_viewport vp;
+    rsx_dsp_get_viewport(&g.rsx, &vp);
+
     EngVCEntry* vce = vc_key ? eng_vc_lookup(vc_key) : NULL;
     EngVCEntry* vc_check = NULL;
     if (vce && eng_vc_checking()) { vc_check = vce; vce = NULL; }
@@ -5458,8 +5494,6 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
     if (!n_draw) { s_dstat.drop_empty++; eng_draw_trace("DROP-empty", prim, indexed, 0, 0, 0); return; }
     if (g.q_cur) g.q_attempts++;
 
-    u32 rs_id = 0;
-    const rsx_be_render_state* const rs = eng_draw_render_state(&rs_id);
     /* RSX_SKIP_BLEND=<sf>/<df> (hex blend factors): drop every blended draw
      * using that pair -- an experiment switch to tell whether one blend mode's
      * draws are what wrecks a frame. */
@@ -5471,8 +5505,6 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
               fprintf(stderr, "[rsx engine] RSX_SKIP_BLEND: dropped draw #%lu (blend %lX/%lX)\n", nskip, sk_sf, sk_df);
           return; } }
 
-    rsx_dsp_viewport vp;
-    rsx_dsp_get_viewport(&g.rsx, &vp);
     const u32 zslot = eng_draw_zdepth(&sf);
 
     /* Textures before any pipeline or target binding: a cache refresh can
@@ -6447,7 +6479,7 @@ void rsx_draw_engine_shutdown(void)
         if (g.zdepths[i].handle) g.be->depth_target_release(g.be->user, g.zdepths[i].handle);
     if (s_vc) {
         for (u32 i = 0; i < ENG_VC_SLOTS; i++) if (s_vc[i].key) eng_vc_free(&s_vc[i]);
-        free(s_vc); s_vc = NULL; s_vc_count = 0; s_vc_bytes = 0;
+        free(s_vc_mem); s_vc_mem = NULL; s_vc = NULL; s_vc_count = 0; s_vc_bytes = 0;
     }
     if (g.ready && g.be->shutdown) g.be->shutdown(g.be->user);
     eng_vp_known_forget();
