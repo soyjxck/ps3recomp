@@ -1312,8 +1312,13 @@ static DWORD WINAPI eng_encoder_main(LPVOID arg)
         const u32 fed = __atomic_load_n(&s_fed, __ATOMIC_ACQUIRE);
         if (done != fed) {
             const double t0 = s_stats_every ? eng_now_ms() : 0.0;
+            /* The GPU's copies are counted before the stage's: the walker
+             * counts the stage's first, so what these read is in those. The
+             * other way round a copy fed in between was handed over, by a
+             * split, before its source was written. */
+            const u32 copies = __atomic_load_n(&s_copy_fed, __ATOMIC_ACQUIRE);
             eng_late_copies(__atomic_load_n(&s_late_fed, __ATOMIC_ACQUIRE));
-            eng_pre_copies(__atomic_load_n(&s_copy_fed, __ATOMIC_ACQUIRE));
+            eng_pre_copies(copies);
             s_may_split = 1;
             eng_encode_range(done - s_fed_base, fed - s_fed_base, __atomic_load_n(&s_fed_new, __ATOMIC_ACQUIRE));
             s_may_split = 0;
