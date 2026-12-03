@@ -717,6 +717,33 @@ static int eng_split_due(u32 times)
     return s_may_split && g_vk_submit_every > 0 && s_part + 1 < ENG_PARTS && s_part_recs >= (u32)g_vk_submit_every * times;
 }
 
+/* A draw's vertices and indices: in a buffer of their own, or staged. */
+typedef struct { VkBuffer vbuf, ibuf; VkDeviceSize voff, ioff; } EngDrawBuffers;
+static int eng_draw_buffers(const EngRecord* r, EngDrawBuffers* b)
+{
+    if (r->vbuf) { b->vbuf = b->ibuf = s_buf[r->vbuf - 1]; b->voff = r->vb_off; b->ioff = r->ib_off; }
+    else {
+        const EngStage* vst = eng_stage_at(r->vb_off);
+        const EngStage* ist = r->index_count ? eng_stage_at(r->ib_off) : vst;
+        if (!vst || !ist) return 0;
+        b->vbuf = vst->buf; b->voff = r->vb_off - vst->base;
+        b->ibuf = ist->buf; b->ioff = r->ib_off - ist->base;
+    }
+    return b->vbuf != VK_NULL_HANDLE;
+}
+static void eng_draw_call(const EngRecord* r, const EngDrawBuffers* b)
+{
+    if (!r->index_count) { vkCmdDraw(s_cmd, r->vertex_count, 1, 0, 0); return; }
+    if (b->ioff & 3u) {   /* (the stage and the vertex cache align them) */
+        vkCmdBindIndexBuffer(s_cmd, b->ibuf, b->ioff, VK_INDEX_TYPE_UINT32);
+        s_st.ib = VK_NULL_HANDLE;
+        vkCmdDrawIndexed(s_cmd, r->index_count, 1, 0, 0, 0);
+    } else {
+        st_indices(b->ibuf);
+        vkCmdDrawIndexed(s_cmd, r->index_count, 1, (u32)(b->ioff >> 2), 0, 0);
+    }
+}
+
 /* The pass a draw goes into, worked out from its record's targets; pso and
  * whether it has the HDR plane with it. 0: nothing to draw into. */
 typedef struct {
@@ -725,7 +752,8 @@ typedef struct {
     int scaled, ms;
     VkPipeline pso;
 } EngPassOf;
-static int eng_pass_of(const EngRecord* r, EngPassOf* p)
+/* ... its attachments, their size and the depth target. */
+static int eng_pass_targets(const EngRecord* r, EngPassOf* p)
 {
     /* Attachments: target A's size rules, as the D3D12 backend. */
     u32 nrt = 0, tw = 0, th = 0;
@@ -746,17 +774,25 @@ static int eng_pass_of(const EngRecord* r, EngPassOf* p)
     if (!z) { depth = eng_fallback_depth(tw, th); z = eng_owner(depth); if (!z) return 0; }
     if (!nrt) { tw = z->w; th = z->h; }
     else { if (z->w < tw) tw = z->w; if (z->h < th) th = z->h; }
-
-    const int scaled = eng_obj_scaled(nrt ? r->rt[0] : depth);
+    p->z = z; p->nrt = nrt; p->tw = tw; p->th = th; p->depth = depth;
+    p->scaled = eng_obj_scaled(nrt ? r->rt[0] : depth);
+    p->ms = s_ms_n > 1 && real_depth && eng_ms_ok(z) && z->w == tw && z->h == th;
+    return 1;
+}
+static int eng_pass_of(const EngRecord* r, EngPassOf* p)
+{
+    if (!eng_pass_targets(r, p)) return 0;
+    EngObj* const z = p->z;
+    const u32 nrt = p->nrt, tw = p->tw, th = p->th, depth = p->depth;
+    const int scaled = p->scaled;
     /* MSAA: a 3D pass whose attachments are all full-size, with equal sizes. */
-    int ms = s_ms_n > 1 && real_depth && eng_ms_ok(z) && z->w == tw && z->h == th;
+    int ms = p->ms;
     for (u32 k = 0; ms && k < nrt; k++) ms = eng_ms_ok(eng_owner(r->rt[k]));
     if (ms) {
         ms = eng_ms_make(depth);
         for (u32 k = 0; ms && k < nrt; k++) ms = eng_ms_make(r->rt[k]);
     }
-    p->z = z; p->nrt = nrt; p->tw = tw; p->th = th; p->depth = depth;
-    p->scaled = scaled; p->ms = ms;
+    p->ms = ms;
     p->pso = ms ? eng_pso_ms(r->pipeline, topo_class(r->topology))
                 : eng_pso_for(r->pipeline, topo_class(r->topology), !scaled);
     if (!p->pso) return 0;
@@ -895,32 +931,13 @@ static void eng_encode_draw(const EngRecord* r)
     s_st.has_bind = 1;
 
     /* Vertices and indices: in a buffer of their own, or staged. */
-    VkBuffer vbuf, ibuf; VkDeviceSize voff, ioff;
-    if (r->vbuf) { vbuf = ibuf = s_buf[r->vbuf - 1]; voff = r->vb_off; ioff = r->ib_off; }
-    else {
-        const EngStage* vst = eng_stage_at(r->vb_off);
-        const EngStage* ist = r->index_count ? eng_stage_at(r->ib_off) : vst;
-        if (!vst || !ist) return;
-        vbuf = vst->buf; voff = r->vb_off - vst->base;
-        ibuf = ist->buf; ioff = r->ib_off - ist->base;
-    }
-    if (!vbuf) return;
-    st_vertices(vbuf, voff);
+    EngDrawBuffers b;
+    if (!eng_draw_buffers(r, &b)) return;
+    st_vertices(b.vbuf, b.voff);
     const int query = r->vis && s_q_used < ENG_QUERIES_PER_SLOT;
     s_stats_draws++;
     if (query) vkCmdBeginQuery(s_cmd, s_qpool[s_slot], s_q_used, s_query_precise ? VK_QUERY_CONTROL_PRECISE_BIT : 0);
-    if (r->index_count) {
-        if (ioff & 3u) {   /* (the stage and the vertex cache align them) */
-            vkCmdBindIndexBuffer(s_cmd, ibuf, ioff, VK_INDEX_TYPE_UINT32);
-            s_st.ib = VK_NULL_HANDLE;
-            vkCmdDrawIndexed(s_cmd, r->index_count, 1, 0, 0, 0);
-        } else {
-            st_indices(ibuf);
-            vkCmdDrawIndexed(s_cmd, r->index_count, 1, (u32)(ioff >> 2), 0, 0);
-        }
-    } else {
-        vkCmdDraw(s_cmd, r->vertex_count, 1, 0, 0);
-    }
+    eng_draw_call(r, &b);
     if (query) {
         vkCmdEndQuery(s_cmd, s_qpool[s_slot], s_q_used);
         const u32 lg = !p.ms ? 0u : s_ms_n == 2 ? 1u : s_ms_n == 4 ? 2u : 3u;
