@@ -1305,7 +1305,7 @@ static CONDITION_VARIABLE s_enc_cond = CONDITION_VARIABLE_INIT;
 
 static DWORD WINAPI eng_encoder_main(LPVOID arg)
 {
-    (void)arg;
+    SetThreadPriority(GetCurrentThread(), (int)(intptr_t)arg);   /* the walker's, which waits for it */
     u32 spins = 0;
     for (;;) {
         const u32 done = s_encoded;
@@ -1344,9 +1344,8 @@ static int eng_encoder_usable(void)
         s_enc_run = 0;
         if (!(e && e[0] == '0') && !eng_stage_cpu_copy_enabled()) {
             /* its stack: a pipeline may have to be built on it, by glslang */
-            s_enc_thread = CreateThread(NULL, 32u << 20, eng_encoder_main, NULL, 0, NULL);
+            s_enc_thread = CreateThread(NULL, 32u << 20, eng_encoder_main, (LPVOID)(intptr_t)GetThreadPriority(GetCurrentThread()), 0, NULL);
             s_enc_run = s_enc_thread != NULL;
-            if (s_enc_run) SetThreadPriority(s_enc_thread, GetThreadPriority(GetCurrentThread()));   /* the walker waits for it */
         }
         fprintf(stderr, "[rsx engine/vulkan] encoder thread: %s\n", s_enc_run ? "on" : "off");
     }

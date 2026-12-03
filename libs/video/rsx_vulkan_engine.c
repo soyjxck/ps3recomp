@@ -831,10 +831,11 @@ static VkBuffer make_buffer(VkDeviceSize bytes, VkBufferUsageFlags usage, VkMemo
  * there once, by a command buffer submitted ahead of the one whose draws read
  * them (eng_pre_copies). They are written and never read by the CPU.
  *
- * What a submit stages is there too where it is written directly: 1 to 5 ms
- * less of the GPU's frame (RTX 4090). The larger blocks are written by the
- * encoder (eng_late_copy): the walker's frame is then 0.4 ms shorter to 0.8
- * longer, without it 0.3 to 1.9 longer. Up to ENG_STAGE_GPU chunks; a load's others are the PC's.
+ * What a submit stages stays in the PC's memory on such a card.
+ * RSX_STAGE_HEAP=gpu puts it in the card's, up to ENG_STAGE_GPU chunks, the
+ * larger blocks written by the encoder (eng_late_copy): 1 to 6 ms less of the
+ * GPU's frame in replays (RTX 4090), where most of it is after the query
+ * fence, and the walker's between 0.4 ms shorter and 1.8 longer.
  *
  * The directly written vertex buffers stop at RSX_GPU_HEAP_MB (1024; an eighth of the heap
  * if that is less) and where the driver gives no more: what comes after is in
@@ -872,7 +873,7 @@ static void eng_where_init(void)
 #ifdef PS3RECOMP_VULKAN_ENGINE_CONSOLE
     if (on && direct) { s_vb_where = VB_GPU; s_stage_gpu = 1; }
 #else
-    if (on && !s_shared_mem) { s_vb_where = direct ? VB_GPU : VB_COPY; s_stage_gpu = direct; }
+    if (on && !s_shared_mem) s_vb_where = direct ? VB_GPU : VB_COPY;
 #endif
     e = getenv("RSX_VB_HEAP");
     if (e && *e) s_vb_where = *e == 'g' && heap >= 0 ? VB_GPU : *e == 'c' ? VB_COPY : *e == 'u' ? VB_HOST : s_vb_where;
