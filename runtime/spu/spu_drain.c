@@ -5,6 +5,7 @@
  * gain real bodies in their own milestones. Keeping them as real out-of-line
  * functions (not macros) means the SPU_DRAIN/SPU_RET call sites are already in
  * place -- later milestones only replace the bodies. */
+#define SPU_CALLS_OUT_OF_LINE 1   /* this file has the functions themselves (spu_context.h) */
 #include "spu_context.h"
 #include "spu_lockstep.h"
 #include <setjmp.h>
@@ -36,7 +37,7 @@ typedef struct spu_irq_frame {
 } spu_irq_frame;
 
 /* Pending cross-function transfer target for this host thread's SPU context. */
-#ifndef PS3RECOMP_CTX_TRAMPOLINE
+#ifndef g_spu_trampoline_fn
 SPU_THREAD_LOCAL void (*g_spu_trampoline_fn)(spu_context*) = 0;
 #endif
 SPU_THREAD_LOCAL uint32_t g_spu_pch[8];

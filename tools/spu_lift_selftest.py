@@ -192,7 +192,7 @@ def main() -> int:
     driver = os.path.join(work, "driver.c")
     open(driver, "w").write(gen_driver(meta))
     exe = os.path.join(work, "spulift.exe")
-    sh([args.host_cc, "-std=c11", "-O2", "-w", "-I", gen, "-I", RUNTIME_SPU,
+    sh([args.host_cc, "-std=c11", "-O2", "-w", "-DPS3RECOMP_SPU_TLS_TRAMPOLINE=1", "-I", gen, "-I", RUNTIME_SPU,
         os.path.join(gen, "spu_recomp.c"), driver, "-o", exe])
     out = subprocess.run([exe], capture_output=True, text=True)
     print(out.stdout, end="")

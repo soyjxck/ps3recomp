@@ -126,7 +126,7 @@ class MergeChunkInterrupts(unittest.TestCase):
                 '../../runtime/spu/spu_helpers.h', helpers))
             (root / 'driver.c').write_text(DRIVER)
             exe = root / ('proof.exe' if sys.platform == 'win32' else 'proof')
-            built = subprocess.run([cc, '-O1', '-I', str(RUNTIME), '-o', str(exe),
+            built = subprocess.run([cc, '-O1', '-DPS3RECOMP_SPU_TLS_TRAMPOLINE=1', '-I', str(RUNTIME), '-o', str(exe),
                                     str(root / 'lifted.c'), str(root / 'driver.c')],
                                    capture_output=True, text=True)
             self.assertEqual(built.returncode, 0, built.stderr)

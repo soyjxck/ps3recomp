@@ -353,10 +353,8 @@ typedef struct spu_context {
      * dispatch after a call-bracket image restore. */
     uint32_t host_depth;
 
-#ifdef PS3RECOMP_CTX_TRAMPOLINE
-    /* The transfer pending (g_spu_trampoline_fn where it is a thread-local). */
+    /* The transfer pending (g_spu_trampoline_fn where it is no thread-local). */
     void (*trampoline_fn)(struct spu_context*);
-#endif
 
     /* Trampoline steps taken since this context started running. Only needed
      * to tell a job's INITIAL entry at LS 0 from a later return to LS 0, which
@@ -471,6 +469,25 @@ typedef struct spu_context {
      * reservation ends on this thread. Owner thread only. */
     uint32_t coh_live_line;
     int coh_live_counted;
+
+    /* The transfer this SPU issued last and how often it has repeated it
+     * (mfc_submit's watchdog). Owner thread only. */
+    uint32_t dma_rep_ea, dma_rep_lsa, dma_rep_n;
+    unsigned long long dma_rep_since;
+
+    /* A GETLLAR poll loop (spu_mfc_atomic): the line of the last GETLLAR, how
+     * often in a row it was this line, and how often in a row its content had
+     * not changed. Owner thread only. */
+    uint32_t llar_ea, llar_same, llar_idle;
+
+    /* Nonzero while this context's thread is in, or about to be in, a wait on
+     * ch_wait_cv (spu_ch_wake). */
+    int ch_waiting;
+
+    /* This context's MFC engine as last looked up, and the registry's
+     * generation then (spu_ctx_mfc, spu_channels.c). Owner thread only. */
+    void*    mfc_seen;
+    uint64_t mfc_seen_gen;
 } spu_context;
 
 /* event_status is written from more than one host thread: the SPU's own
@@ -847,8 +864,14 @@ static inline uint64_t spu_preferred_u64(const u128* reg)
 static inline u128 spu_make_preferred_u32(uint32_t val)
 {
     u128 r;
+#if SPU_LS_VEC
+    /* One quadword store: the register is read back as a quadword, and one put
+     * together from pieces cannot be forwarded to that load. */
+    _mm_storeu_si128((__m128i*)r._u8, _mm_cvtsi32_si128((int)val));
+#else
     memset(&r, 0, sizeof(r));
     r._u32[0] = val;
+#endif
     return r;
 }
 
@@ -939,9 +962,12 @@ void spu_indirect_branch(spu_context* ctx);
 
 /* Pending cross-function transfer target; NULL when none. Thread-local: each
  * spu_context is pinned to one host thread for its lifetime. */
-#ifdef PS3RECOMP_CTX_TRAMPOLINE
-/* Where thread-locals are emulated (a call each) it is the context's. The
- * context is called ctx wherever this is used, lifted code included. */
+#if defined(PS3RECOMP_CTX_TRAMPOLINE) || (defined(_WIN32) && !defined(PS3RECOMP_SPU_TLS_TRAMPOLINE))
+/* Where thread-locals are emulated (a call each) it is the context's, and on
+ * Windows, where each access is four loads and, from clang-cl, a test of the
+ * thread's initialisation. The context is called ctx wherever this is used,
+ * lifted code included; a program that has a variable of its own by this name
+ * asks for PS3RECOMP_SPU_TLS_TRAMPOLINE. */
 #define g_spu_trampoline_fn (ctx->trampoline_fn)
 #else
 extern SPU_THREAD_LOCAL void (*g_spu_trampoline_fn)(spu_context*);
@@ -1179,6 +1205,71 @@ void spu_direct_init(void);
  * never match -- it restarts dispatch from r0's stale value instead. Same
  * host-frame return as SPU_RET, publishing the register actually branched. */
 #define SPU_RET_REG(ctx, n) do {                                       (ctx)->pc = (ctx)->gpr[n]._u32[0];                             if ((ctx)->host_depth == 0)                                        g_spu_trampoline_fn = spu_indirect_branch;                 return;                                                    } while (0)
+
+/* ---------------------------------------------------------------------------
+ * The common case of four runtime calls, in line where lifted code makes them
+ *
+ * A DMA is six channel writes that only latch a value, the command, two more
+ * writes and a read of the tag status: ten calls, each with a quadword passed
+ * or returned through memory. And after every lifted call the code asks
+ * spu_drain_call for pending transfers, of which there are mostly none, and
+ * spu_img_restore for its image. These do the common case and call the
+ * runtime's function for the rest. They are macros over static functions: the
+ * declaration of spu_wrch in a lifted program's header then redeclares the
+ * static function, which C allows. Only for the files that ask, the lifted
+ * programs of a title (SPU_USE_DISPATCH_MT is theirs already): a file that has
+ * a spu_wrch of its own, as tests do, must not see them. SPU_CHHIST counts the
+ * accesses that reach the runtime.
+ * -----------------------------------------------------------------------*/
+void spu_img_restore(spu_context* ctx, int32_t saved_img);
+#if (defined(SPU_USE_DISPATCH_MT) || defined(SPU_CALLS_IN_LINE)) && !defined(SPU_CALLS_OUT_OF_LINE) && \
+    (defined(__GNUC__) || defined(__clang__)) && !defined(__cplusplus)
+#define SPU_IN_LINE static inline __attribute__((__always_inline__, __unused__))
+void spu_wrch(spu_context* ctx, uint32_t channel, u128 value);
+u128 spu_rdch(spu_context* ctx, uint32_t channel);
+
+SPU_IN_LINE void spu_wrch_in_line(spu_context* ctx, uint32_t channel, u128 value)
+{
+    if (__builtin_constant_p(channel)) {
+        switch (channel) {   /* as spu_wrch (spu_channels.c) */
+        case MFC_LSA:       ctx->mfc_lsa = value._u32[0];         return;
+        case MFC_EAH:       ctx->mfc_eah = value._u32[0];         return;
+        case MFC_EAL:       ctx->mfc_eal = value._u32[0];         return;
+        case MFC_Size:      ctx->mfc_size = value._u32[0];        return;
+        case MFC_TagID:     ctx->mfc_tag = value._u32[0] & 0x1F;  return;
+        case MFC_WrTagMask: ctx->mfc_tag_mask = value._u32[0];    return;
+        default: break;
+        }
+    }
+    (spu_wrch)(ctx, channel, value);
+}
+SPU_IN_LINE u128 spu_rdch_in_line(spu_context* ctx, uint32_t channel)
+{
+    if (__builtin_constant_p(channel) && (channel == MFC_RdTagStat || channel == MFC_RdAtomicStat) &&
+        __builtin_expect(!ctx->stop_request, 1))
+        return spu_make_preferred_u32(channel == MFC_RdTagStat ? ctx->mfc_tag_status : ctx->atomic_stat);
+    return (spu_rdch)(ctx, channel);
+}
+SPU_IN_LINE void spu_drain_call_in_line(spu_context* ctx, uint32_t return_pc)
+{
+    /* Nothing pending and control is at the return point: the drain leaves
+     * everything as it is (spu_drain.c). The depth guard wants to see deep
+     * recursion, and its limit read once. */
+    const uint32_t limit = g_spu_depth_guard_limit;
+    if (__builtin_expect(((ctx->pc ^ return_pc) & SPU_LS_MASK) == 0 && ctx->host_depth < limit / 2 &&
+                         !g_spu_trampoline_fn, 1))
+        return;
+    (spu_drain_call)(ctx, return_pc);
+}
+SPU_IN_LINE void spu_img_restore_in_line(spu_context* ctx, int32_t saved_img)
+{
+    ctx->image_id = ctx->module_img_a00 ? ctx->module_img_a00 : saved_img;
+}
+#define spu_wrch(ctx, channel, value)     spu_wrch_in_line(ctx, channel, value)
+#define spu_rdch(ctx, channel)            spu_rdch_in_line(ctx, channel)
+#define spu_drain_call(ctx, return_pc)    spu_drain_call_in_line(ctx, return_pc)
+#define spu_img_restore(ctx, saved_img)   spu_img_restore_in_line(ctx, saved_img)
+#endif
 
 #ifdef __cplusplus
 } /* extern "C" */
