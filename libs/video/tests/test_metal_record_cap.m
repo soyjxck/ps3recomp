@@ -3,12 +3,11 @@
  * staging arena already was. The draw that finds it full opens the next
  * submission with the bound constants staged again in the next arena, and a
  * staged draw's vertices and indices share one reservation. Needs a Metal
- * device; no window.
- *
- *   clang -fobjc-arc -I include -I libs/video libs/video/tests/test_metal_record_cap.m \
- *     -Wl,-dead_strip -framework Metal -framework Cocoa -framework QuartzCore \
- *     -o /tmp/test_metal_record_cap && /tmp/test_metal_record_cap
- */
+ * device; no window. Built and run by the macOS workflow ("Run the Metal
+ * record cap test"): the fork's backend reaches the draw engine and a few
+ * runtime hooks, so those sources and metal_test_standins.c go in too. A
+ * mid-frame submission is committed and waited for, so the submission
+ * counter is what shows it happened. */
 #include "../rsx_metal_backend.m"
 #include <stdio.h>
 
@@ -66,10 +65,10 @@ int main(void)
 
         /* The full array is submitted, not dropped: the draw that found it
          * full is the first record of the next submission. */
-        s_eng_checked_completed = 0;
+        const u32 seq = s_eng_submit_seq;
         eng_draw(NULL, RSX_TOPOLOGY_TRIANGLES, v, 3, 16, idx, 3);
-        CHECK(s_eng_checked_completed && !s_eng_encoding_failed,
-              "the full array was submitted and completed without a failure");
+        CHECK(s_eng_submit_seq == seq + 1u,
+              "the full array was submitted once (%u submissions)", s_eng_submit_seq - seq);
         CHECK(s_eng_rec_count == 1 && !s_eng_dropped,
               "the draw opens the next submission (%u records, %u dropped)",
               s_eng_rec_count, s_eng_dropped);

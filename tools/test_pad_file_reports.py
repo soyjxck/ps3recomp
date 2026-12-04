@@ -7,7 +7,7 @@ if os.name=='nt':print('SKIP: clock-controlled SDL HLE fixture uses POSIX toolch
 temporary=None if a.output_dir else tempfile.TemporaryDirectory(prefix='pad-report-fixture-')
 o=a.output_dir.resolve() if a.output_dir else pathlib.Path(temporary.name)
 o.mkdir(parents=True,exist_ok=True)
-link=['-Wl,-dead_strip'] if sys.platform=='darwin' else ['-Wl,--gc-sections','-pthread','-lm']
+link=['-Wl,-dead_strip','-Wl,-U,_rsx_metal_backend_key_down','-Wl,-U,_rsx_metal_backend_window_focused'] if sys.platform=='darwin' else ['-Wl,--gc-sections','-pthread','-lm']
 cmd=[os.environ.get('CC','cc'),'-std=gnu17','-O2','-UNDEBUG','-ffunction-sections','-fdata-sections',*link,'-I'+str(r/'include'),'-I'+subprocess.check_output(['sdl2-config','--prefix'],text=True).strip()+'/include',*shlex.split(subprocess.check_output(['sdl2-config','--cflags'],text=True)),str(r/'libs/input/tests/test_pad_file_reports.c'),*shlex.split(subprocess.check_output(['sdl2-config','--libs'],text=True)),'-o',str(o/'fixture')]
 (o/'build-argv.json').write_text(json.dumps(cmd,indent=2)+'\n')
 b=subprocess.run(cmd,capture_output=True,text=True,timeout=30)
