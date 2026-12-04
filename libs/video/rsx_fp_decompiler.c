@@ -367,6 +367,7 @@ static rsx_fp_program* fp_known_add(const u8* uc, u32 size, u64 key, u32 tex, u3
     /* The bytes changed under the scan: not kept. */
     if (!ended || n != count) { free(m); return NULL; }
     p->key = key; p->size = size; p->count = count; p->tex = tex;
+    p->rgb = rsx_fp_texture_rgb_mask(uc, size);
     p->want = want; p->mask = mask; p->const_at = at;
     p->id = ++s_fpk_n;
     rsx_fp_program** head = &s_fpk_key[(u32)(key ^ (key >> 32)) & (FP_KNOWN_KEYS - 1u)];
@@ -1984,6 +1985,31 @@ u32 rsx_fp_texture_mask(const u8* ucode, u32 max_bytes)
                 mask |= 1u << ((w0 & FP_TEX_UNIT_MASK) >> FP_TEX_UNIT_SHIFT);
             if (fp_instruction_has_constant(w1, w2, w3)) off += 16;
         }
+        if (w0 & FP_END) return mask;
+    }
+    return 0xFFFFu;
+}
+
+u32 rsx_fp_texture_rgb_mask(const u8* ucode, u32 max_bytes)
+{
+    if (!ucode) return 0xFFFFu;
+    u32 mask = 0, off = 0;
+    while (off + 16 <= max_bytes) {
+        const u32 w0 = rsx_fp_read_word(ucode + off + 0);
+        const u32 w1 = rsx_fp_read_word(ucode + off + 4);
+        const u32 w2 = rsx_fp_read_word(ucode + off + 8);
+        const u32 w3 = rsx_fp_read_word(ucode + off + 12);
+        off += 16;
+        if (w2 & FP_BRANCH) return 0xFFFFu;
+        const u32 op = (w0 & FP_OPCODE_MASK) >> FP_OPCODE_SHIFT;
+        const u32 unit = 1u << ((w0 & FP_TEX_UNIT_MASK) >> FP_TEX_UNIT_SHIFT);
+        if (op == OP_TEX || op == OP_TXP || op == OP_TXD || op == OP_TXL || op == OP_TXB) {
+            /* the register's x, y or z; or, writing none, flags perhaps (the same mask) */
+            if (w0 & (7u << FP_OUT_MASK_SHIFT)) mask |= unit;
+        } else if (op == 0x32u || op == 0x33u) {
+            mask |= unit;
+        }
+        if (fp_instruction_has_constant(w1, w2, w3)) off += 16;
         if (w0 & FP_END) return mask;
     }
     return 0xFFFFu;

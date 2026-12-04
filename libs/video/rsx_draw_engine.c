@@ -138,6 +138,7 @@ typedef struct {
     u32 handle;
     u32 feedback;           /* the backend's last own-target copy of it, or 0 */
     u64 feedback_pass;      /* g.pass_serial that copy may still be shared in, or 0 */
+    u32 feedback_alpha;     /* g.frames + 1 while that copy's alpha is the target's, or 0 */
     u32 last_use;           /* g.frames when last bound, sampled or presented */
 } eng_surface;
 
@@ -978,6 +979,7 @@ static u32 eng_surface_get(u32 location, u32 offset, u32 want_w, u32 want_h,
     s_targets_gen++;
     s->feedback = 0;        /* the backend's copy was of the old target */
     s->feedback_pass = 0;
+    s->feedback_alpha = 0;
     if (s->handle) g.be->color_target_release(g.be->user, s->handle);
     s->location = location; s->offset = offset;
     s->w = want_w; s->h = want_h; s->fmt = want_fmt;
@@ -1389,13 +1391,8 @@ static void eng_unvtc_3d_slice(u8* dst, const u8* src, u32 blocks, u32 d, u32 z,
  * single lane is one dependent 64-bit multiply per 8 bytes, latency-bound at a
  * few GB/s, and it was 13% of the draw engine's time in Drakengard 3's battle
  * areas. The lanes run in parallel and cover every byte as before. */
-static u64 eng_texture_content_hash(u32 location, u32 offset, u32 span,
-                                    int* readable)
+static u64 eng_bytes_hash(const u8* src, u32 span)
 {
-    /* in tiled main memory, every byte the texture's texels are stored in */
-    if (rsx_tiling_active()) rsx_tiling_footprint(location, offset, span, &offset, &span);
-    const u8* src = span ? eng_guest_ptr(NULL, location, offset, span) : NULL;
-    if (!src) { *readable = 0; return 0; }
     const u64 P = 1099511628211ull;
     u64 h[8];
     for (int k = 0; k < 8; k++) h[k] = 1469598103934665603ull + (u64)k;
@@ -1408,8 +1405,17 @@ static u64 eng_texture_content_hash(u32 location, u32 offset, u32 span,
     u64 hash = 1469598103934665603ull;
     for (int k = 0; k < 8; k++) hash = (hash ^ h[k]) * P;
     for (; i < span; i++) { hash ^= src[i]; hash *= P; }
-    *readable = 1;
     return hash;
+}
+static u64 eng_texture_content_hash(u32 location, u32 offset, u32 span,
+                                    int* readable)
+{
+    /* in tiled main memory, every byte the texture's texels are stored in */
+    if (rsx_tiling_active()) rsx_tiling_footprint(location, offset, span, &offset, &span);
+    const u8* src = span ? eng_guest_ptr(NULL, location, offset, span) : NULL;
+    if (!src) { *readable = 0; return 0; }
+    *readable = 1;
+    return eng_bytes_hash(src, span);
 }
 
 static int eng_staging_reserve(u32 bytes)
@@ -1958,6 +1964,87 @@ static int eng_tex_watch_arm(u32 location, u32 offset, u32 span, u64* stamp)
     return unwatched == 0;
 }
 
+/* A texture of which some pages cannot be protected.
+ *
+ * Its memory rarely starts or ends at a page's edge, and what lies beside it
+ * there -- another texture being streamed in, anything -- is written now and
+ * then: the page stays open for two seconds (vm_watch.h), and the whole
+ * texture was hashed every frame for as long, megabytes for the sake of one
+ * page. The pages that are protected, and were when the content was last
+ * known, have not been written while the stamp is the same; so only those
+ * open then or now are looked at, against what they held then. A stamp that
+ * moved, a page open that was not, or more of them than are kept: the whole
+ * texture, as before. RSX_TEX_PAGES=0: always. */
+#define ENG_TEX_OPEN 16u
+static struct { u32 n; u32 page[ENG_TEX_OPEN]; u64 hash[ENG_TEX_OPEN]; } s_tex_open[ENG_MAX_TEXTURES];   /* by entry */
+static unsigned long long s_tex_parts_total;
+int g_rsx_tex_pages = -1;   /* a host may switch it in a run */
+static int eng_tex_pages_on(void)
+{
+    if (g_rsx_tex_pages < 0) { const char* e = getenv("RSX_TEX_PAGES"); g_rsx_tex_pages = !(e && e[0] == '0'); }
+    return g_rsx_tex_pages && !s_guest_reader;
+}
+/* As eng_tex_watch_arm, and the pages left open. *base: the bytes' address in
+ * the guest's memory, and *len how many, for eng_tex_page_hash. */
+static u64 eng_tex_watch_arm_open(u32 location, u32 offset, u32 span, u32* n_open, u32* open, u32* base, u32* len)
+{
+    *n_open = ~0u;
+    if (rsx_tiling_active()) rsx_tiling_footprint(location, offset, span, &offset, &span);
+    const u32 ea = cellGcmResolveLocated(location == RSX_LOCATION_LOCAL, offset);
+    if (!ea) return 0;
+    *base = ea; *len = span;
+    return vm_watch_arm_open(ea, span, n_open, open, ENG_TEX_OPEN);
+}
+static int eng_tex_page_hash(u32 base, u32 len, u32 page, u64* out)
+{
+    const u64 size = vm_watch_page_size();
+    u64 a = ((u64)base & ~(size - 1u)) + (u64)page * size, b = a + size;
+    const u64 end = (u64)base + len;
+    if (a < base) a = base;
+    if (b > end) b = end;
+    if (a >= b || !vm_base || (ppu_vm_size && b > ppu_vm_size)) return 0;
+    *out = eng_bytes_hash(vm_base + a, (u32)(b - a));
+    return 1;
+}
+/* Whether the entry's content is what it was, from the pages open now and
+ * those open at the last look alone. `same`: the stamp is that look's. Keeps
+ * what is open now for the next. */
+static int eng_tex_parts_same(u32 entry, int same, int was_watched, u32 base, u32 len, u32 n_open, const u32* open)
+{
+    const u32 had = s_tex_open[entry].n;
+    int ok = same && n_open <= ENG_TEX_OPEN && (had || was_watched);
+    for (u32 i = 0; ok && i < had; i++) {
+        u64 h = 0;
+        ok = eng_tex_page_hash(base, len, s_tex_open[entry].page[i], &h) && h == s_tex_open[entry].hash[i];
+    }
+    for (u32 i = 0; ok && i < n_open; i++) {
+        u32 k = 0;
+        while (k < had && s_tex_open[entry].page[k] != open[i]) k++;
+        ok = k < had;
+    }
+    if (ok) {   /* those protected since are looked at no more */
+        u32 n = 0;
+        for (u32 k = 0; k < had; k++)
+            for (u32 i = 0; i < n_open; i++)
+                if (s_tex_open[entry].page[k] == open[i]) {
+                    s_tex_open[entry].page[n] = open[i]; s_tex_open[entry].hash[n] = s_tex_open[entry].hash[k];
+                    n++;
+                    break;
+                }
+        s_tex_open[entry].n = n;
+        return 1;
+    }
+    /* What they hold now, before the whole is hashed: bytes written in
+     * between are then another content at the next look, never missed. */
+    s_tex_open[entry].n = 0;
+    if (n_open && n_open <= ENG_TEX_OPEN) {
+        u32 n = 0;
+        while (n < n_open && eng_tex_page_hash(base, len, open[n], &s_tex_open[entry].hash[n])) { s_tex_open[entry].page[n] = open[n]; n++; }
+        if (n == n_open) s_tex_open[entry].n = n;
+    }
+    return 0;
+}
+
 /* The cache entry the last eng_texture_slot answered from, or ENG_INVALID;
  * and a count of the entries that were given another texture. */
 static u32 s_tex_entry = ENG_INVALID;
@@ -2029,8 +2116,20 @@ static u32 eng_texture_slot(u32 location, u32 offset, u32 fmt, u32 w, u32 h,
                 /* Armed before the hash, so a write during or after it
                  * changes next frame's stamp. */
                 u64 st = 0;
-                const int watched = eng_tex_watch_arm(location, offset, span, &st);
-                if (watched && e->watched && st == e->watch_stamp) need_hash = 0;
+                int watched;
+                if (eng_tex_pages_on()) {
+                    u32 n_open = ~0u, open[ENG_TEX_OPEN], base = 0, len = 0;
+                    st = eng_tex_watch_arm_open(location, offset, span, &n_open, open, &base, &len);
+                    watched = n_open == 0;
+                    const u32 entry = (u32)(e - g.textures);
+                    const int same = st == e->watch_stamp;
+                    if (watched && e->watched && same) need_hash = 0;
+                    else if (eng_tex_parts_same(entry, same, (int)e->watched, base, len, n_open, open)) { need_hash = 0; s_tex_parts_total++; }
+                } else {
+                    watched = eng_tex_watch_arm(location, offset, span, &st);
+                    if (watched && e->watched && st == e->watch_stamp) need_hash = 0;
+                    s_tex_open[e - g.textures].n = 0;
+                }
                 e->watch_stamp = st; e->watched = (u32)watched;
                 if (!need_hash) { s_fstat.tex_skipped++; s_tex_skips_total++; }
                 /* RSX_TEX_WATCH_CHECK=1: hash anyway, and report a texture
@@ -2077,6 +2176,7 @@ static u32 eng_texture_slot(u32 location, u32 offset, u32 fmt, u32 w, u32 h,
                     e->standin = s_upload_standin;
                 }
             }
+            if (need_hash && (!readable || e->content_hash != hash)) s_tex_open[e - g.textures].n = 0;   /* not taken in: the whole again */
         }
         e->last_use_serial = ++g.texture_use_serial;
         s_tex_entry = (u32)(e - g.textures);
@@ -2114,6 +2214,7 @@ static u32 eng_texture_slot(u32 location, u32 offset, u32 fmt, u32 w, u32 h,
     if (e.handle && evicted) g.be->texture_release(g.be->user, evicted);
     if (e.handle || !evicted) {
         g.textures[index] = e;
+        s_tex_open[index].n = 0;
         s_tex_gen++;
         if (evicted) eng_tex_index_rebuild(); else eng_tex_index_add(index);
     }
@@ -4863,7 +4964,7 @@ static const char* s_dump_tag = "";        /* file-name suffix for the dumps abo
  * (NV4097 0x1FD8) the title sent, and how many of those copies came with no
  * invalidation since the previous copy of the same target. */
 static int s_snap_stats = -1;
-static unsigned long s_snap_n, s_snap_noinval, s_inval_n[4], s_snap_unused;
+static unsigned long s_snap_n, s_snap_noinval, s_inval_n[4], s_snap_unused, s_snap_alpha_n;
 static u32 s_snap_last_surface = ~0u; static unsigned long s_inval_at_last_snap = ~0ul, s_inval_total;
 static void snap_stats_frame(void)
 {
@@ -4871,9 +4972,9 @@ static void snap_stats_frame(void)
     if (g.frames - last < 300) return;
     last = g.frames;
     fprintf(stderr, "[snap-stats] 300 frames: %lu own-target copies (%lu with no texture-cache invalidation since the last), "
-            "%lu own-target units the program does not sample (no copy); invalidations arg1 %lu arg2 %lu arg3 %lu other %lu\n",
-            s_snap_n, s_snap_noinval, s_snap_unused, s_inval_n[1], s_inval_n[2], s_inval_n[3], s_inval_n[0]);
-    s_snap_n = s_snap_noinval = s_snap_unused = 0; s_inval_n[0] = s_inval_n[1] = s_inval_n[2] = s_inval_n[3] = 0;
+            "%lu own-target units the program does not sample (no copy), %lu it reads only the alpha of (an earlier copy); invalidations arg1 %lu arg2 %lu arg3 %lu other %lu\n",
+            s_snap_n, s_snap_noinval, s_snap_unused, s_snap_alpha_n, s_inval_n[1], s_inval_n[2], s_inval_n[3], s_inval_n[0]);
+    s_snap_n = s_snap_noinval = s_snap_unused = s_snap_alpha_n = 0; s_inval_n[0] = s_inval_n[1] = s_inval_n[2] = s_inval_n[3] = 0;
 }
 
 /* PS3RECOMP_ENG_FEEDBACK_PER_PASS=1 (off by default): own-target samples in
@@ -4927,6 +5028,63 @@ static int eng_feedback_shared(const eng_surface* s)
 {
     return eng_feedback_per_pass() && s->feedback && s->feedback_pass &&
            s->feedback_pass == g.pass_serial;
+}
+
+/* An own-target copy that only its alpha is read from.
+ *
+ * Unreal Engine 3 keeps the scene's depth in the alpha of its half-float
+ * colour target, and its soft particles read that to fade where they meet the
+ * scene: a draw that samples the target it writes, as above -- but the fetch
+ * writes a register's w and nothing else, and the particle itself blends its
+ * colour and leaves the alpha alone (zero times its own, one times the
+ * target's). So the copy the particle before it took still has the right
+ * alpha, however many have been drawn over the colour since, and is bound
+ * again instead of being refilled: in an explosion or a burst of sparks that
+ * is a hundred copies a frame, each two waits for an idle pipe.
+ *
+ * The copy is good (feedback_alpha) from when it is taken until something may
+ * have written the target's alpha -- a draw that does not leave it alone, a
+ * clear, the target made again -- or the frame ends. RSX_SNAP_ALPHA=0: every
+ * such draw takes its own. */
+int g_rsx_snap_alpha = -1;
+static int eng_feedback_alpha_on(void)
+{
+    if (g_rsx_snap_alpha < 0) { const char* e = getenv("RSX_SNAP_ALPHA"); g_rsx_snap_alpha = !(e && e[0] == '0'); }
+    return g_rsx_snap_alpha;
+}
+/* A program RSX_FP_OVERRIDE_DIR has a file for may read what the title's own
+ * does not. */
+static int eng_fp_has_override(const rsx_fp_program* p, const u8* uc)
+{
+    static u8 known[8192 + 1];   /* by rsx_fp_program.id: 1 no, 2 yes */
+    if (p->id >= sizeof known) return 1;
+    if (!known[p->id]) {
+        const char* dir = getenv("RSX_FP_OVERRIDE_DIR");
+        known[p->id] = 1;
+        if (dir && *dir) {
+            char path[1100];
+            snprintf(path, sizeof path, "%s/%016llx.hlsl", dir, (unsigned long long)eng_fp_struct_id(uc, p->size));
+            FILE* f = fopen(path, "rb");
+            if (f) { fclose(f); known[p->id] = 2; }
+        }
+    }
+    return known[p->id] == 2;
+}
+/* Whether the draw takes nothing but the target's alpha from unit u. */
+static int eng_reads_alpha_only(u32 u, const rsx_dsp_texture* t, const eng_surface* s)
+{
+    if (!eng_feedback_alpha_on() || eng_slow() || s->fmt != RSX_BE_FMT_R16G16B16A16F) return 0;
+    const rsx_fp_program* p = s_draw_open && s_progs.valid ? s_progs.known : NULL;
+    if (!p || ((p->rgb >> u) & 1u) || !s_progs.fp || eng_fp_has_override(p, s_progs.fp)) return 0;
+    u8 sel[4];               /* A, R, G, B: where each comes from */
+    rsx_texture_component_remap(t->remap & 0xFFFFu, t->format & 0x9Fu, sel);
+    return sel[0] == 3u || sel[0] == RSX_REMAP_ZERO || sel[0] == RSX_REMAP_ONE;
+}
+/* Whether a draw in this state leaves its first target's alpha as it was. */
+static int eng_keeps_alpha(const rsx_be_render_state* rs)
+{
+    if (!((rs->color_mask >> 24) & 0xFFu)) return 1;
+    return rs->rt_fp16 && rs->blend_enable && rs->sf_a == 0u && rs->df_a == 1u && rs->eq_a == 0x8006u;
 }
 
 /* Whether a surface or a zeta may be at this address: a bit a hash of the
@@ -5031,6 +5189,13 @@ static u32 sink_bind_textures(const u32* target_slots, u32 n_targets,
                 /* The copy an earlier draw of this pass took, when shared
                  * (eng_feedback_shared); else a new one, counted. */
                 u32 snap = eng_feedback_shared(&g.surfaces[i]) ? g.surfaces[i].feedback : 0;
+                /* ... or an earlier one whose alpha is still the target's,
+                 * when that is all this draw reads (eng_reads_alpha_only). */
+                if (!snap && g.surfaces[i].feedback && g.surfaces[i].feedback_alpha == g.frames + 1u &&
+                    eng_reads_alpha_only(u, &t, &g.surfaces[i])) {
+                    snap = g.surfaces[i].feedback;
+                    s_snap_alpha_n++;
+                }
                 if (!snap) {
                     if (s_snap_stats) {
                         s_snap_n++;
@@ -5042,6 +5207,7 @@ static u32 sink_bind_textures(const u32* target_slots, u32 n_targets,
                         ? g.be->color_snapshot(g.be->user, g.surfaces[i].handle) : 0;
                     g.surfaces[i].feedback = snap;
                     g.surfaces[i].feedback_pass = snap ? g.pass_serial : 0;
+                    g.surfaces[i].feedback_alpha = snap ? g.frames + 1u : 0;
                 }
                 if (snap) {
                     const u32 view = g.be->surface_view
@@ -5880,6 +6046,8 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
 
     const u32 uploaded = indexed ? dc.n_verts : n_draw;
     if (g.q_cur && g.be->query_set) { g.be->query_set(g.be->user, g.q_cur); g.q_draws++; }
+    for (u32 i = 0; i < n_targets; i++)
+        if (g.surfaces[targets[i]].feedback_alpha && (i || !eng_keeps_alpha(rs))) g.surfaces[targets[i]].feedback_alpha = 0;
     if (vce && vce->buf)
         g.be->draw_buffer(g.be->user, topology, vce->buf, 0, uploaded,
                           layout.stride, vce->ib_off, indexed ? n_draw : 0);
@@ -6028,6 +6196,7 @@ static void sink_clear(void* user, const rsx_dispatch* r, u32 mask)
             else
                 g.be->clear_color(g.be->user, s->handle, rgba);
             g.surfaces[targets[i]].feedback_pass = 0;   /* its content was replaced */
+            g.surfaces[targets[i]].feedback_alpha = 0;
         }
     }
     if (mask & (RSX_CLEAR_DEPTH | RSX_CLEAR_STENCIL)) {

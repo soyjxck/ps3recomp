@@ -18,6 +18,7 @@
 #include "ps3emu/vm_watch.h"
 #include "rsx_primitives.h"   /* RSX_PRIMITIVE_* */
 #include "rsx_test_programs.h"
+#include "rsx_fp_decompiler.h"
 #include "rsx_tiling.c"        /* the engine looks the bound tiles up there */
 
 #include <stdio.h>
@@ -81,8 +82,22 @@ int  rsx_capture_wants_mean(u32 frame) { (void)frame; return 0; }
 void rsx_capture_present(u32 frame, double mean, const u32* regs, u32 nregs, const u32* vp, u32 nvp,
                          const u32* constants, u32 nconst_words, const u32* dispbuf, u32 ndispbuf)
 { (void)frame; (void)mean; (void)regs; (void)nregs; (void)vp; (void)nvp; (void)constants; (void)nconst_words; (void)dispbuf; (void)ndispbuf; }
-int      vm_watch_available(void) { return 0; }
-uint64_t vm_watch_arm(uint32_t ea, uint32_t len, uint32_t* unwatched) { (void)ea; if (unwatched) *unwatched = len; return 0; }
+/* A write-watch the test sets: whether there is one, its stamp and the pages
+ * it has left open (test_texture_pages). */
+static int g_watch_on;
+static uint64_t g_watch_stamp;
+static uint32_t g_watch_open[32], g_watch_n;
+int      vm_watch_available(void) { return g_watch_on; }
+uint64_t vm_watch_arm(uint32_t ea, uint32_t len, uint32_t* unwatched)
+{ (void)ea; if (unwatched) *unwatched = g_watch_on ? g_watch_n : len; return g_watch_stamp; }
+uint64_t vm_watch_arm_open(uint32_t ea, uint32_t len, uint32_t* unwatched, uint32_t* open, uint32_t cap)
+{
+    (void)ea; (void)len;
+    for (uint32_t i = 0; i < g_watch_n && i < cap; i++) open[i] = g_watch_open[i];
+    *unwatched = g_watch_n;
+    return g_watch_stamp;
+}
+uint32_t vm_watch_page_size(void) { return 4096u; }
 void     vm_watch_stats(uint64_t* faults, uint64_t* pages_protected) { if (faults) *faults = 0; if (pages_protected) *pages_protected = 0; }
 
 /* ---- the stub backend ---------------------------------------------------- */
@@ -2110,6 +2125,197 @@ static void test_feedback_per_pass(void)
     engine_down();
 }
 
+/* ---- an own-target copy read for its alpha alone --------------------------- */
+
+/* A draw whose program fetches its own target into a register's w, over draws
+ * that leave the target's alpha alone, is given the copy there already is. */
+static int g_fa_copies;
+static u32 g_fa_kept[8];
+static u32 fa_snapshot(void* u, u32 surface)
+{
+    (void)u; g_fa_copies++;
+    if (surface >= 8) return stub_handle();
+    if (!g_fa_kept[surface]) g_fa_kept[surface] = stub_handle();   /* one a target, as the backends keep it */
+    return g_fa_kept[surface];
+}
+/* TEX r<reg>.<mask>, TC0, unit 0; MOV r0, COL0; END */
+static u32 fa_program(u32 at, u32 mask)
+{
+    u32 fp = at;
+    fp += (u32)(-(uintptr_t)(vm_base + fp) & 63u);
+    rsx_test_fp_instr(vm_base + fp, RSX_TEST_FP_OPC(RSX_TEST_FP_OP_TEX) | (mask << 9) | RSX_TEST_FP_OUTREG(2) |
+                      RSX_TEST_FP_INSRC_TC0 | RSX_TEST_FP_TEXU(0), RSX_TEST_FP_SRC_INPUT | RSX_TEST_FP_SWZ_IDENT);
+    rsx_test_fp_instr(vm_base + fp + 16, RSX_TEST_FP_OPC(RSX_TEST_FP_OP_MOV) | RSX_TEST_FP_MASK_XYZW |
+                      RSX_TEST_FP_INSRC_COL0 | RSX_TEST_FP_END, RSX_TEST_FP_SRC_INPUT | RSX_TEST_FP_SWZ_IDENT);
+    return fp;
+}
+static void fa_draw(u32 fp) { m(0x08E4, fp | 2u); draw_triangle(); }
+
+static void test_feedback_alpha(void)
+{
+    const char* e = getenv("PS3RECOMP_ENG_FEEDBACK_PER_PASS");
+    if (e && *e && atoi(e) != 0) return;      /* that shares them all */
+    printf("-- own-target copies read for their alpha alone\n");
+    static rsx_draw_backend be;
+    be = g_stub_backend;
+    be.color_snapshot = fa_snapshot;
+    engine_up_with(&be);
+    memset(g_fa_kept, 0, sizeof g_fa_kept);
+    g_fa_copies = 0;
+    const u32 w_only = fa_program(0x00048000u, 8u), rgba = fa_program(0x00049000u, 15u),
+              xw = fa_program(0x0004A000u, 9u);
+    u32 mask = rsx_fp_texture_rgb_mask(vm_base + w_only, 4096);
+    CHECK(mask == 0, "a fetch into w reads nothing else of its unit (0x%X)", mask);
+    mask = rsx_fp_texture_rgb_mask(vm_base + xw, 4096);
+    CHECK(mask == 1, "one into x and w does (0x%X)", mask);
+    patched_vp(1, 0);
+    m(0x1D60, 0x40u);
+    m(M_SURFACE_FORMAT, 0x14Bu);              /* half-float colour */
+    m(M_COLOR_A_PITCH, 2048);
+    m(0x0310, 1);                             /* blend: colour added, */
+    m(0x0314, 0x00000001u);                   /* alpha zero times its own ... */
+    m(0x0318, 0x00010001u);                   /* ... and one times the target's */
+    m(0x0320, 0x80068006u);
+    bind_texture_unit(RSX_LOCATION_LOCAL, 0x40000u);
+    m(M_TEX_UNIT + 0x18, (256u << 16) | 256u);
+    m(0x1840, 2048);
+
+    fa_draw(w_only); fa_draw(w_only); fa_draw(w_only);
+    CHECK(stub.n_draw == 3 && g_fa_copies == 1, "alpha-keeping draws that read the alpha share a copy (%d)", g_fa_copies);
+    CHECK(stub.bound_tex[0] && stub.alive[stub.bound_tex[0]], "and it is bound");
+    fa_draw(rgba);
+    CHECK(g_fa_copies == 2, "one that reads the colour takes its own (%d)", g_fa_copies);
+    fa_draw(xw);
+    CHECK(g_fa_copies == 3, "so does one that reads a part of it (%d)", g_fa_copies);
+    fa_draw(w_only);
+    CHECK(g_fa_copies == 3, "and that one serves the next reader of the alpha (%d)", g_fa_copies);
+
+    m(0x0318, 0x00000001u);                   /* a draw that writes alpha: zero */
+    fa_draw(w_only);
+    CHECK(g_fa_copies == 3, "the copy is taken before its draw (%d)", g_fa_copies);
+    m(0x0318, 0x00010001u);
+    fa_draw(w_only);
+    CHECK(g_fa_copies == 4, "after a draw that blends the alpha away there is a new one (%d)", g_fa_copies);
+    m(0x0310, 0);                             /* not blended: it writes alpha */
+    fa_draw(w_only); fa_draw(w_only);
+    CHECK(g_fa_copies == 5, "after every draw that is not blended too (%d)", g_fa_copies);
+    m(M_COLOR_MASK, 0x00010101u);             /* ... unless alpha is masked */
+    fa_draw(w_only); fa_draw(w_only); fa_draw(w_only);
+    CHECK(g_fa_copies == 6, "but not where alpha is masked (%d)", g_fa_copies);
+    m(M_COLOR_MASK, 0x01010101u);
+    m(0x0310, 1);
+
+    fa_draw(w_only);
+    const int before = g_fa_copies;
+    m(M_CLEAR_BUFFERS, 0xF0u);
+    fa_draw(w_only);
+    CHECK(g_fa_copies == before + 1, "a clear of the target makes a new one (%d)", g_fa_copies);
+    m(M_CLEAR_BUFFERS, 0x01u);
+    fa_draw(w_only);
+    CHECK(g_fa_copies == before + 1, "a clear of the depth does not (%d)", g_fa_copies);
+    rsx_draw_engine_present();
+    fa_draw(w_only);
+    CHECK(g_fa_copies == before + 2, "a presented frame does (%d)", g_fa_copies);
+    m(M_TEX_UNIT + 0x10, 0xAA1Bu);            /* the crossbar: w from blue */
+    fa_draw(w_only);
+    CHECK(g_fa_copies == before + 3, "w taken from another channel is not the alpha (%d)", g_fa_copies);
+    m(M_TEX_UNIT + 0x10, 0xAAE4u);
+
+    /* the program rewritten where it lies reads the colour now */
+    fa_draw(w_only);
+    const int then = g_fa_copies;
+    fa_program(w_only, 15u);
+    fa_draw(w_only);
+    CHECK(g_fa_copies == then + 1, "a program patched to read the colour is not taken for the old one (%d)", g_fa_copies);
+
+    /* A8R8G8B8: every such draw takes its own */
+    fa_program(w_only, 8u);
+    m(M_SURFACE_FORMAT, 0x148u);
+    m(M_COLOR_A_PITCH, 1024);
+    m(0x1840, 1024);
+    const int eight = g_fa_copies;
+    fa_draw(w_only); fa_draw(w_only);
+    CHECK(g_fa_copies == eight + 2, "eight bits a channel: each its own (%d)", g_fa_copies);
+    m(0x08E4, 0);
+    engine_down();
+}
+
+/* ---- a texture some of whose pages are open -------------------------------- */
+
+/* Such a texture is known unchanged from its open pages alone while the rest
+ * are protected and the watch's stamp stays (eng_tex_parts_same). A byte
+ * changed behind the watch's back, in a protected page, says which of the two
+ * looks was taken: the whole texture's finds it. */
+extern int g_eng_tex_watch;
+static void tp_watch(u64 stamp, u32 n, u32 a, u32 b)
+{ g_watch_stamp = stamp; g_watch_n = n; g_watch_open[0] = a; g_watch_open[1] = b; }
+static int tp_frame(void)   /* a frame that draws with it: how often it was uploaded */
+{
+    const int before = stub.n_texture_create;
+    rsx_draw_engine_present();
+    draw_triangle();
+    return stub.n_texture_create - before;
+}
+static void test_texture_pages(void)
+{
+    printf("-- a texture some of whose pages are open\n");
+    engine_up();
+    g_watch_on = 1;
+    g_eng_tex_watch = -1;
+    const u32 tex = 0x00060000u;              /* 5 pages of 4 KiB, and 64 bytes into the first */
+    u8* const at = vm_base + tex + 64u;
+    memset(vm_base + tex, 0x11, 6u * 4096u);
+    bind_texture_unit(RSX_LOCATION_MAIN, tex + 64u);
+    m(M_TEX_UNIT + 0x18, (64u << 16) | 64u);  /* 64x64, 256 bytes a row: 16 KiB */
+    m(0x1840, 256u);
+    tp_watch(1, 1, 0, 0);
+    draw_triangle();
+    const int first = stub.n_texture_create;
+    CHECK(first == 1, "the texture is uploaded (%d)", first);
+    CHECK(tp_frame() == 0, "unchanged: the whole is looked at, and the open page kept");
+    at[8192] ^= 1;                            /* a protected page, unseen by the watch */
+    CHECK(tp_frame() == 0, "then the open page alone is looked at");
+    at[8192] ^= 1;
+    at[10] ^= 1;                              /* the open page */
+    CHECK(tp_frame() == 1, "a byte changed in the open page is seen");
+    CHECK(tp_frame() == 0, "and taken in once");
+    vm_base[tex + 10u] ^= 1;                  /* that page, before the texture's first byte */
+    at[8192] ^= 1;
+    CHECK(tp_frame() == 0, "a neighbour's byte in the open page is not the texture's");
+    tp_watch(2, 1, 0, 0);                     /* a page was written: the stamp moves */
+    CHECK(tp_frame() == 1, "a moved stamp: the whole is looked at");
+    tp_watch(2, 2, 0, 3);                     /* a page open that was not, the stamp the same */
+    at[8192] ^= 1;
+    CHECK(tp_frame() == 1, "a page open that was not: the whole is looked at");
+    CHECK(tp_frame() == 0, "(both kept)");
+    at[12288] ^= 1;                           /* page 3, open */
+    tp_watch(2, 1, 0, 0);                     /* ... and protected again before the next look */
+    CHECK(tp_frame() == 1, "a byte written before its page was protected again is seen");
+    at[4096] ^= 1;
+    tp_watch(2, 0, 0, 0);
+    CHECK(tp_frame() == 0, "all protected: the page open before is looked at");
+    CHECK(tp_frame() == 0, "and nothing after that");
+    at[4096] ^= 1;
+    tp_watch(3, 1, 4, 0);
+    at[16383] ^= 1;                           /* the last page, which the texture ends in */
+    CHECK(tp_frame() == 1, "written and left open: seen");
+    CHECK(tp_frame() == 0, "once");
+    at[16383] ^= 1;
+    CHECK(tp_frame() == 1, "and again");
+    vm_base[tex + 64u + 16384u] ^= 1;         /* past its last byte */
+    CHECK(tp_frame() == 0, "what lies behind it is not the texture's");
+    tp_watch(3, 20, 0, 1);                    /* more open than are kept */
+    for (u32 i = 0; i < 20; i++) g_watch_open[i] = i;
+    at[6000] ^= 1;
+    CHECK(tp_frame() == 1, "too many open: the whole is looked at");
+    at[6000] ^= 1;
+    CHECK(tp_frame() == 1, "each time");
+    g_watch_on = 0;
+    g_watch_n = 0;
+    g_eng_tex_watch = -1;
+    engine_down();
+}
+
 /* Runs `body` with stderr captured into `out` (NUL-terminated, truncated). */
 static void capture_stderr(void (*body)(void), char* out, size_t cap)
 {
@@ -2210,6 +2416,8 @@ int main(int argc, char** argv)
     test_full_tables_evict_the_oldest();
     test_clear_rect();
     test_feedback_per_pass();
+    test_feedback_alpha();
+    test_texture_pages();
     test_target_churn();
 
     free(vm_base);

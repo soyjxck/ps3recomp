@@ -89,6 +89,23 @@ uint64_t vm_watch_arm(uint32_t ea, uint32_t len, uint32_t* unwatched)
     return stamp;
 }
 
+/* (A page written between the two loops is listed, and has moved the next
+ * stamp.) */
+uint64_t vm_watch_arm_open(uint32_t ea, uint32_t len, uint32_t* unwatched, uint32_t* open, uint32_t cap)
+{
+    const uint64_t stamp = vm_watch_arm(ea, len, unwatched);
+    if (!s_on || !len) return stamp;
+    const uint32_t p0 = ea >> WP_SHIFT;
+    const uint32_t p1 = (uint32_t)(((uint64_t)ea + len - 1) >> WP_SHIFT);
+    uint32_t n = 0;
+    for (uint32_t p = p0; p <= p1; p++)
+        if (!s_prot[p]) { if (n < cap) open[n] = p - p0; n++; }
+    if (unwatched) *unwatched = n;
+    return stamp;
+}
+
+uint32_t vm_watch_page_size(void) { return 1u << WP_SHIFT; }
+
 void vm_watch_touch(uint32_t ea, uint32_t len)
 {
     if (!s_on || !len) return;
@@ -262,6 +279,21 @@ uint64_t vm_watch_arm(uint32_t ea, uint32_t len, uint32_t* unwatched)
     if (unwatched) *unwatched = un;
     return stamp;
 }
+
+uint64_t vm_watch_arm_open(uint32_t ea, uint32_t len, uint32_t* unwatched, uint32_t* open, uint32_t cap)
+{
+    const uint64_t stamp = vm_watch_arm(ea, len, unwatched);
+    if (!s_on || !len) return stamp;
+    const uint32_t p0 = ea >> s_shift;
+    const uint32_t p1 = (uint32_t)(((uint64_t)ea + len - 1) >> s_shift);
+    uint32_t n = 0;
+    for (uint32_t p = p0; p <= p1; p++)
+        if (!s_prot[p]) { if (n < cap) open[n] = p - p0; n++; }
+    if (unwatched) *unwatched = n;
+    return stamp;
+}
+
+uint32_t vm_watch_page_size(void) { return s_shift ? 1u << s_shift : 4096u; }
 
 static void wp_open(uint32_t p, uint32_t now)
 {

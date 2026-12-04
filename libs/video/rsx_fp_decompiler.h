@@ -180,6 +180,7 @@ typedef struct rsx_fp_program {
     u64 key;              /* rsx_fp_scan's                                    */
     u32 size, count;      /* rsx_fp_program_size's; its inline constants      */
     u32 tex;              /* rsx_fp_scan's mask, ~0u for one with a branch    */
+    u32 rgb;              /* rsx_fp_texture_rgb_mask                          */
     u32 id;               /* 1, 2, 3... in the order first seen               */
     struct rsx_fp_program* next;
     const u64* want;      /* size / 8 words: the instructions, 0 in a constant */
@@ -264,4 +265,8 @@ u32 rsx_fp_code_hash(const u8* ucode, u32 max_bytes);
 /* The texture units a program samples (TEX, TXP, TXD, TXL, TXB, TEXBEM,
  * TXPBEM), as a bit mask; 0xFFFF if the program does not parse. */
 u32 rsx_fp_texture_mask(const u8* ucode, u32 max_bytes);
+/* The units of which it may use more than the sample's fourth component: a
+ * fetch that writes only a register's w can have taken nothing else from the
+ * texture. Every unit for a program with a branch or one that does not parse. */
+u32 rsx_fp_texture_rgb_mask(const u8* ucode, u32 max_bytes);
 #endif /* PS3RECOMP_RSX_FP_DECOMPILER_H */

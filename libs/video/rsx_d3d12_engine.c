@@ -127,6 +127,7 @@ typedef struct {
     D3D12_RESOURCE_STATES ms_state;
     int ms_dirty, ms_stale;
     int ms_znewer;              /* a depth twin has passes `res` lacks */
+    u32 zc_flags; float zc_depth; u8 zc_stencil;   /* a clear `res` has not had yet (eng_ms_clear_due) */
     u32 ms_x0, ms_y0, ms_x1, ms_y1;
     /* A display buffer while the scene is drawn smaller than the frame (see
      * "two sizes" below): `out` is the frame at its full size, `res` the
@@ -423,7 +424,7 @@ static ID3D12QueryHeap* s_qheap; static ID3D12Resource* s_qread; static u32 s_q_
  * in the queue before the GPU started it -- is a synchronous wait GPU work,
  * or latency? */
 static ID3D12QueryHeap* s_tsheap; static ID3D12Resource* s_tsread; static u64 s_ts_freq;
-static struct { u64 fence; int kind; LARGE_INTEGER cpu_exec; } s_ts_slot[ENG_FRAMES];
+static struct { u64 fence; int kind; LARGE_INTEGER cpu_exec; u32 tr; } s_ts_slot[ENG_FRAMES];
 static int s_submit_kind;   /* 0 present / other, 1 waited on */
 static u64 s_gt_draws, s_gt_bar_calls, s_gt_bars, s_gt_pso, s_gt_queries, s_gt_copies;
 
@@ -977,9 +978,11 @@ static void sync_stats_add(int line, double ms)
 
 extern double g_rsx_frame_gpu_wait_ms;   /* rsx_draw_engine.c: blocking GPU waits since the last present */
 static volatile u64 s_fence_exec;        /* the last batch executed (see fence_signal) */
+static int tr_on(void); static double tr_now(void); static void tr_wait(u64 v, int line, double t0);
 static void fence_wait_at(u64 v, int line)
 {
     if (!v || CALL0(s_fence, GetCompletedValue) >= v) return;
+    const double tr0 = tr_on() ? tr_now() : 0.0;
     if (s_sync_stats < 0) s_sync_stats = getenv("RSX_SYNC_STATS") ? 1 : 0;
     static int hl = -1;
     if (hl < 0) hl = getenv("RSX_HITCH_LOG") ? 1 : 0;
@@ -990,6 +993,7 @@ static void fence_wait_at(u64 v, int line)
     CALL(s_fence, SetEventOnCompletion, v, ev);
     for (int tries = 0; tries < 5; tries++) {
         if (WaitForSingleObject(ev, 2000) != WAIT_TIMEOUT) {
+            if (tr0 != 0.0 && !enc) tr_wait(v, line, tr0);
             if (s_sync_stats || hl) {
                 QueryPerformanceCounter(&q1);
                 const double ms = (double)(q1.QuadPart - q0.QuadPart) * 1000.0 / (double)qf.QuadPart;
@@ -1022,6 +1026,74 @@ static u64 fence_signal(void)
     const u64 v = s_fence_exec + ++s_fence_sub;
     CALL(s_queue, Signal, s_fence, v);
     return v;
+}
+
+/* RSX_SUBMIT_TRACE=<ms>: every frame that took longer is printed, submit by
+ * submit, in milliseconds from the frame's start: when its records began, when
+ * its list was begun, executed, and the GPU ran it, and each wait of the
+ * walker's with what it waited for. 0: every frame. Every 5 s the means. */
+static double s_tr_ms = -2.0;                 /* -2 not read, -1 off */
+typedef struct { u32 seq, frame, recs, queries, draws; int wait; double rec, enc, exec, done, gpu0, gpu1; } EngTrSub;
+typedef struct { u32 frame; int line; u64 fence; double t0, t1; } EngTrWait;
+static EngTrSub s_trs[256]; static EngTrWait s_trw[256]; static u32 s_trw_n;
+static double s_trf[16]; static u32 s_tr_frame;
+static double s_tr_first;                     /* the batch's first record */
+static double tr_now(void)
+{
+    static double k; LARGE_INTEGER q;
+    if (k == 0.0) { QueryPerformanceFrequency(&q); k = 1000.0 / (double)q.QuadPart; }
+    QueryPerformanceCounter(&q);
+    return (double)q.QuadPart * k;
+}
+static int tr_on(void)
+{
+    if (s_tr_ms == -2.0) { const char* e = getenv("RSX_SUBMIT_TRACE"); s_tr_ms = e && *e ? atof(e) : -1.0; }
+    return s_tr_ms >= 0.0;
+}
+static void tr_wait(u64 v, int line, double t0)
+{
+    EngTrWait* w = &s_trw[s_trw_n++ % 256];
+    w->frame = s_tr_frame; w->line = line; w->fence = v; w->t0 = t0; w->t1 = tr_now();
+}
+/* The frame three presents ago, whose GPU times are all in by now. */
+static void tr_present(void)
+{
+    static double last; static u32 nf; static double sum_ms, sum_gpu, sum_wait, sum_idle, sum_queue, sum_wake; static u32 sum_sub, sum_draws;
+    const double now = tr_now();
+    s_trf[s_tr_frame++ % 16] = now;
+    if (s_tr_frame < 8) { last = now; return; }
+    const u32 f = s_tr_frame - 4;             /* presents counted here: the frame that ended at s_trf[f] */
+    const double a = s_trf[(f - 1) % 16], b = s_trf[f % 16], took = b - a;
+    const int show = took > s_tr_ms;
+    EngTrSub* sub[64]; u32 n = 0;
+    for (u32 i = 0; i < 256; i++) if (s_trs[i].seq && s_trs[i].frame == f && n < 64) sub[n++] = &s_trs[i];
+    for (u32 i = 1; i < n; i++) for (u32 j = i; j > 0 && sub[j]->seq < sub[j - 1]->seq; j--) { EngTrSub* t = sub[j]; sub[j] = sub[j - 1]; sub[j - 1] = t; }
+    double gpu = 0, idle = 0, prev = 0, wait = 0; u32 draws = 0;
+    for (u32 i = 0; i < n; i++) {
+        if (sub[i]->gpu1 > sub[i]->gpu0) { gpu += sub[i]->gpu1 - sub[i]->gpu0; if (i && prev && sub[i]->gpu0 > prev) idle += sub[i]->gpu0 - prev; prev = sub[i]->gpu1; }
+        draws += sub[i]->draws;
+    }
+    if (show) fprintf(stderr, "[trace] frame %u: %.1f ms, %u submits, %u draws, GPU %.1f ms (between its lists idle %.1f)\n", f, took, n, draws, gpu, idle);
+    for (u32 i = 0; show && i < n; i++)
+        fprintf(stderr, "[trace]   #%u %4u recs %4u draws %3u q%s: records %6.2f, list %6.2f, exec %6.2f (done %6.2f), GPU %6.2f..%6.2f (%.2f)\n",
+                sub[i]->seq, sub[i]->recs, sub[i]->draws, sub[i]->queries, sub[i]->wait ? " W" : "  ", sub[i]->rec - a, sub[i]->enc - a, sub[i]->exec - a,
+                sub[i]->done - a, sub[i]->gpu0 - a, sub[i]->gpu1 - a, sub[i]->gpu1 - sub[i]->gpu0);
+    for (u32 i = 0; i < 256; i++) {
+        const EngTrWait* w = &s_trw[i];
+        if (w->frame != f || w->t1 <= w->t0) continue;
+        wait += w->t1 - w->t0;
+        for (u32 k = 0; k < n; k++) if (sub[k]->wait && sub[k]->exec <= w->t0 + 0.01 && w->t0 - sub[k]->exec < 1.0) {
+            if (sub[k]->gpu0 > w->t0) sum_queue += sub[k]->gpu0 - w->t0;
+            if (w->t1 > sub[k]->gpu1) sum_wake += w->t1 - sub[k]->gpu1;
+        }
+        if (show) fprintf(stderr, "[trace]   wait %6.2f..%6.2f (%.2f) at line %d for fence %llu\n", w->t0 - a, w->t1 - a, w->t1 - w->t0, w->line, (unsigned long long)(w->fence >> 20));
+    }
+    nf++; sum_ms += took; sum_gpu += gpu; sum_wait += wait; sum_idle += idle; sum_sub += n; sum_draws += draws;
+    if (now - last >= 5000.0) {
+        fprintf(stderr, "[trace] mean of %u frames: %.2f ms, %.1f submits, %.0f draws, GPU %.2f ms, idle between a frame's lists %.2f, walker waits %.2f (the query list not yet started %.2f, woken after its end %.2f)\n",
+                nf, sum_ms / nf, (double)sum_sub / nf, (double)sum_draws / nf, sum_gpu / nf, sum_idle / nf, sum_wait / nf, sum_queue / nf, sum_wake / nf);
+        last = now; nf = 0; sum_ms = sum_gpu = sum_wait = sum_idle = sum_queue = sum_wake = 0; sum_sub = sum_draws = 0;
+    }
 }
 
 /* ---- object table ---------------------------------------------------------- */
@@ -2500,13 +2572,13 @@ static int eng_init_device(u32 width, u32 height)
         if (s_qheap) s_qread = make_buffer(D3D12_HEAP_TYPE_READBACK, (u64)ENG_FRAMES * ENG_QUERIES_PER_SLOT * 8u, D3D12_RESOURCE_STATE_COPY_DEST);
         if (!s_qread) { RELEASE(s_qheap); }
     }
-    if (getenv("RSX_GPU_TIME")) {
+    if (getenv("RSX_GPU_TIME") || tr_on()) {
         D3D12_QUERY_HEAP_DESC th = {0};
         th.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP; th.Count = ENG_FRAMES * 2;
         if (SUCCEEDED(CALL(s_dev, CreateQueryHeap, &th, &IID_ID3D12QueryHeap, (void**)&s_tsheap)))
             s_tsread = make_buffer(D3D12_HEAP_TYPE_READBACK, (u64)ENG_FRAMES * 16u, D3D12_RESOURCE_STATE_COPY_DEST);
         if (!s_tsread || FAILED(CALL(s_queue, GetTimestampFrequency, &s_ts_freq)) || !s_ts_freq) { RELEASE(s_tsheap); RELEASE(s_tsread); }
-        if (s_tsheap && atoi(getenv("RSX_GPU_TIME")) >= 2) {
+        if (s_tsheap && getenv("RSX_GPU_TIME") && atoi(getenv("RSX_GPU_TIME")) >= 2) {
             D3D12_QUERY_HEAP_DESC ph = {0};
             ph.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP; ph.Count = ENG_FRAMES * (ENG_PASS_MAX + 1u);
             if (SUCCEEDED(CALL(s_dev, CreateQueryHeap, &ph, &IID_ID3D12QueryHeap, (void**)&s_pheap)))
@@ -3813,6 +3885,11 @@ static void eng_gpu_time_collect(u32 slot)
             const double cpu_ago_ms = (double)((long long)c_now - s_ts_slot[slot].cpu_exec.QuadPart) * 1000.0 / (double)qf.QuadPart;
             const double gpu_ago_ms = (double)((long long)g_now - (long long)t0) * 1000.0 / (double)s_ts_freq;
             const double q = cpu_ago_ms - gpu_ago_ms;   /* exec -> GPU start */
+            if (tr_on() && s_ts_slot[slot].tr) {
+                EngTrSub* ts = &s_trs[s_ts_slot[slot].tr - 1];
+                const double c = (double)(long long)c_now * 1000.0 / (double)qf.QuadPart;
+                ts->gpu0 = c - gpu_ago_ms; ts->gpu1 = c - (double)((long long)g_now - (long long)t1) * 1000.0 / (double)s_ts_freq;
+            }
             if (q > 0 && q < 1000) queue_ms += q;
         }
         busy_ms += gpu_ms; n++;
@@ -4130,7 +4207,10 @@ static void eng_gpu_idle(void)
  * a snapshot, a copy, the present, a readback -- still reads the
  * single-sampled resource, which the twin is resolved into (only the region
  * its draws touched) before anything reads it: when a pass reads it as a
- * texture, before any other record touches it, and at the end of a list.
+ * texture, before any other record touches it, at a readback and in the list
+ * of a present. (It was at the end of every list: a frame in eight parts then
+ * resolved a 4K target eight times that nothing read in between.
+ * RSX_MS_CARRY=0 does so.)
  * Depth is not resolved: the depth-to-colour copies read a twin's first
  * sample (ps_depth_ms). A pass without depth into a target with a twin
  * draws single-sampled and marks the twin stale; the next 3D pass refreshes
@@ -4241,7 +4321,9 @@ static void eng_ms_touch(u32 h, const D3D12_RECT* sc)
     const u32 x1 = (u32)sc->right, y1 = (u32)sc->bottom;
     if (!o->ms_dirty) {
         o->ms_x0 = x0; o->ms_y0 = y0; o->ms_x1 = x1; o->ms_y1 = y1; o->ms_dirty = 1;
-        if (s_ms_open_n < 64) s_ms_open[s_ms_open_n++] = h; else eng_ms_resolve(h);
+        u32 k = 0;
+        while (k < s_ms_open_n && s_ms_open[k] != h) k++;
+        if (k == s_ms_open_n) { if (s_ms_open_n < 64) s_ms_open[s_ms_open_n++] = h; else eng_ms_resolve(h); }
     } else {
         if (x0 < o->ms_x0) o->ms_x0 = x0;
         if (y0 < o->ms_y0) o->ms_y0 = y0;
@@ -4290,6 +4372,24 @@ static void eng_ms_refresh(u32 h)
     bar_flush();
     eng_fullscreen_pass(pso, obj_rtv_ms(h), o->w, o->h, obj_srv(h));
 }
+/* A depth target with a twin is two to clear, and a title clears its stencil
+ * before every shadow it draws: at 4K those clears were a seventh of an
+ * explosion's GPU time, half of them of the single-sampled one, which the 3D
+ * passes do not use. Its clear waits (EngObj.zc_flags) until a single-sampled
+ * pass, a depth copy or a texture unit is about to. RSX_MS_LAZY_CLEAR=0: both
+ * at once. */
+int g_rsx_ms_lazy_clear = -1;   /* a host may switch it in a run */
+static void eng_ms_clear_due(u32 h)
+{
+    EngObj* o = eng_obj(h);
+    if (!o || !o->zc_flags) return;
+    const u32 f = o->zc_flags;
+    o->zc_flags = 0;
+    if (!o->res || !o->has_dsv) return;
+    res_transition(o->res, &o->state, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+    bar_flush();
+    CALL(s_list, ClearDepthStencilView, obj_dsv(h), (D3D12_CLEAR_FLAGS)f, o->zc_depth, o->zc_stencil, 0, NULL);
+}
 /* A single-sampled pass bound to a depth target whose twin has the 3D
  * passes' depth -- Drakengard 3 draws a 640x360 pass against its 1280x720
  * depth -- gets the twin's first sample in the target first (depth only:
@@ -4298,6 +4398,7 @@ static void eng_ms_depth_sync(u32 h)
 {
     EngObj* o = eng_obj(h);
     if (!o || !o->ms || !o->ms_znewer || !s_zcopy_ms_pso) return;
+    eng_ms_clear_due(h);   /* (its stencil stays) */
     o->ms_znewer = 0;
     res_transition(o->ms, &o->ms_state, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
     res_transition(o->res, &o->state, D3D12_RESOURCE_STATE_DEPTH_WRITE);
@@ -4430,6 +4531,7 @@ static void eng_ms_apply(int want)
         EngObj* o = &s_obj[i];
         RELEASE(o->ms);
         o->ms_dirty = o->ms_stale = o->ms_znewer = 0;
+        o->zc_flags = 0;   /* (a setting changed: the frame's own clear comes again) */
     }
     s_ms_open_n = 0;
     AcquireSRWLockExclusive(&s_pipe_lock);
@@ -5437,6 +5539,7 @@ static void eng_encode_draw(const EngRecord* r)
             if (o && o->ms) { if (o->ms_dirty) eng_ms_resolve(r->rt[k]); o->ms_stale = 1; }
         }
         if (z->ms && z->ms_znewer) eng_ms_depth_sync(depth);
+        if (z->zc_flags) eng_ms_clear_due((u32)(z - s_obj) + 1);
         for (u32 k = 0; k < nrt; k++) obj_transition(r->rt[k], D3D12_RESOURCE_STATE_RENDER_TARGET);
         obj_transition(depth, D3D12_RESOURCE_STATE_DEPTH_WRITE);
     }
@@ -5459,6 +5562,7 @@ static void eng_encode_draw(const EngRecord* r)
             continue;
         }
         if (o->ms && o->ms_dirty) eng_ms_resolve((u32)(o - s_obj) + 1);
+        if (o->zc_flags) eng_ms_clear_due((u32)(o - s_obj) + 1);
         obj_transition(h, ENG_SHADER_READ);
         srv[u] = obj_srv(h);
     }
@@ -5806,10 +5910,17 @@ static struct {
     u32 nsy;
 } s_enc;
 
+static u64 s_tr_d0; static u32 s_tr_cur;
 static void eng_encode_begin(void)
 {
     s_slot = s_eb->seq % ENG_FRAMES;
     fence_wait(s_alloc_fence[s_slot]);
+    if (tr_on()) {
+        const u32 k = s_eb->seq % 256u;
+        memset(&s_trs[k], 0, sizeof s_trs[k]);
+        s_trs[k].seq = s_eb->seq + 1; s_trs[k].frame = s_tr_frame; s_trs[k].enc = tr_now();
+        s_tr_d0 = s_gt_draws; s_tr_cur = k + 1;
+    }
     eng_list_begin();
     s_enc.begun = 1; s_enc.at = 0; s_enc.copied = 0; s_enc.nsy = 0; s_enc.pass_key = ~0ull;
 }
@@ -5958,10 +6069,15 @@ static void eng_encode_records(u32 to)
                 z = eng_owner(r->depth);
                 if (!z) break;
             }
-            obj_transition(r->depth, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+            const u32 zh = (u32)(z - s_obj) + 1;
+            if (g_rsx_ms_lazy_clear < 0) { const char* e = getenv("RSX_MS_LAZY_CLEAR"); g_rsx_ms_lazy_clear = !(e && e[0] == '0'); }
+            const int lazy = g_rsx_ms_lazy_clear && z->ms && r->kind == ENG_REC_CLEAR_DS;
+            if (!lazy) {
+                if (z->zc_flags) eng_ms_clear_due(zh);   /* a rectangle after it */
+                obj_transition(r->depth, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+            }
             if (z->ms) res_transition(z->ms, &z->ms_state, D3D12_RESOURCE_STATE_DEPTH_WRITE);
             bar_flush();
-            const u32 zh = (u32)(z - s_obj) + 1;
             if (r->kind == ENG_REC_CLEAR_DS_RECT) {
                 u32 x = r->clear_rect[0], y = r->clear_rect[1], w = r->clear_rect[2], h = r->clear_rect[3];
                 if (x >= z->w || y >= z->h) break;
@@ -5971,7 +6087,12 @@ static void eng_encode_records(u32 to)
                 CALL(s_list, ClearDepthStencilView, obj_dsv(r->depth), f, r->clear_depth, r->clear_stencil, 1, &rc);
                 if (z->ms) CALL(s_list, ClearDepthStencilView, obj_dsv_ms(zh), f, r->clear_depth, r->clear_stencil, 1, &rc);
             } else {
-                CALL(s_list, ClearDepthStencilView, obj_dsv(r->depth), f, r->clear_depth, r->clear_stencil, 0, NULL);
+                if (!lazy) CALL(s_list, ClearDepthStencilView, obj_dsv(r->depth), f, r->clear_depth, r->clear_stencil, 0, NULL);
+                else {
+                    z->zc_flags |= (u32)f;
+                    if (f & D3D12_CLEAR_FLAG_DEPTH) z->zc_depth = r->clear_depth;
+                    if (f & D3D12_CLEAR_FLAG_STENCIL) z->zc_stencil = r->clear_stencil;
+                }
                 if (z->ms) {
                     CALL(s_list, ClearDepthStencilView, obj_dsv_ms(zh), f, r->clear_depth, r->clear_stencil, 0, NULL);
                     if (f == (D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL)) z->ms_stale = 0;
@@ -6009,6 +6130,7 @@ static void eng_encode_records(u32 to)
                 eng_fullscreen_pass(pms, obj_rtv(r->resolve_dst), dst->w, dst->h, obj_srv_ms((u32)(src - s_obj) + 1));
                 break;
             }
+            if (src->zc_flags) eng_ms_clear_due((u32)(src - s_obj) + 1);
             res_transition(src->res, &src->state, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
             res_transition(dst->res, &dst->state, D3D12_RESOURCE_STATE_RENDER_TARGET);
             bar_flush();
@@ -6019,11 +6141,13 @@ static void eng_encode_records(u32 to)
 }
 
 /* The last of the batch: what its list ends with. */
-static void eng_encode_end(void)
+int g_rsx_ms_carry = -1;   /* RSX_MS_CARRY; a host may switch it in a run */
+static void eng_encode_end(int present)
 {
-    /* Every twin's draws into its target before the list ends: the present,
-     * readbacks and the next list read the targets. */
-    eng_ms_resolve_all();
+    /* Every twin's draws into its target before a present; what the next
+     * list reads is resolved there (eng_encode_records). */
+    if (g_rsx_ms_carry < 0) { const char* e = getenv("RSX_MS_CARRY"); g_rsx_ms_carry = !(e && e[0] == '0'); }
+    if (present || !g_rsx_ms_carry) eng_ms_resolve_all();
     /* Close the last pass. */
     if (s_pheap && s_pass_n[s_slot])
         CALL(s_list, EndQuery, s_pheap, D3D12_QUERY_TYPE_TIMESTAMP, s_slot * (ENG_PASS_MAX + 1u) + s_pass_n[s_slot]);
@@ -6101,7 +6225,11 @@ static u64 eng_submit_list(u64 batch_fence)
         ID3D12CommandList* lists[2] = { (ID3D12CommandList*)eng_copy_list(), (ID3D12CommandList*)s_list };
         copies = lists[0] != NULL;
         if (s_tsheap) QueryPerformanceCounter(&s_ts_slot[s_slot].cpu_exec);
+        s_ts_slot[s_slot].tr = 0;
+        EngTrSub* ts = tr_on() && s_tr_cur ? &s_trs[s_tr_cur - 1] : NULL;
+        if (ts) { s_ts_slot[s_slot].tr = s_tr_cur; ts->exec = tr_now(); ts->recs = s_enc.at; ts->queries = s_q_used; ts->draws = (u32)(s_gt_draws - s_tr_d0); ts->wait = s_submit_kind; ts->rec = s_tr_first; s_tr_first = 0; }
         CALL(s_queue, ExecuteCommandLists, copies ? 2u : 1u, copies ? lists : lists + 1);
+        if (ts) ts->done = tr_now();
     }
     u64 f = batch_fence;
     if (f) { CALL(s_queue, Signal, s_fence, f); s_fence_exec = f; s_fence_sub = 0; }
@@ -6190,7 +6318,7 @@ static void eng_enc_run(void)
         if (s_enc.at < n && s_ready) eng_encode_records(n);
         if (!closed) return;
         if (s_ready && s_enc.begun) {
-            eng_encode_end();
+            eng_encode_end(0);
             eng_batch_submit();
         } else {   /* the device is gone */
             CALL(s_queue, Signal, s_fence, b->fence);
@@ -6337,6 +6465,7 @@ static void eng_batch_open(void)
 static EngRecord* eng_rec_new(void)
 {
     if (s_enc_on && s_rec_count - s_pub_at >= ENG_PUB) eng_enc_publish();
+    if (!s_rec_count && tr_on()) s_tr_first = tr_now();
     return &s_wb->rec[s_rec_count++];
 }
 
@@ -6604,6 +6733,7 @@ static void eng_rescale(void)
         RELEASE(o->ms);   /* made again at its next MSAA pass */
         if (s_plane && s_plane_surface == h) { RELEASE(s_plane); s_plane_w = s_plane_h = s_plane_surface = 0; }
         o->ms_dirty = o->ms_stale = 0;
+        o->zc_flags = 0;
         D3D12_CLEAR_VALUE cv = {0};
         if (o->kind == OBJ_COLOR) {
             cv.Format = o->fmt;
@@ -6856,7 +6986,7 @@ static void eng_submit(u32 present_surface, int wait)
     eng_enc_drain();
     if (!s_enc.begun) eng_encode_begin();
     eng_encode_records(s_rec_count);
-    eng_encode_end();
+    eng_encode_end(present_surface != 0);
 
     u32 bbi = 0; int windowed = 0;
     if (present_surface) {
@@ -7060,6 +7190,7 @@ static void eng_submit(u32 present_surface, int wait)
         }
     }
     if (wait || (present_surface && s_headless)) fence_wait(f);
+    if (present_surface && tr_on()) tr_present();
     eng_submit_done();
 }
 
@@ -7118,6 +7249,7 @@ static void eng_readback_at(u32 surface, u32 x, u32 y, u32 w, u32 h, void* out, 
     fence_wait(s_fence_value);
     CALL0(s_aux_alloc, Reset);
     CALL(s_list, Reset, s_aux_alloc, NULL);
+    if (real->ms && real->ms_dirty) eng_ms_resolve((u32)(real - s_obj) + 1);   /* (its twin's draws first) */
     res_transition(o->res, &o->state, D3D12_RESOURCE_STATE_COPY_SOURCE);
     bar_flush();
     D3D12_TEXTURE_COPY_LOCATION dst = {0}, src = {0};
