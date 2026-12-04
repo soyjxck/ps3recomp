@@ -14,7 +14,9 @@ if os.name == 'nt':
     raise SystemExit(0)
 with tempfile.TemporaryDirectory(prefix='trophy-registration-') as tmp:
     binary = Path(tmp) / 'test'
-    linker = ['-Wl,-dead_strip', '-pthread'] if sys.platform == 'darwin' else ['-Wl,--gc-sections', '-pthread', '-lm']
+    # cellSysutil.c asks CoreFoundation for the system's language on macOS.
+    linker = (['-Wl,-dead_strip', '-pthread', '-framework', 'CoreFoundation'] if sys.platform == 'darwin'
+              else ['-Wl,--gc-sections', '-pthread', '-lm'])
     subprocess.run([os.environ.get('CC', 'cc'), '-std=gnu17', '-O1', '-UNDEBUG',
                     '-ffunction-sections', '-fdata-sections', '-I' + str(root / 'include'),
                     str(root / 'libs/network/tests/test_trophy_registration.c'),

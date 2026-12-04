@@ -23,14 +23,7 @@
 
 float cellAvconfExt_display_gamma(void) { return 1.0f; }
 void rsx_set_backend(rsx_backend* b) { (void)b; }
-void rsx_draw_engine_set_backend(const rsx_draw_backend* b) { (void)b; }
-void rsx_draw_engine_set_default(int on) { (void)on; }
-int  rsx_draw_engine_enabled(void) { return 1; }
-int  rsx_draw_engine_init(u32 w, u32 h) { return eng_init(NULL, w, h); }
-void rsx_draw_engine_shutdown(void) { eng_shutdown(NULL); }
-void rsx_draw_engine_present(void) {}
-u32  rsx_draw_engine_readback_center(void) { return 0; }
-u32  rsx_draw_engine_guest_draws(void) { return 0; }
+/* The draw engine itself is linked in (rsx_draw_engine.c). */
 int  cellGcmOffsetIsDisplay(u32 off) { (void)off; return 1; }
 /* The vtable path is linked in; no draw reaches guest memory here. */
 u32  cellGcmResolveLocated(int location, u32 offset) { (void)location; return offset; }

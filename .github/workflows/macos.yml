@@ -181,6 +181,25 @@ jobs:
             -o /tmp/test_metal_upscale
           /tmp/test_metal_upscale
 
+      # A full record array (ENG_MAX_RECORDS) is submitted mid-frame, not the
+      # rest of the frame dropped, and the draw that found it full opens the
+      # next submission with its constants staged again. Again with a cap a
+      # title defines at build time.
+      - name: Run the Metal record cap test
+        run: |
+          clang++ -std=c++17 -I include -I libs/video -c libs/video/rsx_shader_msl.cpp \
+            -o /tmp/rsx_shader_msl.o
+          for cap in "" "-DENG_MAX_RECORDS=16384 -DRSX_TEST_EXPECT_MAX_RECORDS=16384"; do
+            clang -fobjc-arc $cap -I include -I libs/video libs/video/tests/test_metal_record_cap.m \
+              libs/video/rsx_draw_engine.c libs/video/rsx_dispatch.c libs/video/rsx_vertex_compact.c \
+              runtime/platform/env_cache.c libs/video/tests/metal_test_standins.c \
+              libs/video/rsx_texture_layout.c libs/video/rsx_vertex_fetch.c libs/video/rsx_vp_decompiler.c \
+              libs/video/rsx_fp_decompiler.c libs/video/rsx_tiling.c /tmp/rsx_shader_msl.o -lc++ \
+              -Wl,-dead_strip -framework Metal -framework Cocoa -framework QuartzCore \
+              -o /tmp/test_metal_record_cap
+            /tmp/test_metal_record_cap
+          done
+
       # Host-surface mode (tools/host_window, rsx_host_surface.h) against a
       # launcher fixture in the same process: init attaches and opens no
       # window, engine and vtable presents land in the shared IOSurfaces,
@@ -231,25 +250,32 @@ jobs:
 
       # cellPadSetActDirect: the small motor is on/off at full strength, and
       # a rumble lasts until the title changes it (renewed from the pad poll).
+      # cellPad.c reaches the Metal backend's key monitor through two weak
+      # references; with no backend linked in, the linker of Xcode 27 wants
+      # them named as allowed to stay undefined (-U), which leaves them null.
       - name: Run the pad rumble test
         run: |
-          clang -std=gnu17 -I include $(sdl2-config --cflags) -I "$(sdl2-config --prefix)/include" -o /tmp/test_pad_rumble libs/input/tests/test_pad_rumble.c $(sdl2-config --libs)
+          clang -std=gnu17 -I include $(sdl2-config --cflags) -I "$(sdl2-config --prefix)/include" -o /tmp/test_pad_rumble libs/input/tests/test_pad_rumble.c $(sdl2-config --libs) \
+            -Wl,-U,_rsx_metal_backend_key_down -Wl,-U,_rsx_metal_backend_window_focused
           /tmp/test_pad_rumble
-          clang -std=gnu17 -I include $(sdl2-config --cflags) -I "$(sdl2-config --prefix)/include" -o /tmp/test_pad_sensor_mode libs/input/tests/test_pad_sensor_mode.c $(sdl2-config --libs)
+          clang -std=gnu17 -I include $(sdl2-config --cflags) -I "$(sdl2-config --prefix)/include" -o /tmp/test_pad_sensor_mode libs/input/tests/test_pad_sensor_mode.c $(sdl2-config --libs) \
+            -Wl,-U,_rsx_metal_backend_key_down -Wl,-U,_rsx_metal_backend_window_focused
           /tmp/test_pad_sensor_mode
 
       # cellPad SDL hot-plug: a controller switched off and on again is
       # reopened into its old port (fake SDL that behaves like sdl2-compat).
       - name: Run the pad hot-plug test
         run: |
-          clang -std=gnu17 -I include $(sdl2-config --cflags) -I "$(sdl2-config --prefix)/include" -o /tmp/test_pad_hotplug libs/input/tests/test_pad_hotplug.c $(sdl2-config --libs)
+          clang -std=gnu17 -I include $(sdl2-config --cflags) -I "$(sdl2-config --prefix)/include" -o /tmp/test_pad_hotplug libs/input/tests/test_pad_hotplug.c $(sdl2-config --libs) \
+            -Wl,-U,_rsx_metal_backend_key_down -Wl,-U,_rsx_metal_backend_window_focused
           /tmp/test_pad_hotplug
 
       # cellPad asks SDL for face buttons by position (not by printed label)
       # before the controller subsystem starts.
       - name: Run the pad face-button hint test
         run: |
-          clang -std=gnu17 -I include $(sdl2-config --cflags) -I "$(sdl2-config --prefix)/include" -o /tmp/test_pad_face_button_hint libs/input/tests/test_pad_face_button_hint.c $(sdl2-config --libs)
+          clang -std=gnu17 -I include $(sdl2-config --cflags) -I "$(sdl2-config --prefix)/include" -o /tmp/test_pad_face_button_hint libs/input/tests/test_pad_face_button_hint.c $(sdl2-config --libs) \
+            -Wl,-U,_rsx_metal_backend_key_down -Wl,-U,_rsx_metal_backend_window_focused
           /tmp/test_pad_face_button_hint
 
       # cellPad keyboard fallback on port 0 (read through SDL here too, with a
@@ -257,7 +283,8 @@ jobs:
       # key monitor).
       - name: Run the pad keyboard test
         run: |
-          clang -std=gnu17 -DPS3RECOMP_PAD_KEYBOARD_SDL -I include $(sdl2-config --cflags) -I "$(sdl2-config --prefix)/include" -o /tmp/test_pad_keyboard libs/input/tests/test_pad_keyboard.c $(sdl2-config --libs)
+          clang -std=gnu17 -DPS3RECOMP_PAD_KEYBOARD_SDL -I include $(sdl2-config --cflags) -I "$(sdl2-config --prefix)/include" -o /tmp/test_pad_keyboard libs/input/tests/test_pad_keyboard.c $(sdl2-config --libs) \
+            -Wl,-U,_rsx_metal_backend_key_down -Wl,-U,_rsx_metal_backend_window_focused
           /tmp/test_pad_keyboard
 
       # Drives a real NV4097 command buffer through cellGcm -> RSX -> the Metal
@@ -701,6 +728,8 @@ jobs:
       # compiled in, and the two threads have to run concurrently on host
       # threads of their own, with the image in their local stores, the entry
       # point and image the registry says, and each thread's own arguments.
+      # lv2_register.c, compiled in, names sys_memory.c's window check weakly:
+      # -U lets it stay undefined (null) for Xcode 27's linker.
       - name: Run the lifted SPU thread-group start test
         run: |
           clang -std=gnu17 -I include -I runtime/spu -I runtime/platform \
@@ -714,7 +743,7 @@ jobs:
             runtime/spu/spu_interp.c runtime/spu/spu_lifted_thread.c \
             runtime/syscalls/spu_fallback.c runtime/syscalls/sdk_version_weak.c \
             runtime/platform/win32_compat.c \
-            -lpthread -lm
+            -lpthread -lm -Wl,-U,_sys_memory_in_user_windows
           /tmp/test_spu_lifted_start
 
       # The per-context MFC engine table, which the group above writes from
