@@ -50,6 +50,21 @@ static void cmp(const char* name, V got, u128 want, u128 a, u128 b, u128 c)
 #define I2(op) cmp(#op, spr_##op(spr_v(a), spr_v(b)), spu_##op(a, b), a, b, a)
 #define II(op, i) cmp(#op, spr_##op(spr_v(a), i), spu_##op(a, i), a, spu_splat_u32((uint32_t)(i)), a)
 #define I1(op) cmp(#op, spr_##op(spr_v(a)), spu_##op(a), a, a, a)
+/* the tag status: from the context, and from the runtime (with its own rounding) when the context is told to stop */
+static spu_context s_tagctx; static long s_tagcalls; static unsigned s_tagcsr;
+u128 spu_rdch(spu_context* ctx, uint32_t channel) {
+    (void)ctx; s_tagcalls++; s_tagcsr = _mm_getcsr() & SPR_CSR_FIELDS;
+    return spu_splat_u32(channel == MFC_RdTagStat ? 0xABCDEF01u : 0u); }
+static int test_tag_status(uint32_t csr) {
+    int bad = 0; spr_csr(SPR_CSR_RZ);
+    for (uint32_t i = 0; i < 64; i++) {
+        s_tagctx.mfc_tag_status = i * 0x9E3779B9u; s_tagctx.stop_request = 0;
+        if (spr_w0(spr_tag_status(&s_tagctx, csr)) != i * 0x9E3779B9u || s_tagcalls) bad = 1; }
+    s_tagctx.stop_request = 1;
+    if (spr_w0(spr_tag_status(&s_tagctx, csr)) != 0xABCDEF01u || s_tagcalls != 1) bad = 1;
+    if (s_tagcsr != (csr & SPR_CSR_FIELDS)) bad = 1;                                /* the caller's rounding in there */
+    if ((_mm_getcsr() & SPR_CSR_FIELDS) != (SPR_CSR_RZ & SPR_CSR_FIELDS)) bad = 1;  /* the region's afterwards */
+    spr_csr(csr); return bad; }
 int main(int argc, char** argv)
 {
     const long m = (argc > 1 ? atol(argv[1]) : 4) * 1000000L;
@@ -98,6 +113,7 @@ int main(int argc, char** argv)
         cmp("mpya", spr_mpya(spr_v(a), spr_v(b), spr_v(c)), spu_mpya(a, b, c), a, b, c);
     }
     spr_csr(csr);
+    if (test_tag_status(csr)) { puts("test_spu_region_ops: the tag status is wrong"); bad++; }
     printf("test_spu_region_ops: %ld results compared, %ld different, %ld by the exact path\n", n, bad, slow);
     return bad != 0;
 }

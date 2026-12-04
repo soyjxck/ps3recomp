@@ -291,6 +291,21 @@ SPR_COLD void spr_halt(spu_context* ctx, uint32_t csr, uint32_t pc, const char* 
     abort();                            /* spu_halt does not return */
 }
 /* a callee that came back with a transfer pending, or to the wrong address */
+/* rdch MFC_RdTagStat: what the last WrTagUpdate left in the context. The runtime's
+ * function only for a context that is told to stop (it does not come back then).
+ * SPR_TAG_STATUS_CALL: always the function, for tests that have their own. */
+u128 spu_rdch(spu_context* ctx, uint32_t channel);
+#ifndef SPR_TAG_STATUS_CALL
+SPR_COLD V spr_tag_status_slow(spu_context* ctx, uint32_t csr) {
+    const uint32_t now = _mm_getcsr(); spr_csr(csr);
+    const u128 r = spu_rdch(ctx, MFC_RdTagStat); spr_csr(now); return spr_v(r); }
+SPR_I V spr_tag_status(spu_context* ctx, uint32_t csr) {
+    return SPR_UNLIKELY(ctx->stop_request) ? spr_tag_status_slow(ctx, csr) : spr_s(ctx->mfc_tag_status); }
+#else
+SPR_I V spr_tag_status(spu_context* ctx, uint32_t csr) {
+    const uint32_t now = _mm_getcsr(); spr_csr(csr);
+    const u128 r = spu_rdch(ctx, MFC_RdTagStat); spr_csr(now); return spr_v(r); }
+#endif
 SPR_COLD void spr_drain(spu_context* ctx, uint32_t csr, uint32_t ret) {
     spr_csr(csr);
     spu_drain_call(ctx, ret);
@@ -298,7 +313,6 @@ SPR_COLD void spr_drain(spu_context* ctx, uint32_t csr, uint32_t ret) {
 }
 void spu_indirect_branch(spu_context* ctx);
 void spu_wrch(spu_context* ctx, uint32_t channel, u128 value);
-u128 spu_rdch(spu_context* ctx, uint32_t channel);
 uint32_t spu_rchcnt(spu_context* ctx, uint32_t channel);
 void spu_stop(spu_context* ctx);
 void spu_halt(spu_context* ctx);
