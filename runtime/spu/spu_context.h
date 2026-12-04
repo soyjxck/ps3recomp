@@ -382,6 +382,9 @@ typedef struct spu_context {
      * spu_channels.c casts to the real types. */
     void* ch_wait_cv;
     void* ch_wait_lock;
+    /* Nonzero while this context's thread is in, or about to be in, a wait on
+     * ch_wait_cv (spu_ch_wake). */
+    int ch_waiting;
 
     /* --- SPU interrupt facility (faithful; WWS jobmanager depends on it) ---
      * The bi-family E/D bits (bie/bid, irete/iretd...) toggle int_enable; while

@@ -1281,6 +1281,15 @@ static int spu_ch_ready(spu_context* ctx, uint32_t channel)
 void spu_ch_wake(spu_context* ctx)
 {
     if (!ctx) return;
+    /* Nearly always nobody waits: a reservation is lost while its SPU runs.
+     * The waiter sets ch_waiting before it tests its predicate, the caller has
+     * made the predicate true before this; with a fence between the two steps
+     * on both sides, either the waiter sees the predicate or this sees the
+     * waiter. (Off Windows the lock and the condition variable are made on
+     * first use: made here for a context that never waits, they were lost with
+     * its next reset, and a console's C library ran out of them.) */
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    if (!__atomic_load_n(&ctx->ch_waiting, __ATOMIC_SEQ_CST)) return;
     /* Pass through the waiter's lock first. spu_ch_wait tests its predicate and
      * goes to sleep under ch_wait_lock, but a producer makes the predicate true
      * outside it. A wake issued between the waiter's test and its sleep found
@@ -1337,9 +1346,12 @@ static void spu_ch_wait(spu_context* ctx, uint32_t channel, const char* op)
                 spu_honour_stop_request(ctx);
             }
             AcquireSRWLockExclusive((SRWLOCK*)&ctx->ch_wait_lock);
-            if (!spu_ch_ready(ctx, channel))
+            __atomic_store_n(&ctx->ch_waiting, 1, __ATOMIC_SEQ_CST);
+            __atomic_thread_fence(__ATOMIC_SEQ_CST);   /* against spu_ch_wake's */
+            if (!spu_ch_ready(ctx, channel) && !ctx->stop_request)
                 SleepConditionVariableSRW((CONDITION_VARIABLE*)&ctx->ch_wait_cv,
                                           (SRWLOCK*)&ctx->ch_wait_lock, 10, 0);
+            __atomic_store_n(&ctx->ch_waiting, 0, __ATOMIC_RELAXED);
             ReleaseSRWLockExclusive((SRWLOCK*)&ctx->ch_wait_lock);
             unsigned long long waited = GetTickCount64() - start;
             if (waited >= next_hb) {

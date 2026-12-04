@@ -182,9 +182,15 @@ static inline int32_t spu_run_lifted_job_on(spu_context* ctx,
      * clear everything but it (the init's memset was a quarter of a MB a
      * task, ~1000 Havok tasks a second in Drakengard 3's destruction scene). */
     if (local_store) {
+        /* A kept context keeps its wait objects: off Windows they are made on
+         * first use, and were lost here, a few hundred bytes a task. */
+        void* const wait_cv = in_place ? ctx->ch_wait_cv : NULL;
+        void* const wait_lock = in_place ? ctx->ch_wait_lock : NULL;
         memset(ctx, 0, offsetof(spu_context, ls_store));
         memset((char*)ctx + offsetof(spu_context, ls), 0, sizeof *ctx - offsetof(spu_context, ls));
         ctx->ls     = ctx->ls_store;
+        ctx->ch_wait_cv   = wait_cv;
+        ctx->ch_wait_lock = wait_lock;
         ctx->spu_id = 0;
         ctx->status = SPU_STATUS_STOPPED;
     } else {
