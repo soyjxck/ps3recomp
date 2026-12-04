@@ -129,18 +129,20 @@ SPR_I int spr_badc(V m) {
     return _mm_movemask_ps(_mm_castsi128_ps(_mm_cmpeq_epi32(_mm_max_epu32(m, k), m)));
 }
 SPR_I V spr_canon(V r) { return _mm_andnot_si128(_mm_cmpeq_epi32(_mm_add_epi32(r, r), _mm_setzero_si128()), r); }
-SPR_I V spr_fa(V a, V b) { return spr_i(_mm_add_ps(spr_f(a), spr_f(b))); }
-SPR_I V spr_fs(V a, V b) { return spr_i(_mm_sub_ps(spr_f(a), spr_f(b))); }
-SPR_I V spr_fm(V a, V b) { return spr_i(_mm_mul_ps(spr_f(a), spr_f(b))); }
-SPR_I V spr_fma(V a, V b, V c)  { return spr_i(_mm_fmadd_ps(spr_f(a), spr_f(b), spr_f(c))); }
-SPR_I V spr_fms(V a, V b, V c)  { return spr_i(_mm_fmsub_ps(spr_f(a), spr_f(b), spr_f(c))); }
-SPR_I V spr_fnms(V a, V b, V c) { return spr_i(_mm_fnmadd_ps(spr_f(a), spr_f(b), spr_f(c))); }
-SPR_I V spr_abs(V a) { return _mm_and_si128(a, _mm_set1_epi32(0x7FFFFFFF)); }
 /* A value the C compiler knows nothing about. It takes floating point for IEEE's, denormals included: x * 1.0 and
- * x - 0.0 as x, a compare and a select as minps/maxps -- and all three differ here for a denormal pattern, which the
- * SPU's arithmetic reads as zero and its selects and compares leave alone. So constants of floating point operations
- * and the results of compares go through this (no instruction). */
+ * x - 0.0 as x, x + (y & 496) as x where it sees that the mask leaves nothing, a compare and a select as minps/maxps --
+ * and all of them differ here for a denormal pattern, which the SPU's arithmetic reads as zero and its selects and
+ * compares leave alone. What it knows of a value comes from constants, from integer operations, from stores it
+ * forwards to loads, through branches. So everything a floating point operation reads (spu_regions.py, fvec) and
+ * everything it makes (here) goes through this, which is no instruction. */
 SPR_I V spr_k(V c) { __asm__("" : "+x"(c)); return c; }
+SPR_I V spr_fa(V a, V b) { return spr_k(spr_i(_mm_add_ps(spr_f(a), spr_f(b)))); }
+SPR_I V spr_fs(V a, V b) { return spr_k(spr_i(_mm_sub_ps(spr_f(a), spr_f(b)))); }
+SPR_I V spr_fm(V a, V b) { return spr_k(spr_i(_mm_mul_ps(spr_f(a), spr_f(b)))); }
+SPR_I V spr_fma(V a, V b, V c)  { return spr_k(spr_i(_mm_fmadd_ps(spr_f(a), spr_f(b), spr_f(c)))); }
+SPR_I V spr_fms(V a, V b, V c)  { return spr_k(spr_i(_mm_fmsub_ps(spr_f(a), spr_f(b), spr_f(c)))); }
+SPR_I V spr_fnms(V a, V b, V c) { return spr_k(spr_i(_mm_fnmadd_ps(spr_f(a), spr_f(b), spr_f(c)))); }
+SPR_I V spr_abs(V a) { return _mm_and_si128(a, _mm_set1_epi32(0x7FFFFFFF)); }
 SPR_I V spr_fcgt(V a, V b)  { return spr_k(spr_i(_mm_cmpgt_ps(spr_f(a), spr_f(b)))); }
 SPR_I V spr_fceq(V a, V b)  { return spr_k(spr_i(_mm_cmpeq_ps(spr_f(a), spr_f(b)))); }
 SPR_I V spr_fcmgt(V a, V b) { return spr_k(spr_i(_mm_cmpgt_ps(spr_f(spr_abs(a)), spr_f(spr_abs(b))))); }
@@ -178,9 +180,9 @@ SPR_XC(fcmgt, spu__sf_mag(x) >  spu__sf_mag(y) ? 0xFFFFFFFFu : 0u)
 SPR_XC(fcmeq, spu__sf_mag(x) == spu__sf_mag(y) ? 0xFFFFFFFFu : 0u)
 
 /* in a stretch that is computed again: each operation checked by itself, the exact form only where it is needed */
-#define SPR_R2(n) SPR_I V spr_r_##n(V a, V b) { const V r = spr_##n(a, b); return SPR_UNLIKELY(spr_bad(spr_mag(r))) ? spr_x_##n(a, b) : r; }
-#define SPR_R3(n) SPR_I V spr_r_##n(V a, V b, V c) { const V r = spr_##n(a, b, c); return SPR_UNLIKELY(spr_bad(spr_mag(r))) ? spr_x_##n(a, b, c) : r; }
-#define SPR_RC(n) SPR_I V spr_r_##n(V a, V b) { return SPR_UNLIKELY(spr_badc(spr_max(spr_mag(a), spr_mag(b)))) ? spr_x_##n(a, b) : spr_##n(a, b); }
+#define SPR_R2(n) SPR_I V spr_r_##n(V a, V b) { const V r = spr_##n(a, b); return SPR_UNLIKELY(spr_bad(spr_mag(r))) ? spr_k(spr_x_##n(a, b)) : r; }
+#define SPR_R3(n) SPR_I V spr_r_##n(V a, V b, V c) { const V r = spr_##n(a, b, c); return SPR_UNLIKELY(spr_bad(spr_mag(r))) ? spr_k(spr_x_##n(a, b, c)) : r; }
+#define SPR_RC(n) SPR_I V spr_r_##n(V a, V b) { return SPR_UNLIKELY(spr_badc(spr_max(spr_mag(a), spr_mag(b)))) ? spr_k(spr_x_##n(a, b)) : spr_##n(a, b); }
 SPR_R2(fa) SPR_R2(fs) SPR_R2(fm) SPR_R3(fma) SPR_R3(fms) SPR_R3(fnms) SPR_RC(fcgt) SPR_RC(fceq) SPR_RC(fcmgt) SPR_RC(fcmeq)
 
 /* ---- everything else: spu_helpers.h, which does not depend on the rounding mode ---- */
