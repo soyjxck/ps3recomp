@@ -154,6 +154,67 @@ void NX_NORETURN __libnx_exit(int rc)
     __nx_exit(0, envGetExitFuncPtr());
 }
 
+/* svcBreak ends the program: libnx calls it when a lock's kernel call fails
+ * (mutexLock, mutexUnlock) and from diagAbortWithResult. An emulator then
+ * tries to print the thread's stack the way it would for a title made with
+ * Nintendo's tools, and can fail at that itself (Ryujinx 1.3.351 does, for
+ * homebrew). So the program says first where the break came from: the
+ * caller, a backtrace, and for mutexLock the lock and what it holds. Offsets
+ * are from the program's start (__start__), as nm reports them. Linked in
+ * with --wrap=svcBreak (this folder's CMakeLists.txt). */
+#include <unwind.h>
+Result __real_svcBreak(u32 reason, uintptr_t address, uintptr_t size);
+const char* ps3_switch_thread_name(void);   /* switch_thread.c */
+extern char __start__[];
+typedef struct { uintptr_t pc[24]; int n; } sw_backtrace;
+static _Unwind_Reason_Code sw_backtrace_step(struct _Unwind_Context* c, void* p)
+{
+    sw_backtrace* b = (sw_backtrace*)p;
+    if (b->n >= 24) return _URC_END_OF_STACK;
+    b->pc[b->n++] = (uintptr_t)_Unwind_GetIP(c);
+    return _URC_NO_REASON;
+}
+static void sw_say(const char* s, int n)
+{
+    if (n <= 0) return;
+    svcOutputDebugString(s, (u64)n);
+    if (s_log_fd >= 0) write(s_log_fd, s, (size_t)n);   /* not under s_log_mu: that lock may be the broken one */
+}
+Result __wrap_svcBreak(u32 reason, uintptr_t address, uintptr_t size)
+{
+    static int s_in;
+    if (!__atomic_exchange_n(&s_in, 1, __ATOMIC_ACQ_REL)) {
+        const uintptr_t base = (uintptr_t)__start__;
+        const uintptr_t ra = (uintptr_t)__builtin_return_address(0);
+        char line[640];
+        int n = snprintf(line, sizeof line, "[switch] svcBreak(0x%x) from +0x%lx, thread '%s'\n", reason,
+                         (unsigned long)(ra - base), ps3_switch_thread_name());
+        sw_say(line, n);
+        /* mutexLock keeps the lock's address 24 bytes into its frame when it
+         * breaks, and the tag it wanted to store 16 bytes in */
+        if (ra - (uintptr_t)&mutexLock < 0xC8) {
+            /* mutexLock's frame: the frame pointer saved in this function's frame record */
+            const uint8_t* fp = *(const uint8_t* const*)__builtin_frame_address(0);
+            u32* lock = NULL;
+            u32 tag = 0;
+            memcpy(&lock, fp + 24, sizeof lock);
+            memcpy(&tag, fp + 16, sizeof tag);
+            n = snprintf(line, sizeof line, "[switch]   mutexLock(%p): holds 0x%08x, this thread's handle 0x%08x\n",
+                         (void*)lock, lock ? __atomic_load_n(lock, __ATOMIC_RELAXED) : 0u, tag);
+            sw_say(line, n);
+        }
+        sw_backtrace bt = { { 0 }, 0 };
+        _Unwind_Backtrace(sw_backtrace_step, &bt);
+        n = snprintf(line, sizeof line, "[switch]   backtrace:");
+        for (int i = 0; i < bt.n && n < (int)sizeof line - 24; i++)
+            n += snprintf(line + n, sizeof line - (size_t)n, " +0x%lx", (unsigned long)(bt.pc[i] - base));
+        if (n < (int)sizeof line - 1) line[n++] = '\n';
+        sw_say(line, n);
+        if (s_log_fd >= 0) fsync(s_log_fd);
+    }
+    return __real_svcBreak(reason, address, size);
+}
+
 void ps3_console_exit(int code)
 {
     exit(code);

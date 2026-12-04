@@ -62,6 +62,29 @@ shared layer); `runtime/platform/switch/` is the Switch behind it.
 - **The process.** It runs from `sdmc:/switch/<name>/`, logs to `<name>.log`
   there and to the kernel's debug output, and reads `<name>.env` (a
   `KEY=VALUE` a line) as its environment, since a title is started with none.
+- **A break.** libnx ends the program with `svcBreak` when a lock's kernel
+  call fails and from `diagAbortWithResult`. Before that the program logs
+  `[switch] svcBreak(...) from +0x...` with a backtrace (offsets from the
+  program's start, as `nm` gives them) and, for a lock, its address and what
+  it holds (`switch_host.c`, linked in with `--wrap=svcBreak`). Ryujinx then
+  tries to print the thread's stack as it would for a title made with
+  Nintendo's tools, fails at that for homebrew, and ends itself: with a stack
+  overflow (0xC00000FD) when the thread's host stack is deep, an unhandled
+  .NET exception otherwise. Neither says anything about the title; the
+  break before it does.
+- **Thread-locals.** devkitA64 compiles a thread-local read as a call
+  (`-mtp=soft`: `__aarch64_read_tp`, which libnx implements), not one
+  register read. The lifted code reads the pending tail call after every
+  call it makes, so on a console it keeps that in the guest context instead
+  (`PS3RECOMP_CTX_TRAMPOLINE`, set for every console).
+- **SPU code.** The physics tasks' whole-function forms (`spu_regions.py`)
+  are x86-64 code with AVX2 and FMA, and compile to empty hooks here: the
+  lifted code runs them. Exact single precision on the A57 would need the
+  same work done for NEON under the FPCR's round-toward-zero and flush-to-zero
+  modes, and checked against the SPU, which has not been done. A title
+  should compile its lifted SPU sources with `-ffp-contract=off`: otherwise
+  GCC may fuse a multiply and an add into one step that rounds once, where
+  the SPU rounds twice.
 
 ## Building
 
