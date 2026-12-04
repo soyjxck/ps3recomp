@@ -29,7 +29,7 @@ Example:
       --out <port>/spu/spu_workloads.c \
       --register-fn port_spu_register_all --constructor --title <port>
 """
-import argparse, glob, os, re, subprocess, sys
+import argparse, glob, json, os, re, subprocess, sys
 
 # ---- SPU ELF sizing + fingerprint (must match runtime/spu/spu_workload.c) ----
 
@@ -97,7 +97,28 @@ def debase_includes(path):
     if new != txt:
         open(path, "w", encoding="utf-8", newline="\n").write(new)
 
-def apply_native_hooks(srcc, prefix, hooks):
+def compile_regions(elf, outdir, srcc, prefix, extra, abi):
+    """spu_regions.py for one image, and its hooks in the lifted code."""
+    out = os.path.join(outdir, "spu_regions.c")
+    rep = os.path.join(outdir, "spu_regions.json")
+    cmd = [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "spu_regions.py"),
+           elf, "--symbol-prefix", prefix, "--output", out, "--report", rep]
+    if extra:
+        cmd += ["--extra-funcs", ",".join(x.lower().replace("0x", "") for x in extra.split(","))]
+    if abi:
+        cmd += ["--abi"]
+    if subprocess.run(cmd).returncode != 0:
+        sys.exit(f"[build_spu_workloads] spu_regions.py FAILED for {elf}")
+    src = open(srcc).read()
+    hooks = []
+    for a in json.load(open(rep))["functions"]:
+        if f"void {prefix}spu_func_{int(a, 16):08X}(spu_context* ctx) {{" in src:
+            hooks.append((int(a, 16), f"{prefix}region_hook_{a}"))
+    apply_native_hooks(srcc, prefix, hooks, quiet=True)
+    print(f"[build_spu_workloads] {os.path.basename(elf)}: {len(hooks)} functions as regions")
+
+
+def apply_native_hooks(srcc, prefix, hooks, quiet=False):
     """Make each hooked lifted function start with `if (FN(ctx)) return;`.
 
     hooks: [(addr, fn)]. A hook is a title-supplied native implementation of
@@ -118,7 +139,8 @@ def apply_native_hooks(srcc, prefix, hooks):
             continue
         proto = f"int {fn}(spu_context* ctx);\n"
         src = src[:i] + proto + head + call + src[i + len(head):]
-        print(f"[build_spu_workloads] native hook {fn} at 0x{addr:X}")
+        if not quiet:
+            print(f"[build_spu_workloads] native hook {fn} at 0x{addr:X}")
     open(srcc, "w").write(src)
 
 
@@ -149,6 +171,11 @@ def main():
                     metavar="IMAGE=ADDR:FN",
                     help="Call FN(ctx) first thing in the lifted function at ADDR of "
                          "IMAGE (see apply_native_hooks). Repeatable.")
+    ap.add_argument("--regions", action="append", default=[], metavar="IMAGE[:abi]",
+                    help="Compile IMAGE's whole functions a second time with spu_regions.py "
+                         "(<lifted>/<image>/spu_regions.c, to be built with AVX2, FMA and "
+                         "-frounding-math) and hook them into the lifted ones; with :abi, under "
+                         "the calling rules (spu_regions.py --abi). Repeatable.")
     ap.add_argument("--constructor", action="store_true",
                     help="also emit an __attribute__((constructor)) that calls the register fn at startup")
     ap.add_argument("--relift", action="store_true", help="re-lift even if a prior lift exists")
@@ -225,6 +252,8 @@ def main():
         # Make the lifted headers/sources location-independent.
         debase_includes(os.path.join(outdir, "spu_recomp.h"))
         debase_includes(srcc)
+        if img in args.regions or img + ":abi" in args.regions:
+            compile_regions(e, outdir, srcc, prefix, extra_funcs.get(img), img + ":abi" in args.regions)
         apply_native_hooks(srcc, prefix, native_hooks.get(img, []))
 
         sz = img_size(b)
