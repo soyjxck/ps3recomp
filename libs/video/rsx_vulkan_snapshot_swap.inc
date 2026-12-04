@@ -38,15 +38,21 @@
  * RSX_SNAP_INCR=0 (as the D3D12 engine's): copied whole always. 1, the
  * default: as above, where the driver has conservative rasterization (else
  * with MSAA only). 2: also where it has not. Off with the scene-feedback
- * switches that look at vertices. */
+ * switches that look at vertices. On a games console the default is 0: no
+ * console's driver has been seen to draw it right yet. */
 
 int g_vk_snap_incr = -1;   /* a host's in-run A/B flips it (main.cpp's DOD3_AB on Windows does the D3D12 one) */
 static int eng_snap_incr(void)
 {
     if (g_vk_snap_incr < 0) {
         const char* e = getenv("RSX_SNAP_INCR");
-        g_vk_snap_incr = e && *e ? atoi(e) : 1;
-        if (g_vk_snap_incr < 0) g_vk_snap_incr = 1;
+#ifdef PS3RECOMP_HOST_CONSOLE
+        const int usual = 0;
+#else
+        const int usual = 1;
+#endif
+        g_vk_snap_incr = e && *e ? atoi(e) : usual;
+        if (g_vk_snap_incr < 0) g_vk_snap_incr = usual;
     }
     return eng_stage_cpu_copy_enabled() ? 0 : g_vk_snap_incr;
 }

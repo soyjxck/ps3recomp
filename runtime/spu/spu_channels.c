@@ -1339,7 +1339,8 @@ void spu_ch_wake(spu_context* ctx)
      * made the predicate true before this; with a fence between the two steps
      * on both sides, either the waiter sees the predicate or this sees the
      * waiter. (Off Windows the lock and the condition variable are made on
-     * first use, for a context that mostly never needed them.) */
+     * first use: made here for a context that never waits, they were lost with
+     * its next reset, and a console's C library ran out of them.) */
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
     if (!__atomic_load_n(&ctx->ch_waiting, __ATOMIC_SEQ_CST)) return;
     /* Pass through the waiter's lock first. spu_ch_wait tests its predicate and

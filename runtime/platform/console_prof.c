@@ -111,9 +111,11 @@ void ps3_console_prof_thread_end(void)
 static int in_program(uintptr_t a) { return a >= s_lo && a < s_hi; }
 
 /* The layout of the context a handler gets is the kernel's, not the headers':
- * found once, from a signal a thread sends itself where it knows what the
- * program counter (in the program) and the stack pointer (near the handler's
- * own) must be. The two are 24 bytes apart (rip, cs, rflags, rsp). */
+ * found once, from a signal a thread sends itself. The kernel's frame is rip,
+ * cs, rflags, rsp, ss: a user-mode selector, flags with the bits a running
+ * thread always has, and a stack pointer a little above the handler's own.
+ * (The program counter itself says nothing: the signal arrives in the system
+ * library that sent it.) */
 static void find_context(const void* context)
 {
     uintptr_t here = (uintptr_t)&context;
@@ -123,10 +125,11 @@ static void find_context(const void* context)
     s_rip_at = (long)((const char*)&((const ucontext_t*)context)->uc_mcontext.gregs[REG_RIP] - (const char*)context);
 #else
     for (long at = 0x10; at <= 0x1C0; at += 8) {
-        uintptr_t rip, rsp;
-        memcpy(&rip, c + at, sizeof rip);
-        memcpy(&rsp, c + at + 24, sizeof rsp);
-        if (rip >= s_lo && rip < s_hi && rsp > here && rsp - here < 65536) { s_rip_at = at; return; }
+        uint64_t f[5];
+        memcpy(f, c + at, sizeof f);
+        const uint32_t cs = (uint32_t)(f[1] & 0xFFFF), ss = (uint32_t)(f[4] & 0xFFFF);
+        if (f[0] > 0x10000 && (cs & 3) == 3 && cs < 0x100 && (ss & 3) == 3 && ss < 0x100 &&
+            (f[2] & 0x202) == 0x202 && f[2] < 0x400000 && f[3] > here && f[3] - here < 65536) { s_rip_at = at; return; }
     }
 #endif
 }
@@ -151,7 +154,9 @@ static void on_sample(int sig, siginfo_t* info, void* context)
 #endif
         uintptr_t key = 0;
         if (in_program(rip)) key = (rip & ~(uintptr_t)15) | 2u;      /* 16 bytes of code a key; bit 1 keeps it from 0 */
-        else {
+        else if (rsp > s->stack_top || s->stack_top - rsp > ((uintptr_t)32 << 20)) {
+            key = 2u | OUTSIDE;      /* not on this thread's stack: not looked at */
+        } else {
             uintptr_t end = rsp + 2048;
             if (end > s->stack_top) end = s->stack_top;
             for (uintptr_t a = rsp & ~(uintptr_t)7; a + 8 <= end && !key; a += 8) {
