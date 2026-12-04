@@ -38,24 +38,32 @@ if(PS3RECOMP_CONSOLE STREQUAL "hosttest" AND NOT CMAKE_SYSTEM_NAME STREQUAL "Lin
 endif()
 
 # cellFiber switches host contexts with Windows fibers on Windows and the
-# ucontext routines everywhere else. Apple arm64 has a third, opt-in option: a
+# ucontext routines everywhere else. AArch64 has a third option: a
 # hand-written register switch that skips swapcontext's signal-mask work, and
-# unlike ucontext it exists in every Apple process. It is Apple arm64 only
-# because host_fiber_aarch64.S implements exactly that ABI.
+# unlike ucontext it exists in every Apple process. Opt-in on Apple arm64 and
+# Linux arm64; on Android, whose C library has no makecontext/swapcontext, it
+# is the default. host_fiber_aarch64.S is AAPCS64 only, as Mach-O or ELF.
 set(_ps3_fiber_arm64 OFF)
 if(APPLE AND (CMAKE_OSX_ARCHITECTURES STREQUAL "arm64" OR
    (NOT CMAKE_OSX_ARCHITECTURES AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(arm64|aarch64)$")))
     set(_ps3_fiber_arm64 ON)
+elseif((ANDROID OR CMAKE_SYSTEM_NAME STREQUAL "Linux") AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(arm64|aarch64)$")
+    set(_ps3_fiber_arm64 ON)
 endif()
-set(PS3RECOMP_FIBER_BACKEND "ucontext" CACHE STRING
-    "cellFiber host context switch: ucontext (default) or aarch64 (Apple arm64)")
+if(ANDROID)
+    set(_ps3_fiber_default "aarch64")
+else()
+    set(_ps3_fiber_default "ucontext")
+endif()
+set(PS3RECOMP_FIBER_BACKEND "${_ps3_fiber_default}" CACHE STRING
+    "cellFiber host context switch: ucontext (default; not on Android) or aarch64 (arm64)")
 set_property(CACHE PS3RECOMP_FIBER_BACKEND PROPERTY STRINGS ucontext aarch64)
 if(PS3RECOMP_FIBER_BACKEND STREQUAL "aarch64")
     if(NOT _ps3_fiber_arm64)
         message(FATAL_ERROR
-            "PS3RECOMP_FIBER_BACKEND=aarch64 requires a single-arch Apple arm64 build "
-            "(-DCMAKE_OSX_ARCHITECTURES=arm64): host_fiber_aarch64.S is that ABI only, "
-            "and a universal binary would need a second one.")
+            "PS3RECOMP_FIBER_BACKEND=aarch64 requires a single-arch arm64 build "
+            "(Apple: -DCMAKE_OSX_ARCHITECTURES=arm64; Linux or Android on aarch64): "
+            "host_fiber_aarch64.S is AAPCS64 only, and a universal binary would need a second one.")
     endif()
     enable_language(ASM)
 elseif(NOT PS3RECOMP_FIBER_BACKEND STREQUAL "ucontext")
@@ -522,7 +530,7 @@ if(PS3RECOMP_RSX_VULKAN)
         # Windows build runs with RSX_BACKEND=vulkan, in an SDL2 window: what a
         # port boots on Linux (rsx_vulkan_engine_init). It brings the mouse
         # (rsx_host_mouse.h) with its window, so rsx_host_mouse.c stands down.
-        if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        if(CMAKE_SYSTEM_NAME STREQUAL "Linux" OR ANDROID)
             set_property(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/rsx_vulkan_engine.c"
                          APPEND PROPERTY COMPILE_DEFINITIONS PS3RECOMP_HAVE_VULKAN=1)
             set_property(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/rsx_vulkan_engine.c"

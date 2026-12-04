@@ -1,19 +1,35 @@
-// Apple AArch64, AAPCS64 2026Q3 6.1: x19-x29, SP, low v8-v15.
-// Opt-in: macOS still defaults to ucontext, which has no raw register record.
-// x18 is reserved. FPCR is global, FPSR caller-saved. Only the context record
-// is written, preserving both red zones. SME/MTE stacks are not qualified.
+// AArch64, AAPCS64 2026Q3 6.1: x19-x29, SP, low v8-v15. The same registers
+// on Apple and on Linux/Android; only the object format differs (Mach-O's
+// leading underscore and .private_extern, ELF's .hidden and symbol types).
+// Opt-in on macOS, which still defaults to ucontext (no raw register record);
+// the only switch on Android, whose C library has no makecontext/swapcontext.
+// x18 is reserved (Apple's, and Android's shadow call stack: not touched). FPCR
+// is global, FPSR caller-saved. Only the context record is written, preserving
+// both red zones. SME/MTE stacks are not qualified.
 #include "host_fiber_ctx.h"
-#if !defined(__APPLE__) || !defined(__aarch64__)
-#error "host_fiber_aarch64.S implements the Apple AArch64 ABI only"
+#if !defined(__aarch64__) || !(defined(__APPLE__) || defined(__linux__))
+#error "host_fiber_aarch64.S implements AAPCS64 on Apple and Linux/Android only"
 #endif
 #if defined(__arm64e__)
 #error "arm64e pointer-authenticated returns are not qualified"
 #endif
+#if defined(__APPLE__)
+#define SYM(x) _##x
+#define HIDDEN(x) .private_extern SYM(x)
+#define FUNC(x)
+#define END(x)
+#else
+#define SYM(x) x
+#define HIDDEN(x) .hidden x
+#define FUNC(x) .type x, %function
+#define END(x) .size x, . - x
+#endif
 .text
 .p2align 4
-.globl _ps3_host_ctx_switch
-.private_extern _ps3_host_ctx_switch
-_ps3_host_ctx_switch:
+.globl SYM(ps3_host_ctx_switch)
+HIDDEN(ps3_host_ctx_switch)
+FUNC(ps3_host_ctx_switch)
+SYM(ps3_host_ctx_switch):
 .cfi_startproc
     stp x19, x20, [x0, #HOST_CTX_X19]
     stp x21, x22, [x0, #HOST_CTX_X21]
@@ -41,15 +57,21 @@ _ps3_host_ctx_switch:
     mov sp, x9
     ret
 .cfi_endproc
+END(ps3_host_ctx_switch)
 
 // New contexts have x19=f and x29 pointing at a zero frame record.
 .p2align 2
-.globl _ps3_host_fiber_trampoline
-.private_extern _ps3_host_fiber_trampoline
-_ps3_host_fiber_trampoline:
+.globl SYM(ps3_host_fiber_trampoline)
+HIDDEN(ps3_host_fiber_trampoline)
+FUNC(ps3_host_fiber_trampoline)
+SYM(ps3_host_fiber_trampoline):
 .cfi_startproc
 .cfi_undefined x30
     mov x0, x19
-    bl _ps3_host_fiber_start
+    bl SYM(ps3_host_fiber_start)
     brk #0xf1be
 .cfi_endproc
+END(ps3_host_fiber_trampoline)
+#if defined(__linux__)
+.section .note.GNU-stack,"",%progbits
+#endif
