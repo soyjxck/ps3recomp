@@ -38,6 +38,9 @@ int32_t ps4_map_direct_memory(void** addr, size_t len, int32_t prot, int32_t fla
             PS4_SYM(sceKernelMapDirectMemory);
 int32_t ps4_release_direct_memory(int64_t start, size_t len) PS4_SYM(sceKernelReleaseDirectMemory);
 size_t  ps4_direct_memory_size(void) PS4_SYM(sceKernelGetDirectMemorySize);
+/* What is left of the title's flexible memory (its program's image, small
+ * stacks and anonymous mappings come out of it). */
+int32_t ps4_available_flexible_memory_size(size_t* size) PS4_SYM(sceKernelAvailableFlexibleMemorySize);
 int32_t ps4_munmap(void* addr, size_t len) PS4_SYM(sceKernelMunmap);
 int32_t ps4_mprotect(const void* addr, size_t len, int32_t prot) PS4_SYM(sceKernelMprotect);
 int32_t ps4_query_memory_protection(void* addr, void** start, void** end, uint32_t* prot)

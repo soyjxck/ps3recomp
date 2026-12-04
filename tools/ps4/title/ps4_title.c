@@ -17,11 +17,30 @@
  *                        (the system's flexible pool, then the title's) would
  *                        find its first choice gone. Without it the kit's
  *                        default order stands.
+ *   PS4_TITLE_FLEXIBLE_MB  the title's flexible memory, asked for in the
+ *                        program's process parameters (its memory parameter's
+ *                        flexibleMemorySize, as a retail game asks). Without
+ *                        it the system's default holds (448 MiB by the
+ *                        emulators' reading; ps4-kit's ports measured about
+ *                        720 MiB on hardware). Not tried on a console: a value
+ *                        the system does not accept may keep the title from
+ *                        starting.
  */
 #include "ps4_kit.h"
 #include "ps4_kit_diag.h"
 
+#include <stdint.h>
+
 PS4_DIAG_DATA_DIR(PS4_TITLE_DATA_DIR);
+
+#ifdef PS4_TITLE_FLEXIBLE_MB
+/* Replaces the kit's start-up code's weak one (ps4_crt1.S, all pointers
+ * null): its size, then the extended page table, the flexible memory size,
+ * extended memory 1, the extended GPU page table and extended memory 2. */
+static uint64_t s_flexible_bytes = (uint64_t)PS4_TITLE_FLEXIBLE_MB << 20;
+__attribute__((used, aligned(8)))
+uint64_t* const _sceKernelMemParam[6] = { (uint64_t*)(uintptr_t)0x30, 0, &s_flexible_bytes, 0, 0, 0 };
+#endif
 
 void ps4_kit_configure_heap(ps4_kit_heap_options* options)
 {

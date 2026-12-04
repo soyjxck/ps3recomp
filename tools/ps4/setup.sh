@@ -63,6 +63,8 @@ if [[ ! -f $PS4_MESA_BUILD/src/amd/vulkan/libvulkan_radeon.a ]]; then
     bash "$here/fetch_mesa.sh" > "$PS4_ROOT/logs/mesa.log" 2>&1 || { tail -5 "$PS4_ROOT/logs/mesa.log" >&2; exit 1; }
     bash "$PS4_KIT/gpu/build-mesa.sh" >> "$PS4_ROOT/logs/mesa.log" 2>&1 || { tail -30 "$PS4_ROOT/logs/mesa.log" >&2; exit 1; }
 fi
+# BLAKE3's AVX2 and AVX-512 code out of the driver (the console's processor has neither)
+bash "$here/narrow_blake3.sh"
 
 echo "==> glslang"
 bash "$here/build-deps.sh" > "$PS4_ROOT/logs/deps.log" 2>&1 || { tail -20 "$PS4_ROOT/logs/deps.log" >&2; exit 1; }

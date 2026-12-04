@@ -169,6 +169,13 @@ void ps3_console_init(const char* title)
     if (env_long("PS3_CONSOLE_GUARD", 1)) ps4_kit_start_starvation_guard(20, 100, 600, 2);   /* its lines to stderr */
 
     fprintf(stderr, "[ps4] %s starts: data in %s, %d cores\n", name, s_data_dir, ps3_console_cpu_count());
+    /* The program's image is loaded into the title's flexible memory, and on
+     * a PlayStation 5 a game-sized one left too little of it for the display
+     * to open (docs/PS4.md). What is left of it here, before any thread or
+     * driver has taken some: */
+    { size_t flexible = 0;
+      const int32_t rc = ps4_available_flexible_memory_size(&flexible);
+      fprintf(stderr, "[ps4] flexible memory left at the start: %zu MiB (0x%x)\n", flexible >> 20, (unsigned)rc); }
     ps4_boot_trace("ps3_console_init done");
 }
 

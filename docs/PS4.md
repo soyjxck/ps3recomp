@@ -239,6 +239,18 @@ found:
   only opens memory that is already zero. Reservations are asked for well
   above `0x4'0000'0000` and never at an address the kernel picks: the system
   library keeps objects of its own around `0x2'0000'0000`.
+- **Flexible memory and the program's size.** On a PlayStation 5 the
+  program's image was charged to the title's flexible memory, and a game's
+  image (448 MiB) left too little of it for the display to open. The same may
+  happen here: emulators read the PlayStation 4's default as 448 MiB, and
+  ps4-kit's ports measured about 720 MiB on hardware. The host writes what
+  is left at the start to the log (`flexible memory left at the start`). A
+  title can ask for a size of its own: `FLEXIBLE_MB` of
+  `ps3recomp_ps4_title()` fills in the program's memory parameter
+  (`_sceKernelMemParam`'s `flexibleMemorySize`, as a retail game asks).
+  Off by default: a value the system does not accept may keep the title from
+  starting, and none has been tried. The heap does not depend on it: with
+  `BIG_IMAGE` the kit makes it in direct memory.
 - **Threads.** The kit's `pthread_create` places the stacks: one of 8 MiB or
   more is reserved and backed with direct memory as the thread reaches down
   it, which is what a 256 MiB guest thread needs. The shared thread layer is
@@ -253,6 +265,14 @@ found:
   PlayStation 5; the touch pad's click is SELECT.
 - **The processor** has no AVX2 and no FMA (`-march=btver2`): lifted code is
   built without `x86-64-v3`, and a PowerPC `fmadd` is the C library's `fma()`.
+  The SPU regions (`tools/spu_regions.py`), which need both, are built as
+  their stubs (`PS3RECOMP_NO_SPU_REGIONS`): every hook says no and the lifted
+  SPU code runs. Check a linked program for instructions this processor lacks
+  with `tools/ps4/check_isa.sh`.
+- **Thread-locals** are the processor's own here (not emulated as on the
+  PlayStation 5). The pending tail call still lives in the guest context
+  (`PS3RECOMP_CTX_TRAMPOLINE`, on for every console), so a PlayStation 4
+  build takes the same lift as a PlayStation 5 one.
 - **Signals.** The runtime's fault handlers sit in front of the kit's crash
   handler and pass on what is not theirs (a lazily backed stack's fault is the
   kit's). Threads are parked with SIGURG; SIGUSR1, SIGUSR2, SIGPROF and

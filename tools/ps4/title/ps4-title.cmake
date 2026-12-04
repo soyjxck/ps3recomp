@@ -24,11 +24,16 @@
 #   ICON        a 512x512 PNG (default: the kit sample's)
 #   BIG_IMAGE   the program fills the pool the system loads it from (a
 #               recompiled game's does): see ps4_title.c
+#   FLEXIBLE_MB the title's flexible memory in MiB, asked for in the
+#               program (default: the system's): see ps4_title.c
 
 set(_ps3recomp_ps4_title_dir ${CMAKE_CURRENT_LIST_DIR})
 
 function(ps3recomp_ps4_title target)
-    cmake_parse_arguments(PARSE_ARGV 1 T "BIG_IMAGE" "TITLE_ID;NAME;VERSION;DATA_NAME;ICON" "")
+    cmake_parse_arguments(PARSE_ARGV 1 T "BIG_IMAGE" "TITLE_ID;NAME;VERSION;DATA_NAME;ICON;FLEXIBLE_MB" "")
+    if(T_FLEXIBLE_MB AND NOT T_FLEXIBLE_MB MATCHES "^[1-9][0-9]*$")
+        message(FATAL_ERROR "ps3recomp_ps4_title(${target}): FLEXIBLE_MB is a number of MiB")
+    endif()
     if(NOT T_TITLE_ID OR NOT T_NAME OR NOT T_DATA_NAME)
         message(FATAL_ERROR "ps3recomp_ps4_title(${target}): TITLE_ID, NAME and DATA_NAME are required")
     endif()
@@ -45,7 +50,8 @@ function(ps3recomp_ps4_title target)
     target_include_directories(${target}_ps4title PRIVATE ${PS4_KIT_DIR}/runtime)
     target_compile_definitions(${target}_ps4title PRIVATE
         "PS4_TITLE_DATA_DIR=\"/data/${T_DATA_NAME}\"" "PS4_TITLE_TAG=\"${T_DATA_NAME}\""
-        $<$<BOOL:${T_BIG_IMAGE}>:PS4_TITLE_BIG_IMAGE=1>)
+        $<$<BOOL:${T_BIG_IMAGE}>:PS4_TITLE_BIG_IMAGE=1>
+        $<$<BOOL:${T_FLEXIBLE_MB}>:PS4_TITLE_FLEXIBLE_MB=${T_FLEXIBLE_MB}>)
     target_compile_options(${target}_ps4title PRIVATE -O2)
 
     set_target_properties(${target} PROPERTIES LINKER_LANGUAGE CXX)   # glslang, the kit's runtime

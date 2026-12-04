@@ -90,6 +90,7 @@ int32_t sceKernelReserveVirtualRange(void** addr, size_t len, int32_t flags, siz
 }
 
 size_t sceKernelGetDirectMemorySize(void) { return DMEM_BYTES; }
+int32_t sceKernelAvailableFlexibleMemorySize(size_t* size) { *size = (size_t)300 << 20; return 0; }
 
 int32_t sceKernelAllocateDirectMemory(int64_t lo, int64_t hi, size_t len, size_t alignment, int32_t type, int64_t* out)
 {
