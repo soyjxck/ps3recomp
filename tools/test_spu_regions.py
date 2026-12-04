@@ -480,7 +480,7 @@ def main():
             subprocess.run(base + ["-O1", "-I" + tmp, tmp + "/spu_recomp.c", "-o", tmp + "/l.o"], check=True)
             # a local that is read and may not have been set is undefined in C, whatever the value is used for
             c = subprocess.run([x for x in base if x != "-w"] + ["-Wno-everything", "-Werror=uninitialized", "-Werror=sometimes-uninitialized",
-                               "-O2", "-frounding-math", "-ffp-contract=off", tmp + "/r.c", "-o", tmp + "/r.o"], capture_output=True, text=True)
+                               "-O2", "-frounding-math", "-ffp-contract=off", "-DSPR_TAG_STATUS_CALL", tmp + "/r.c", "-o", tmp + "/r.o"], capture_output=True, text=True)
             if c.returncode:
                 print("seed %d: FAIL, does not compile: %s" % (seed, (c.stderr.strip().splitlines() or [""])[0][-120:]), flush=True)
                 fails += 1

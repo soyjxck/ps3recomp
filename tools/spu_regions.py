@@ -1679,6 +1679,11 @@ class Emit:
                     self.store_clears(None, 0)
                     self.rn()
                     self.out("spu_wrch(ctx, %s, spr_u(spr_s(%s)));" % (o.name, w))
+            elif o.kind == "rdch" and o.name == "MFC_RdTagStat":
+                self.store_clears(None, 0)
+                t = self.tmp()
+                self.out("V %s = spr_tag_status(ctx, csr);" % t)
+                self.cur[o.d] = Val(t)
             elif o.kind in ("rdch", "rchcnt"):
                 self.store_clears(None, 0)
                 t = self.tmp()
