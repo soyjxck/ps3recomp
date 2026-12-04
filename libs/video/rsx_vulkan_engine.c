@@ -42,10 +42,13 @@
  * with MSAA, HDR or the scene-feedback switches below that look ahead.
  *
  * The scene-feedback copies (a draw that samples the target it draws into
- * samples a snapshot of it, copied whole each time; Drakengard 3's Chapter 5
- * bosses ask for 200 to 560 a frame) have switches of their own, all off
- * unless set to 1 (rsx_vulkan_snapshot_rect.inc, _channels.inc), and none
- * applies with MSAA or HDR on:
+ * samples a snapshot of it; Drakengard 3's Chapter 5 bosses ask for 200 to
+ * 560 a frame) are not made: target and snapshot change images and the draws
+ * in between are drawn again as copies of their pixels
+ * (rsx_vulkan_snapshot_swap.inc). RSX_SNAP_INCR=0: copied whole each time.
+ * The switches of the copies themselves, all off unless set to 1
+ * (rsx_vulkan_snapshot_rect.inc, _channels.inc); those that look at vertices
+ * turn the above off, and none applies with MSAA or HDR on:
  *   RSX_SNAPSHOT_DIRTY_RECTS      a later copy in a submit covers only what
  *                                 the draws since the last one could write
  *                                 (their scissors; the reviewed vertex
@@ -267,9 +270,14 @@ typedef struct {
     u32 w, h, mips, faces;     /* host pixels */
     u32 gw, gh;                /* guest pixels */
     u32 vid;                   /* names `view` in a descriptor set's key: never used twice */
+    u32 iid;                   /* names `img` (OBJ_VIEW: the image `view` is of): never used twice */
     VkImageLayout layout;      /* the owner's */
     int retired;
     VkComponentSwizzle sample_alpha; /* logical alpha's physical component for a view */
+    /* OBJ_VIEW: its mapping, and its view of the other image its surface
+     * changes places with (eng_view_follow). */
+    VkComponentMapping map;
+    VkImageView view2; u32 vid2, iid2;
     /* MSAA: the multisampled twin a 3D pass draws into (eng_ms_*), resolved
      * into this image at the end of every such pass. ms_stale: this image
      * was written another way, so the twin is refreshed before its next pass. */
@@ -291,6 +299,7 @@ typedef struct {
     VkFormat rt_fmt;
     u32 cube_mask;                         /* fragment units the program declares TextureCube */
     int no_depth;                          /* drawn without a depth attachment (the helpers) */
+    int conservative;                      /* every pixel a primitive touches (eng_copy_pso) */
     int live;
     /* A fragment program whose text names rsx_hdr_plane writes the HDR
      * highlight plane at its second output (eng_hdr_plane_*): the build with
@@ -300,6 +309,7 @@ typedef struct {
     int snapshot_alpha_kind; /* reviewed particle FP: readers 1/2, alpha-preserving writer 3 */
     VkPipeline psoh[3]; int failedh[3];
     u8 building[3], building1[3];          /* pso / pso1 being built by some thread (s_pipe_cond) */
+    u16 copy_slot;                         /* its copy pipeline in s_cp, plus one (eng_copy_pso) */
 } EngPipeline;
 
 typedef struct { u64 hash; VkShaderModule mod; int building; } EngModule;
@@ -414,7 +424,7 @@ static CONDITION_VARIABLE s_mod_cond = CONDITION_VARIABLE_INIT;
 static u32 s_pipe_gen;
 static SRWLOCK s_mem_lock = SRWLOCK_INIT;
 static SRWLOCK s_obj_lock = SRWLOCK_INIT;   /* an object's slot being taken: the walker and the encoder make them */
-static int s_has_maint5, s_query_precise;
+static int s_has_maint5, s_query_precise, s_has_conservative;
 
 static VkCommandBuffer s_cmd; static u32 s_slot;
 static EngObj s_obj[ENG_MAX_OBJECTS];
@@ -995,11 +1005,14 @@ static EngObj* eng_obj(u32 handle)
     EngObj* o = &s_obj[handle - 1];
     return o->kind ? o : NULL;
 }
+/* (the encoder changes a target's image for another, eng_snap_swap, while the
+ * walker asks only whether there is one) */
+static int obj_made(const EngObj* o) { return o && __atomic_load_n(&o->img, __ATOMIC_RELAXED) != VK_NULL_HANDLE; }
 static EngObj* eng_owner(u32 handle)
 {
     EngObj* o = eng_obj(handle);
     if (o && o->kind == OBJ_VIEW) o = eng_obj(o->alias);
-    return o && o->img ? o : NULL;
+    return obj_made(o) ? o : NULL;
 }
 static int eng_obj_scaled(u32 handle)
 {
@@ -1009,6 +1022,15 @@ static int eng_obj_scaled(u32 handle)
 static VkImageAspectFlags obj_aspect(const EngObj* o)
 {
     return o->kind == OBJ_DEPTH ? (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT) : VK_IMAGE_ASPECT_COLOR_BIT;
+}
+
+static u32 s_vid;   /* under s_obj_lock */
+static u32 eng_vid(void)
+{
+    AcquireSRWLockExclusive(&s_obj_lock);
+    const u32 v = ++s_vid;
+    ReleaseSRWLockExclusive(&s_obj_lock);
+    return v;
 }
 
 static u32 eng_obj_add(EngObjKind kind)
@@ -1027,7 +1049,8 @@ static u32 eng_obj_add(EngObjKind kind)
     }
     memset(&s_obj[slot], 0, sizeof s_obj[slot]);
     s_obj[slot].kind = kind;
-    { static u32 vid; s_obj[slot].vid = ++vid; }
+    s_obj[slot].vid = s_obj[slot].iid = ++s_vid;
+    if (kind == OBJ_VIEW) s_obj[slot].iid = 0;   /* its view is made when it is first used */
     if (slot == s_obj_count) __atomic_store_n(&s_obj_count, slot + 1, __ATOMIC_RELEASE);
     ReleaseSRWLockExclusive(&s_obj_lock);
     return slot + 1;
@@ -1080,6 +1103,7 @@ static void eng_obj_destroy(EngObj* o)
     if (o->ms_att) vkDestroyImageView(s_dev, o->ms_att, NULL);
     if (o->ms_img) { vkDestroyImage(s_dev, o->ms_img, NULL); mem_free(&o->ms_mem); }
     if (o->view) vkDestroyImageView(s_dev, o->view, NULL);
+    if (o->view2) vkDestroyImageView(s_dev, o->view2, NULL);
     if (o->att) vkDestroyImageView(s_dev, o->att, NULL);
     if (o->img) vkDestroyImage(s_dev, o->img, NULL);
     mem_free(&o->mem);
@@ -1777,6 +1801,9 @@ static VkPipeline eng_build_pso(const EngPipeline* p, int cls, VkShaderModule fs
                     : rs->cull_face == 0x0408u ? VK_CULL_MODE_FRONT_AND_BACK : VK_CULL_MODE_NONE;
     /* D3D's winding carries over unchanged under the negative viewport. */
     rz.frontFace = rs->front_face == 0x0901u ? VK_FRONT_FACE_COUNTER_CLOCKWISE : VK_FRONT_FACE_CLOCKWISE;
+    VkPipelineRasterizationConservativeStateCreateInfoEXT rzc = { VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_CONSERVATIVE_STATE_CREATE_INFO_EXT };
+    rzc.conservativeRasterizationMode = VK_CONSERVATIVE_RASTERIZATION_MODE_OVERESTIMATE_EXT;
+    if (p->conservative) rz.pNext = &rzc;
 
     VkPipelineMultisampleStateCreateInfo ms = { VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO };
     ms.rasterizationSamples = samples;
@@ -2248,7 +2275,7 @@ static u32 eng_surface_view(void* user, u32 surface, u32 remap, u32 rsx_format)
 {
     (void)user;
     EngObj* o = eng_obj(surface);
-    if (!o || !o->img) return 0;
+    if (!obj_made(o)) return 0;
     for (u32 i = 0; i < s_view_count; i++)
         if (s_view[i].surface == surface && s_view[i].remap == remap && s_view[i].format == rsx_format)
             return s_view[i].view;
@@ -2258,8 +2285,8 @@ static u32 eng_surface_view(void* user, u32 surface, u32 remap, u32 rsx_format)
     EngObj* v = &s_obj[handle - 1];
     o = eng_obj(surface);
     v->alias = surface; v->fmt = o->fmt; v->w = o->w; v->h = o->h; v->gw = o->gw; v->gh = o->gh; v->mips = 1; v->faces = 1;
-    v->sample_alpha=eng_mapping(remap,rsx_format).a;
-    v->view = make_view(o->img, o->fmt, VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_COLOR_BIT, 1, 1, eng_mapping(remap, rsx_format));
+    v->map = eng_mapping(remap, rsx_format);
+    v->sample_alpha = v->map.a;
     s_view[s_view_count].surface = surface; s_view[s_view_count].remap = remap;
     s_view[s_view_count].format = rsx_format; s_view[s_view_count].view = handle;
     s_view_count++;
@@ -2301,13 +2328,13 @@ static u32 eng_color_snapshot(void* user, u32 surface)
 {
     (void)user;
     EngObj* t = eng_obj(surface);
-    if (!t || !t->img || s_rec_count >= ENG_MAX_RECORDS) return 0;
+    if (!obj_made(t) || s_rec_count >= ENG_MAX_RECORDS) return 0;
     static struct { u32 surface, snap; } pool[32]; static u32 npool;
     u32 dst = 0, slot = npool;
     for (u32 i = 0; i < npool; i++) if (pool[i].surface == surface) { slot = i; break; }
     if (slot < npool) {
         EngObj* d = eng_obj(pool[slot].snap);
-        if (d && d->img && d->w == t->w && d->h == t->h && d->fmt == t->fmt) dst = pool[slot].snap;
+        if (obj_made(d) && d->w == t->w && d->h == t->h && d->fmt == t->fmt) dst = pool[slot].snap;
     }
     if (!dst) {
         dst = eng_image(OBJ_SNAPSHOT, t->fmt, t->w, t->h, 1, 1, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
@@ -2317,6 +2344,7 @@ static u32 eng_color_snapshot(void* user, u32 surface)
         EngObj* d = &s_obj[dst - 1];
         d->gw = t->gw; d->gh = t->gh;
         d->view = make_view(d->img, d->fmt, VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_COLOR_BIT, 1, 1, k_identity);
+        d->att = make_view(d->img, d->fmt, VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_COLOR_BIT, 1, 1, k_identity);
         if (slot == npool) { if (npool >= 32) return 0; npool++; }
         pool[slot].surface = surface; pool[slot].snap = dst;
     }
