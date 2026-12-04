@@ -72,6 +72,7 @@ class Prog:
         self.abi = abi
         self.w = []
         self.nf = self.r.randint(2, 5)
+        self.tiny = seed >= 70000
         self.calls = []                     # (index, function)
         self.icalls = []                    # (index of the ila, function)
         self.pool, self.pooled = [], []     # constants after the code: (index of the lqr, number of the constant)
@@ -178,6 +179,22 @@ class Prog:
         b, off = r.choice(BASES), r.randrange(64)
         a, q = self.two()
         m = r.choice([x for x in GEN if x not in (a, q)])
+        if self.tiny and r.random() < 0.4:
+            # a small integer (as a float: a denormal, zero to the arithmetic) or what a C compiler can see is zero, into
+            # floating point: the host's compiler must not work with it as if denormals counted
+            c = r.choice([1, 15, 127, 255, 496])
+            if r.random() < 0.4:
+                w += [ri10(RI10["andi"], a, R(), c), ri10(RI10["andi"], m, a, r.choice([x for x in (1, 14, 240, 496) if not x & c] or [0]))]
+                w.append(rr(RR[r.choice(["fa", "fs", "fa"])], R(), *r.choice([(a, m), (m, a)])))
+                return
+            w.append(r.choice([ri10(RI10["andi"], a, R(), c), rr(R1["clz"], a, R()), ri16(RI16["il"], a, r.choice([0, 1, 7, 300])), rr(RR["ceq"], a, R(), R())]))
+            w.append(r.choice([ri10(RI10["andi"], m, a, r.choice([0, 496, 240, 15])), ri10(RI10["sfi"], m, a, 0), rr(RR["clgt"], m, a, R()), ri16(RI16["il"], m, 0)]))
+            if r.random() < 0.3:
+                w += [ri10(STQD, m, b, 4), ri10(LQD, m, b, 4)]
+            x, y = r.choice([(a, m), (m, a), (R(), m), (m, R()), (a, a), (m, m)])
+            n = r.choice(["fa", "fs", "fm", "fcgt", "fceq", "fcmgt", "fma", "fms", "fnms"])
+            w.append(rrr(RRR[n], R(), x, r.choice([y, R()]), r.choice([y, m])) if n in RRR else rr(RR[n], R(), x, y))
+            return
         if k < 0.2:
             # a byte or a halfword into the preferred place, widened
             n = r.choice([3, 2])
@@ -461,7 +478,13 @@ def main():
             hd = open(tmp + "/spu_recomp.h").read().replace("../../runtime/spu/", "")
             open(tmp + "/spu_recomp.h", "w").write(hd)
             subprocess.run(base + ["-O1", "-I" + tmp, tmp + "/spu_recomp.c", "-o", tmp + "/l.o"], check=True)
-            subprocess.run(base + ["-O2", "-frounding-math", "-ffp-contract=off", tmp + "/r.c", "-o", tmp + "/r.o"], check=True)
+            # a local that is read and may not have been set is undefined in C, whatever the value is used for
+            c = subprocess.run([x for x in base if x != "-w"] + ["-Wno-everything", "-Werror=uninitialized", "-Werror=sometimes-uninitialized",
+                               "-O2", "-frounding-math", "-ffp-contract=off", tmp + "/r.c", "-o", tmp + "/r.o"], capture_output=True, text=True)
+            if c.returncode:
+                print("seed %d: FAIL, does not compile: %s" % (seed, (c.stderr.strip().splitlines() or [""])[0][-120:]), flush=True)
+                fails += 1
+                continue
             subprocess.run(base + ["-O0", tmp + "/t.c", "-o", tmp + "/t.o"], check=True)
             exe = tmp + "/t.exe"
             subprocess.run([clang, "-o", exe, tmp + "/h.o", tmp + "/l.o", tmp + "/r.o", tmp + "/t.o"], check=True)

@@ -1324,6 +1324,13 @@ class Emit:
             self.cur[r] = v
         return v
 
+    def operand(self, r):
+        """An operation's operand. Where no lane of a register is live its local need not have been set (shlqbyi by 25
+        reads nothing): such an operand is zero, since reading the local would be undefined in C."""
+        if r not in self.cur and r not in self.bconst and not lget(self.loc[self.bs], r):
+            return Val(const=(0, 0, 0, 0))
+        return self.get(r)
+
     def rn(self):
         """The caller's rounding, for a runtime call. It stays until something needs the other one (rz)."""
         if not self.near:
@@ -1384,8 +1391,17 @@ class Emit:
         return v.name
 
     def fvec(self, v):
-        """v's vector, for a floating point operation."""
-        return "spr_k(%s)" % self.vec(v) if v.const is not None else self.vec(v)
+        """v's vector, for a floating point operation: the C compiler must know nothing about it (spr_k). Results of
+        floating point operations are like that already; anything else becomes so in place, once in the block."""
+        n = self.vec(v)
+        if v.const is not None:
+            return "spr_k(%s)" % n
+        if n not in self.hidden:
+            self.hidden.add(n)
+            self.out("%s = spr_k(%s);" % (n, n))
+            if v.dep:
+                self.pend.append((n, "spr_k(%s)" % n))
+        return n
 
     def same_zeros(self, *vs):
         """Values that go into one vector: either each is a floating point result, whose zeros' signs can wait, or none."""
@@ -1483,7 +1499,7 @@ class Emit:
 
     def do_op(self, o, d):
         n = o.name
-        src = [self.get(r) for r in o.src]
+        src = [self.operand(r) for r in o.src]
         if n == "shufb" and o.mask is not None:
             src[2] = Val(const=o.mask)                      # liveness does not keep the mask's register
         if all(v.const is not None for v in src):
@@ -1495,6 +1511,7 @@ class Emit:
         if n in FP:
             a = ", ".join(self.fvec(v) for v in src)
             v = self.define("spr_%s(%s)" % (n, a), "spr_r_%s(%s)" % (n, a), src, fp=True, mz=True)
+            self.hidden.add(v.name)
             self.watch(v, d)
             return v
         if n in FCMP:
@@ -1608,6 +1625,7 @@ class Emit:
         self.cur, self.pend, self.mags, self.magc, self.deps, self.lds = {}, [], {}, {}, [], []
         self.bconst = dict(f.cin[s])
         self.near = False
+        self.hidden = set()                                 # what fvec has been given, by name
         self.lines.append("  {")
         for k, o in enumerate(b.ops):
             if o.kind in ("op", "ld"):
