@@ -496,6 +496,9 @@ int   rsx_framegen_mode(void);
  * outputs alone. */
 void rsx_view_constants_set(int first, int translation);
 extern float g_rsx_jitter[2];
+/* 1 while the draw being handed to the backend is a draw of the view that
+ * writes depth: its depth target is the scene's. */
+extern int g_rsx_view_draw;
 /* Set by a backend while it wants bind_vs_constants_prev (above). */
 extern int g_rsx_motion_on;
 u32  rsx_view_frame(float view_proj[16], float translation[3], float xf[8]);

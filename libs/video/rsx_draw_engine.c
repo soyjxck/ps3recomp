@@ -1805,6 +1805,7 @@ float rsx_render_fraction(void)
 static int s_view_first = -2;          /* -2: RSX_VIEW_CONSTANTS not read yet */
 static int s_view_trans = -1;
 float g_rsx_jitter[2];
+int g_rsx_view_draw;
 static float s_view_proj[16], s_view_pre[4], s_view_xf[8];
 static u32 s_view_draws;
 void rsx_view_constants_set(int first, int translation)
@@ -5835,6 +5836,7 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
     const float H = sf.clip_h ? (float)sf.clip_h : (float)g.height;
     float xf[8] = { 1, 1, 1, 0, 0, 0, 0, 0 };
     int motion_prev = 0;   /* an opaque draw of the view: last frame's constants go to the backend (below) */
+    g_rsx_view_draw = 0;
     if (vp.scale[0] != 0.0f || vp.translate[0] != 0.0f) {
         xf[0] = vp.scale[0] / (W * 0.5f);
         xf[1] = -(vp.scale[1] / (H * 0.5f));
@@ -5860,6 +5862,7 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
             const u8* vu = NULL; u32 vn = 0;
             if (eng_guest_programs(&vu, &vn, NULL, NULL) && eng_vp_reads_view(vu, vn)) {
                 motion_prev = rs->depth_write && g_rsx_motion_on && g.be->bind_vs_constants_prev;
+                g_rsx_view_draw = rs->depth_write ? 1 : 0;
                 if (rs->depth_write) {
                     memcpy(s_view_proj, g.rsx.constants[eng_view_first()], sizeof s_view_proj);
                     if (s_view_trans >= 0) memcpy(s_view_pre, g.rsx.constants[s_view_trans], sizeof s_view_pre);

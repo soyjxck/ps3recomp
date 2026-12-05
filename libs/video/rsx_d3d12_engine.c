@@ -357,6 +357,8 @@ typedef struct {
     /* The draw's vertex constants of the last frame (bind_vs_constants_prev),
      * staged; vsp_bytes 0: none. */
     u32   vsp_off, vsp_bytes;
+    /* A draw of the title's view that writes depth (g_rsx_view_draw). */
+    u8    view;
 } EngRecord;
 
 /* One UPLOAD-heap chunk, mapped for its whole life. What a submit stages is
@@ -3677,6 +3679,7 @@ static int eng_reuse_vs_constants(void* user)
     return 1;
 }
 extern int g_rsx_motion_on;   /* rsx_draw_engine.c */
+extern int g_rsx_view_draw;
 static void eng_bind_vs_constants_prev(void* user, const void* data, u32 bytes)
 {
     (void)user;
@@ -3736,6 +3739,7 @@ static void eng_draw(void* user, rsx_topology topology, const void* vertices, u3
     r->vb_off = vb_off; r->stride = stride; r->vertex_count = vertex_count;
     r->ib_off = ib_off; r->index_count = indices ? index_count : 0;
     r->vis = s_vis_cur;
+    r->view = (u8)g_rsx_view_draw;
     s_pending.vsp_bytes = 0;   /* (they were this draw's) */
 }
 static void eng_draw_buffer(void* user, rsx_topology topology, u32 buffer, u32 vb_off,
@@ -3750,6 +3754,7 @@ static void eng_draw_buffer(void* user, rsx_topology topology, u32 buffer, u32 v
     r->vb_off = vb_off; r->stride = stride; r->vertex_count = vertex_count;
     r->ib_off = ib_off; r->index_count = index_count;
     r->vis = s_vis_cur;
+    r->view = (u8)g_rsx_view_draw;
     s_pending.vsp_bytes = 0;   /* (they were this draw's) */
 }
 
@@ -5559,14 +5564,14 @@ static void eng_encode_draw(const EngRecord* r)
     /* The pass's scale is its first colour target's, else its depth's. */
     const int scaled = to_out ? s_out_scale != 1.0f : eng_obj_scaled(nrt ? r->rt[0] : depth);
     const float factor = to_out ? s_out_scale : scaled ? s_scale : 1.0f;
-    /* The scene's depth target: the one a draw that writes depth into a
-     * full-size target uses (a post-process pass keeps a depth target bound
-     * too, not always the scene's). */
-    if (!to_out && real_depth && nrt && r->pipeline && r->pipeline <= s_pipe_count &&
-        s_pipe[r->pipeline - 1].desc.DepthStencilState.DepthWriteMask == D3D12_DEPTH_WRITE_MASK_ALL) {
-        const EngObj* c0 = eng_owner(r->rt[0]);
-        if (c0 && c0->gw >= 960 && c0->gh >= 540) eng_scene_depth_note(r, depth);
-    }
+    /* The scene's depth target: the one a draw of the title's view that
+     * writes depth uses. (Not any draw that writes depth into a large
+     * target: a shadow map drawn into a corner of a frame-sized one is no
+     * part of the scene, and a post-process pass keeps a depth target bound
+     * too.) */
+    if (r->view && !to_out && real_depth && nrt && r->pipeline && r->pipeline <= s_pipe_count &&
+        s_pipe[r->pipeline - 1].desc.DepthStencilState.DepthWriteMask == D3D12_DEPTH_WRITE_MASK_ALL)
+        eng_scene_depth_note(r, depth);
 
     /* MSAA: a 3D pass (a real depth target) whose attachments are all
      * full-size targets draws into their multisampled twins. */
