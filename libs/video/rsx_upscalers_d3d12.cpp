@@ -13,6 +13,7 @@
 #endif
 #include <windows.h>
 #include <d3d12.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -215,9 +216,157 @@ struct Fg {
     int failed = 0;
 } g_fg;
 
+/* RSX_FRAMEGEN_DUMP=<prefix> (a test's): while the file <prefix>.on exists,
+ * each frame is read back and written three times over (an HDR back buffer
+ * through a plain curve, 800 nits as white): <prefix>.<frame>.real.ppm, the
+ * frame as presented;
+ * <prefix>.<frame>.hud.ppm, its picture without the title's interface, which
+ * is what the library moves; <prefix>.<frame>.gen.ppm, the frame the library
+ * made to show before it. A picture of the window shows whichever was on
+ * screen at that moment; a frame grab only the engine's own. The copies are
+ * recorded on the lists that hold the pictures and read a few frames later. */
+struct FgDumpSlot {
+    ID3D12Resource* buf = nullptr;
+    UINT64 size = 0;
+    uint32_t w = 0, h = 0, pitch = 0;
+    int bgr = 0, fp16 = 0, live = 0;
+    uint64_t id = 0, at = 0;
+    const char* what = "";
+};
+struct FgDump {
+    int tried = 0;
+    std::string prefix;
+    FgDumpSlot slot[24];
+    uint64_t ticks = 0, next = 0;
+    int on = 0;
+} g_fgdump;
+
+D3D12_RESOURCE_STATES fg_d3d_state(uint32_t s)
+{
+    switch (s) {
+    case FFX_API_RESOURCE_STATE_UNORDERED_ACCESS:   return D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+    case FFX_API_RESOURCE_STATE_COMPUTE_READ:       return D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    case FFX_API_RESOURCE_STATE_PIXEL_READ:         return D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+    case FFX_API_RESOURCE_STATE_PIXEL_COMPUTE_READ: return D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+    case FFX_API_RESOURCE_STATE_COPY_SRC:           return D3D12_RESOURCE_STATE_COPY_SOURCE;
+    case FFX_API_RESOURCE_STATE_COPY_DEST:          return D3D12_RESOURCE_STATE_COPY_DEST;
+    case FFX_API_RESOURCE_STATE_GENERIC_READ:       return D3D12_RESOURCE_STATE_GENERIC_READ;
+    case FFX_API_RESOURCE_STATE_RENDER_TARGET:      return D3D12_RESOURCE_STATE_RENDER_TARGET;
+    default:                                        return D3D12_RESOURCE_STATE_COMMON;   /* common, present */
+    }
+}
+
+void fg_dump_write(FgDumpSlot& s)
+{
+    if (!s.live || !s.buf) return;
+    s.live = 0;
+    uint8_t* p = nullptr;
+    D3D12_RANGE rg = { 0, (SIZE_T)s.size };
+    if (FAILED(s.buf->Map(0, &rg, (void**)&p)) || !p) return;
+    char path[1024];
+    snprintf(path, sizeof path, "%s.%06llu.%s.ppm", g_fgdump.prefix.c_str(), (unsigned long long)s.id, s.what);
+    if (FILE* f = fopen(path, "wb")) {
+        fprintf(f, "P6\n%u %u\n255\n", s.w, s.h);
+        std::string row((size_t)s.w * 3, '\0');
+        for (uint32_t y = 0; y < s.h; y++) {
+            const uint8_t* src = p + (size_t)y * s.pitch;
+            for (uint32_t x = 0; x < s.w && !s.fp16; x++) {
+                row[x * 3] = (char)src[x * 4 + (s.bgr ? 2 : 0)];
+                row[x * 3 + 1] = (char)src[x * 4 + 1];
+                row[x * 3 + 2] = (char)src[x * 4 + (s.bgr ? 0 : 2)];
+            }
+            for (uint32_t x = 0; x < s.w && s.fp16; x++) {   /* scRGB: 1.0 is 80 nits; 800 nits written as white */
+                const uint16_t* hp = (const uint16_t*)(const void*)(src + (size_t)x * 8);
+                for (int c = 0; c < 3; c++) {
+                    const uint16_t hbits = hp[c];
+                    const int e = (hbits >> 10) & 31, m = hbits & 1023;
+                    float v = e == 0 ? (float)m * (1.0f / 16777216.0f) : e == 31 ? 65504.0f
+                                     : (float)(1024 + m) * (1.0f / 1024.0f) * (e >= 15 ? (float)(1u << (e - 15)) : 1.0f / (float)(1u << (15 - e)));
+                    if (hbits & 0x8000) v = 0.0f;
+                    v = v / 10.0f;
+                    if (v > 1.0f) v = 1.0f;
+                    row[x * 3 + c] = (char)(unsigned char)(powf(v, 0.4545f) * 255.0f + 0.5f);
+                }
+            }
+            fwrite(row.data(), 1, row.size(), f);
+        }
+        fclose(f);
+    }
+    D3D12_RANGE none = { 0, 0 };
+    s.buf->Unmap(0, &none);
+}
+
+/* Once a frame: the pictures copied a few frames ago are written, and the
+ * switch file is looked at. */
+void fg_dump_tick()
+{
+    if (!g_fgdump.tried) {
+        g_fgdump.tried = 1;
+        const char* e = getenv("RSX_FRAMEGEN_DUMP");
+        if (e && *e) g_fgdump.prefix = e;
+    }
+    if (g_fgdump.prefix.empty()) return;
+    const uint64_t now = ++g_fgdump.ticks;
+    for (FgDumpSlot& s : g_fgdump.slot) if (s.live && now - s.at >= 5) fg_dump_write(s);
+    g_fgdump.on = GetFileAttributesA((g_fgdump.prefix + ".on").c_str()) != INVALID_FILE_ATTRIBUTES;
+}
+
+/* One picture (in the state given, left in it) copied on the list, for the
+ * frame `id`. */
+void fg_dump_copy(ID3D12GraphicsCommandList* list, ID3D12Resource* r, D3D12_RESOURCE_STATES st, uint64_t id, const char* what)
+{
+    if (!g_fgdump.on || !g_fg.dev || !list || !r) return;
+    FgDumpSlot* s = nullptr;
+    for (int k = 0; k < 24 && !s; k++) {
+        FgDumpSlot& c = g_fgdump.slot[(g_fgdump.next + (uint64_t)k) % 24];
+        if (!c.live) { s = &c; g_fgdump.next = (g_fgdump.next + (uint64_t)k + 1) % 24; }
+    }
+    if (!s) return;
+    const D3D12_RESOURCE_DESC d = r->GetDesc();
+    const bool rgba = d.Format == DXGI_FORMAT_R8G8B8A8_UNORM || d.Format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+    const bool bgra = d.Format == DXGI_FORMAT_B8G8R8A8_UNORM || d.Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
+    const bool fp16 = d.Format == DXGI_FORMAT_R16G16B16A16_FLOAT;
+    if (!rgba && !bgra && !fp16) return;
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp = {};
+    UINT64 bytes = 0;
+    g_fg.dev->GetCopyableFootprints(&d, 0, 1, 0, &fp, nullptr, nullptr, &bytes);
+    if (!s->buf || s->size < bytes) {
+        if (s->buf) s->buf->Release();
+        s->buf = nullptr;
+        D3D12_HEAP_PROPERTIES hp = {}; hp.Type = D3D12_HEAP_TYPE_READBACK;
+        D3D12_RESOURCE_DESC bd = {};
+        bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER; bd.Width = bytes; bd.Height = 1; bd.DepthOrArraySize = 1;
+        bd.MipLevels = 1; bd.SampleDesc.Count = 1; bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        if (FAILED(g_fg.dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                                     IID_PPV_ARGS(&s->buf)))) { s->buf = nullptr; return; }
+        s->size = bytes;
+    }
+    D3D12_RESOURCE_BARRIER b = {};
+    b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    b.Transition.pResource = r; b.Transition.Subresource = 0;
+    b.Transition.StateBefore = st; b.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+    if (st != D3D12_RESOURCE_STATE_COPY_SOURCE) list->ResourceBarrier(1, &b);
+    D3D12_TEXTURE_COPY_LOCATION dst = {}, from = {};
+    dst.pResource = s->buf; dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT; dst.PlacedFootprint = fp;
+    from.pResource = r; from.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX; from.SubresourceIndex = 0;
+    list->CopyTextureRegion(&dst, 0, 0, 0, &from, nullptr);
+    b.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE; b.Transition.StateAfter = st;
+    if (st != D3D12_RESOURCE_STATE_COPY_SOURCE) list->ResourceBarrier(1, &b);
+    s->w = (uint32_t)d.Width; s->h = d.Height; s->pitch = fp.Footprint.RowPitch; s->bgr = bgra; s->fp16 = fp16;
+    s->id = id; s->at = g_fgdump.ticks; s->what = what; s->live = 1;
+}
+
 ffxReturnCode_t fg_dispatch(ffxDispatchDescFrameGeneration* params, void* ctx)
 {
-    return g_fsr.dispatch((ffxContext*)ctx, &params->header);
+    const ffxReturnCode_t rc = g_fsr.dispatch((ffxContext*)ctx, &params->header);
+    { static int lg = -1;   /* RSX_FRAMEGEN_LOG=1: each frame made */
+      if (lg < 0) lg = getenv("RSX_FRAMEGEN_LOG") ? 1 : 0;
+      if (lg) fprintf(stderr, "[framegen] made before frame %llu: reset %d, code %u\n", (unsigned long long)params->frameID,
+                      (int)params->reset, (unsigned)rc); }
+    ID3D12GraphicsCommandList* list = (ID3D12GraphicsCommandList*)params->commandList;
+    fg_dump_copy(list, (ID3D12Resource*)params->presentColor.resource, fg_d3d_state(params->presentColor.state), params->frameID, "real");
+    fg_dump_copy(list, (ID3D12Resource*)params->outputs[0].resource, fg_d3d_state(params->outputs[0].state), params->frameID, "gen");
+    return rc;
 }
 
 bool fg_context(const rsx_fg_frame* f)
@@ -617,6 +766,14 @@ extern "C" int rsx_fg_frame_begin(const rsx_fg_frame* f)
     if (!f || !g_fg.swap_ctx || !g_fg.swap) return 0;
     if (!fg_context(f)) return 0;
     const bool on = f->enabled && f->list && f->depth && f->motion;
+    { static int lg = -1;   /* RSX_FRAMEGEN_LOG=1: each frame presented */
+      if (lg < 0) lg = getenv("RSX_FRAMEGEN_LOG") ? 1 : 0;
+      if (lg) fprintf(stderr, "[framegen] frame %llu: generation %s, interface-less picture %s, reset %d, %.1f ms\n",
+                      (unsigned long long)g_fg.frame_id, on ? "on" : "off", f->hudless ? "yes" : "no", f->reset, (double)f->frame_ms); }
+    fg_dump_tick();
+    if (on && f->hudless)
+        fg_dump_copy((ID3D12GraphicsCommandList*)f->list, (ID3D12Resource*)f->hudless,
+                     fg_d3d_state(FFX_API_RESOURCE_STATE_PIXEL_COMPUTE_READ), g_fg.frame_id, "hud");
     ffxConfigureDescFrameGeneration cfg = {};
     cfg.header.type = FFX_API_CONFIGURE_DESC_TYPE_FRAMEGENERATION;
     cfg.swapChain = g_fg.swap;

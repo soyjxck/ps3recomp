@@ -4773,15 +4773,25 @@ static u32 s_scene_depth;
 static u32 s_zdraws, s_zkept;
 static u32 s_up_z_obj;
 static void eng_scene_depth_keep(void);   /* below */
+static u32 s_present_no;                  /* presents so far */
+/* RSX_DEPTH_NOTE_LOG=<present>: from that present on, each change of the
+ * scene's depth target and each copy kept of it (200 lines of each). */
+static int eng_depth_note_log(void)
+{
+    static int lg = -1; static u32 from;
+    if (lg < 0) { const char* e = getenv("RSX_DEPTH_NOTE_LOG"); lg = e ? 1 : 0; from = e ? (u32)atoi(e) : 0; }
+    return lg && s_present_no >= from;
+}
 static void eng_scene_depth_note(const EngRecord* r, u32 depth)
 {
-    { static int lg = -1; static u32 n;   /* RSX_DEPTH_NOTE_LOG=1: each change of it */
-      if (lg < 0) lg = getenv("RSX_DEPTH_NOTE_LOG") ? 1 : 0;
-      if (lg && depth != s_scene_depth && n++ < 200) {
+    { static u32 n;
+      if (depth != s_scene_depth && eng_depth_note_log() && n++ < 200) {
           const EngObj* z = eng_owner(depth); const EngObj* c = eng_owner(r->rt[0]);
-          fprintf(stderr, "[depth-note] depth %u (%ux%u guest %ux%u) from a draw into %u (%ux%u guest %ux%u fmt %d) pipeline %u\n",
-                  depth, z ? z->w : 0, z ? z->h : 0, z ? z->gw : 0, z ? z->gh : 0, r->rt[0], c ? c->w : 0, c ? c->h : 0,
-                  c ? c->gw : 0, c ? c->gh : 0, c ? (int)c->fmt : 0, r->pipeline); } }
+          fprintf(stderr, "[depth-note] present %u: depth %u (%ux%u guest %ux%u) from a draw into %u (%ux%u guest %ux%u fmt %d) pipeline %u, "
+                          "viewport %.0f %.0f %.0f %.0f; the last had %u draws\n",
+                  s_present_no, depth, z ? z->w : 0, z ? z->h : 0, z ? z->gw : 0, z ? z->gh : 0, r->rt[0], c ? c->w : 0, c ? c->h : 0,
+                  c ? c->gw : 0, c ? c->gh : 0, c ? (int)c->fmt : 0, r->pipeline,
+                  (double)r->vp[0], (double)r->vp[1], (double)r->vp[2], (double)r->vp[3], s_zdraws); } }
     if (depth != s_scene_depth) s_zdraws = 0;
     s_scene_depth = depth;
     s_zdraws++;
@@ -4816,7 +4826,6 @@ u32 rsx_view_frame(float view_proj[16], float translation[3], float xf[8]);   /*
 extern float g_rsx_jitter[2];
 static float s_jit_px[2];
 static u32 s_jit_index;
-static u32 s_present_no;                       /* presents so far */
 static double s_view_last[16], s_xf_last[8];   /* the last upscaled frame's view */
 static u32 s_view_last_frame;                  /* and its present number + 1; 0 none */
 static u32 s_mv_obj;                           /* this frame's motion, R16G16_FLOAT, the scene's size */
@@ -4929,6 +4938,11 @@ static void eng_scene_depth_keep(void)
     res_transition(zo->res, &zo->state, D3D12_RESOURCE_STATE_RENDER_TARGET);
     bar_flush();
     eng_fullscreen_pass(s_depth_pso, obj_rtv(zc), rw, rh, obj_srv(s_scene_depth));
+    { static u32 n;
+      const EngObj* zl = eng_owner(s_scene_depth);
+      if (zl && eng_depth_note_log() && n++ < 200)
+          fprintf(stderr, "[depth-keep] present %u: depth %u (%ux%u guest %ux%u) kept with %u draws (the copy before had %u)\n",
+                  s_present_no, s_scene_depth, zl->w, zl->h, zl->gw, zl->gh, s_zdraws, s_zkept); }
     s_zkept = s_zdraws;
 }
 
@@ -7317,7 +7331,8 @@ static void eng_readback(void* user, u32 surface, u32 x, u32 y, u32 w, u32 h, vo
 
 /* Opt-in readback of the presented surface to a PPM, as the Metal backend:
  * RSX_REPLAY_DUMP_PATH (tools/rsx_replay names each file), PS3RECOMP_FRAME_GRAB
- * (<prefix>.req asks for one <prefix>.ppm; tools/autoplay.sh's HUD check) and
+ * (<prefix>.req asks for one <prefix>.ppm; tools/autoplay.sh's HUD check; a
+ * request file holding a number n asks for n frames in a row, <prefix>.000.ppm on) and
  * PS3RECOMP_FRAME_DUMP every PS3RECOMP_FRAME_EVERY presents, at the guest's
  * size, or the internal resolution's with PS3RECOMP_FRAME_HOST=1. The METAL-named
  * variables are honoured too, so the Mac tools run unchanged. */
@@ -7337,9 +7352,21 @@ static void eng_dump_frame(u32 surface)
     int grabbing = 0;
     static const char* grab = (const char*)1;
     if (grab == (const char*)1) grab = env2("PS3RECOMP_FRAME_GRAB", "PS3RECOMP_METAL_FRAME_GRAB");
+    static unsigned burst_left, burst_at;   /* a request holding a number n > 1: n frames in a row, <prefix>.000.ppm on */
+    int burst = 0;
     if (!path && grab) {
         snprintf(grab_req, sizeof grab_req, "%s.req", grab);
-        if (_access(grab_req, 0) == 0) {
+        if (!burst_left && _access(grab_req, 0) == 0) {
+            FILE* rf = fopen(grab_req, "rb");
+            unsigned n = 0;
+            if (rf) { if (fscanf(rf, "%u", &n) != 1) n = 0; fclose(rf); }
+            if (n > 1 && n <= 999) { burst_left = n; burst_at = 0; }
+        }
+        if (burst_left) {
+            snprintf(seqpath, sizeof seqpath, "%s.%03u.ppm", grab, burst_at++);
+            path = seqpath; burst = 1;
+            if (!--burst_left) remove(grab_req);
+        } else if (_access(grab_req, 0) == 0) {
             snprintf(grab_tmp, sizeof grab_tmp, "%s.ppm.tmp", grab);
             snprintf(grab_out, sizeof grab_out, "%s.ppm", grab);
             path = grab_tmp; grabbing = 1;
@@ -7373,7 +7400,7 @@ static void eng_dump_frame(u32 surface)
         fwrite(rgb, 1, (size_t)w * h * 3, f);
         fclose(f);
         if (grabbing) { remove(grab_out); rename(grab_tmp, grab_out); remove(grab_req); }
-        else fprintf(stderr, "[rsx engine/d3d12] captured frame to %s\n", path);
+        else if (!burst) fprintf(stderr, "[rsx engine/d3d12] captured frame to %s\n", path);
     }
     free(rgba); free(rgb);
 }

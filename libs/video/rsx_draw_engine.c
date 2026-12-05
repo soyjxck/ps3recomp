@@ -5881,6 +5881,24 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
                 }
                 xf[4] += g_rsx_jitter[0];
                 xf[5] += g_rsx_jitter[1];
+                /* RSX_JITTER_LOG=<frame>: for 3 frames from that one, each run of
+                 * draws that took the offset, by target, clip and viewport. */
+                { static int lg = -1; static u32 from = 0; static u32 k_t = ~0u, k_cw, k_ch, k_dw, k_n, k_f; static float k_vs[2];
+                  if (lg < 0) { const char* e = getenv("RSX_JITTER_LOG"); lg = e ? 1 : 0; from = e ? (u32)atoi(e) : 0; }
+                  if (lg && g.frames >= from && g.frames < from + 3u) {
+                      if (k_t != target || k_cw != sf.clip_w || k_ch != sf.clip_h || k_dw != (u32)rs->depth_write ||
+                          k_vs[0] != vp.scale[0] || k_vs[1] != vp.scale[1] || k_f != g.frames) {
+                          if (k_n) fprintf(stderr, " x%u\n", k_n);
+                          k_t = target; k_cw = sf.clip_w; k_ch = sf.clip_h; k_dw = (u32)rs->depth_write;
+                          k_vs[0] = vp.scale[0]; k_vs[1] = vp.scale[1]; k_f = g.frames; k_n = 0;
+                          fprintf(stderr, "[jitter] f%u target %u:0x%08X %ux%u fmt %d clip %ux%u viewport scale %.1f %.1f at %.1f %.1f, depth write %d, zeta 0x%08X",
+                                  g.frames, g.surfaces[target].location, g.surfaces[target].offset, g.surfaces[target].w,
+                                  g.surfaces[target].h, (int)g.surfaces[target].fmt, sf.clip_w, sf.clip_h,
+                                  (double)vp.scale[0], (double)vp.scale[1], (double)vp.translate[0], (double)vp.translate[1],
+                                  rs->depth_write, sf.zeta_offset);
+                      }
+                      k_n++;
+                  } }
             }
         }
     }

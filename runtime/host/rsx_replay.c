@@ -11,6 +11,11 @@
  *   --from   ...only from this present on
  *   --surf   also dump every render target (RSX_SURF_DUMP_DIR) at the
  *            presents --out writes
+ *   --hold   <present> <n>: that present's frame played n more times (the
+ *            stream from the present before it), each written as
+ *            <prefix>.<present>.h<k>.ppm: a scene that stands still, to see
+ *            what changes from frame to frame by itself -- a temporal
+ *            upscaler's sub-pixel offsets and what it makes of them
  *   --bench  <n>: the capture decompressed into memory and played n times
  *            in one process, the first to warm the caches (pipelines,
  *            textures, vertex buffers); each pass reports wall and thread
@@ -528,7 +533,7 @@ static void fifo_drain(u32 put)
 int main(int argc, char** argv)
 {
     const char* cap = NULL; int fifo = 0; const char* out = NULL; const char* surf = NULL;
-    long every = 1, last = 0, from = 0, bench = 0;
+    long every = 1, last = 0, from = 0, bench = 0, hold = -1, hold_n = 0;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--out") && i + 1 < argc) out = argv[++i];
         else if (!strcmp(argv[i], "--every") && i + 1 < argc) every = atol(argv[++i]);
@@ -536,13 +541,14 @@ int main(int argc, char** argv)
         else if (!strcmp(argv[i], "--from") && i + 1 < argc) from = atol(argv[++i]);
         else if (!strcmp(argv[i], "--surf") && i + 1 < argc) surf = argv[++i];
         else if (!strcmp(argv[i], "--bench") && i + 1 < argc) bench = atol(argv[++i]);
+        else if (!strcmp(argv[i], "--hold") && i + 2 < argc) { hold = atol(argv[++i]); hold_n = atol(argv[++i]); }
         else if (!strcmp(argv[i], "--fifo")) fifo = 1;
         else if (!strcmp(argv[i], "--state")) s_fifo_state_only = 1;
         else if (argv[i][0] != '-' && !cap) cap = argv[i];
         else { fprintf(stderr, "unknown argument %s\n", argv[i]); return 2; }
     }
     if (!cap) {
-        fprintf(stderr, "usage: rsx_replay <capture> [--out <prefix>] [--every n] [--last n] [--from n] [--surf dir] [--bench n] [--fifo [--state]]\n");
+        fprintf(stderr, "usage: rsx_replay <capture> [--out <prefix>] [--every n] [--last n] [--from n] [--surf dir] [--hold present n] [--bench n] [--fifo [--state]]\n");
         return 2;
     }
     if (every <= 0) every = 1;
@@ -623,7 +629,7 @@ int main(int argc, char** argv)
 
     s_gz = gzopen(cap, "rb");
     gzbuffer(s_gz, 1u << 20);
-    if (bench > 0 || fifo) {
+    if (bench > 0 || fifo || hold_n > 0) {
         size_t cap_bytes = 64u << 20;
         s_mem = (u8*)malloc(cap_bytes);
         for (int n; s_mem && (n = gzread(s_gz, s_mem + s_mem_len, (unsigned)(cap_bytes - s_mem_len))) > 0;) {
@@ -682,6 +688,7 @@ int main(int argc, char** argv)
     const u64 cyc0 = thread_cycles();
     u64 page_tsc = 0;
     long presents = 0; unsigned long long methods = 0, pages = 0;
+    size_t frame_start = s_mem_pos; long hold_done = 0;   /* --hold: where the frame being read began */
     if (fifo) {
         cellGcm_syscall_set_fifo(0, 0);
         s_fseq = 0; s_fpage_tsc = 0; s_fpages_applied = 0;
@@ -731,16 +738,24 @@ int main(int argc, char** argv)
         } else if (kind == RSX_CAP_FLIP) {
             u32 b; if (!rd(&b, 4)) break;
             /* Arm the dumps for this present only when it is one we want. */
-            const int want = out && pass == 0 && presents >= from && ((presents - from) % every) == 0;
+            const int held = hold_n > 0 && presents == hold && hold_done > 0;   /* a repeat of the held frame */
+            const int want = out && pass == 0 && (held || (presents >= from && ((presents - from) % every) == 0));
             if (want) {
                 char path[1024];
-                snprintf(path, sizeof path, "%s.%06ld.ppm", out, presents);
+                if (held) snprintf(path, sizeof path, "%s.%06ld.h%03ld.ppm", out, presents, hold_done);
+                else snprintf(path, sizeof path, "%s.%06ld.ppm", out, presents);
                 setenv("RSX_REPLAY_DUMP_PATH", path, 1);
             } else {
                 unsetenv("RSX_REPLAY_DUMP_PATH");
             }
             rsx_draw_engine_fifo_flip(b);
-            presents++;
+            if (s_mem && !fifo && hold_n > 0 && presents == hold && hold_done < hold_n) {
+                hold_done++;
+                s_mem_pos = frame_start;
+            } else {
+                presents++;
+                frame_start = s_mem_pos;
+            }
         } else if (kind == RSX_CAP_DISPBUF) {
             u32 d[6]; if (!rd(d, sizeof d)) break;
             rsx_draw_engine_set_display_buffer(d[0], d[1], d[2], d[3], d[4], d[5]);
