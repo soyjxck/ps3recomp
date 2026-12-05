@@ -27,17 +27,26 @@ extern "C" {
 #define VMX_NJ  0x00010000u
 #define VMX_INL static inline
 
-/* On x86-64 with AVX2 and FMA (the x86-64-v3 the lifted code is built for)
- * and on arm64 (NEON) the float arithmetic, the float compares and the word
- * shifts have vector forms at the end of this file, with the same results bit
- * for bit: the same IEEE operations, the same NaN, VSCR[NJ] and saturation
- * rules. The scalar forms stay, as name_ref, for tests/test_ppu_vmx_vec.c to
- * hold the vector ones to. PPU_VMX_SCALAR builds the scalar forms alone. */
-#if (defined(__x86_64__) || defined(_M_X64)) && defined(__AVX2__) && defined(__FMA__) && \
-    !defined(PPU_VMX_SCALAR)
+/* On x86-64 with SSE4.1 and on arm64 (NEON) the float arithmetic, the float
+ * compares and the word shifts have vector forms at the end of this file,
+ * with the same results bit for bit: the same IEEE operations, the same NaN,
+ * VSCR[NJ] and saturation rules. With AVX2 and FMA (x86-64-v3, the normal
+ * build) vmaddfp/vnmsubfp are one fused instruction and the word shifts
+ * AVX2's; with SSE4.1 alone (x86-64-v2, the NoAVX2 build) the fused forms
+ * are computed exactly in double precision, four lanes at once, and the
+ * shifts are the scalar ones. The scalar forms stay, as name_ref, for
+ * tests/test_ppu_vmx_vec.c to hold the vector ones to. PPU_VMX_SCALAR builds
+ * the scalar forms alone. */
+#if (defined(__x86_64__) || defined(_M_X64)) && defined(__SSE4_1__) && !defined(PPU_VMX_SCALAR)
 #define VMX_X86 1
+#if defined(__AVX2__) && defined(__FMA__)
+#define VMX_X86_V3 1
+#else
+#define VMX_X86_V3 0
+#endif
 #else
 #define VMX_X86 0
+#define VMX_X86_V3 0
 #endif
 #if defined(__aarch64__) && !defined(PPU_VMX_SCALAR)
 #define VMX_NEON 1
@@ -400,9 +409,10 @@ VMX_INL uint32_t vmx_vcmpbfp(VMX_D, VMX_A, VMX_B) { VMX_ARGS_PREP; int inb = 1;
 
 #if VMX_X86
 /* ======================================================================
- * x86-64-v3 forms. A register's words are big-endian in memory; one byte
- * shuffle puts them in host order in the lanes, element i in lane i, and
- * back. Each form is its scalar twin above step for step.
+ * x86-64 forms (SSE4.1; AVX2 and FMA where noted). A register's words are
+ * big-endian in memory; one byte shuffle puts them in host order in the
+ * lanes, element i in lane i, and back. Each form is its scalar twin above
+ * step for step.
  * ==================================================================== */
 #include <immintrin.h>
 #if defined(__GNUC__) || defined(__clang__)
@@ -443,6 +453,7 @@ VMX_X __m128i vmx_x_nan1(__m128i r, __m128i b) {
     return _mm_blendv_epi8(vmx_x_fix(r), _mm_or_si128(b, _mm_set1_epi32(0x7FC00000)), vmx_x_isnan(b));
 }
 
+#if VMX_X86_V3
 VMX_INL void vmx_vslw(VMX_D, VMX_A, VMX_B) {
     vmx_x_st(d_, _mm_sllv_epi32(vmx_x_ld(a_), _mm_and_si128(vmx_x_ld(b_), _mm_set1_epi32(31))));
 }
@@ -452,6 +463,12 @@ VMX_INL void vmx_vsrw(VMX_D, VMX_A, VMX_B) {
 VMX_INL void vmx_vsraw(VMX_D, VMX_A, VMX_B) {
     vmx_x_st(d_, _mm_srav_epi32(vmx_x_ld(a_), _mm_and_si128(vmx_x_ld(b_), _mm_set1_epi32(31))));
 }
+#else
+/* SSE4.1 has no shift by a count per lane: the scalar forms. */
+VMX_INL void vmx_vslw(VMX_D, VMX_A, VMX_B) { vmx_vslw_ref(d_, a_, b_); }
+VMX_INL void vmx_vsrw(VMX_D, VMX_A, VMX_B) { vmx_vsrw_ref(d_, a_, b_); }
+VMX_INL void vmx_vsraw(VMX_D, VMX_A, VMX_B) { vmx_vsraw_ref(d_, a_, b_); }
+#endif
 
 VMX_INL void vmx_vaddfp(VMX_D, VMX_A, VMX_B, uint32_t vscr) {
     const __m128i x = vmx_x_flush(vmx_x_ld(a_), vscr), y = vmx_x_flush(vmx_x_ld(b_), vscr);
@@ -481,6 +498,7 @@ VMX_INL void vmx_vminfp(VMX_D, VMX_A, VMX_B, uint32_t vscr) {
     vmx_x_st(d_, vmx_x_flush(vmx_x_nan2(z, x, y), vscr));
 }
 /* fmaf(x, z, y) and -fmaf(x, z, -y), one rounding each */
+#if VMX_X86_V3
 VMX_INL void vmx_vmaddfp(VMX_D, VMX_A, VMX_B, VMX_C, uint32_t vscr) {
     const __m128i x = vmx_x_flush(vmx_x_ld(a_), vscr), y = vmx_x_flush(vmx_x_ld(b_), vscr),
                   z = vmx_x_flush(vmx_x_ld(c_), vscr);
@@ -493,6 +511,52 @@ VMX_INL void vmx_vnmsubfp(VMX_D, VMX_A, VMX_B, VMX_C, uint32_t vscr) {
                                     _mm_set1_epi32((int)0x80000000u));
     vmx_x_st(d_, vmx_x_flush(vmx_x_fix(r), vscr));
 }
+#else
+/* Without FMA: vmx_fmaf's exact method, four lanes at once. Each lane's
+ * x*z + y is computed in double (the product of two floats is exact there,
+ * so the sum is rounded once), then rounded to float. That equals the fused
+ * result unless the double sits exactly halfway between two floats (low 29
+ * bits 0x10000000) or outside the normal float range (zero, denormal,
+ * overflow, infinity, NaN). If any lane is one of those rare cases, the
+ * whole vector takes the scalar form, which calls fmaf for that lane. The
+ * same assumption as vmx_fmaf: the thread rounds to nearest (MXCSR as
+ * Windows and Linux start it). Returns 0 when it had to give up. */
+VMX_X int vmx_x_fma_dd(__m128 x, __m128 z, __m128 y, __m128* out) {
+    const __m128d xl = _mm_cvtps_pd(x), zl = _mm_cvtps_pd(z), yl = _mm_cvtps_pd(y);
+    const __m128d xh = _mm_cvtps_pd(_mm_movehl_ps(x, x)), zh = _mm_cvtps_pd(_mm_movehl_ps(z, z)),
+                  yh = _mm_cvtps_pd(_mm_movehl_ps(y, y));
+    const __m128d sl = _mm_add_pd(_mm_mul_pd(xl, zl), yl), sh = _mm_add_pd(_mm_mul_pd(xh, zh), yh);
+    /* 2^-126 <= |s| < 2^128: a normal float after rounding (ordered compares, so a NaN fails) */
+    const __m128d sign = _mm_set1_pd(-0.0), lo = _mm_set1_pd(0x1p-126), hi = _mm_set1_pd(0x1p128);
+    const __m128d al = _mm_andnot_pd(sign, sl), ah = _mm_andnot_pd(sign, sh);
+    const __m128d okl = _mm_and_pd(_mm_cmpge_pd(al, lo), _mm_cmplt_pd(al, hi));
+    const __m128d okh = _mm_and_pd(_mm_cmpge_pd(ah, lo), _mm_cmplt_pd(ah, hi));
+    /* not exactly halfway between two floats */
+    const __m128i m29 = _mm_set1_epi64x(0x1FFFFFFF), half = _mm_set1_epi64x(0x10000000);
+    const __m128i tiel = _mm_cmpeq_epi64(_mm_and_si128(_mm_castpd_si128(sl), m29), half);
+    const __m128i tieh = _mm_cmpeq_epi64(_mm_and_si128(_mm_castpd_si128(sh), m29), half);
+    const int good = _mm_movemask_pd(_mm_andnot_pd(_mm_castsi128_pd(tiel), okl)) &
+                     _mm_movemask_pd(_mm_andnot_pd(_mm_castsi128_pd(tieh), okh));
+    if (good != 3) return 0;
+    *out = _mm_movelh_ps(_mm_cvtpd_ps(sl), _mm_cvtpd_ps(sh));
+    return 1;
+}
+VMX_INL void vmx_vmaddfp(VMX_D, VMX_A, VMX_B, VMX_C, uint32_t vscr) {
+    const __m128i x = vmx_x_flush(vmx_x_ld(a_), vscr), y = vmx_x_flush(vmx_x_ld(b_), vscr),
+                  z = vmx_x_flush(vmx_x_ld(c_), vscr);
+    __m128 r;
+    if (!vmx_x_fma_dd(vmx_x_f(x), vmx_x_f(z), vmx_x_f(y), &r)) { vmx_vmaddfp_ref(d_, a_, b_, c_, vscr); return; }
+    vmx_x_st(d_, vmx_x_flush(vmx_x_fix(vmx_x_u(r)), vscr));
+}
+VMX_INL void vmx_vnmsubfp(VMX_D, VMX_A, VMX_B, VMX_C, uint32_t vscr) {
+    const __m128i x = vmx_x_flush(vmx_x_ld(a_), vscr), y = vmx_x_flush(vmx_x_ld(b_), vscr),
+                  z = vmx_x_flush(vmx_x_ld(c_), vscr);
+    __m128 r;
+    const __m128 ny = vmx_x_f(_mm_xor_si128(y, _mm_set1_epi32((int)0x80000000u)));
+    if (!vmx_x_fma_dd(vmx_x_f(x), vmx_x_f(z), ny, &r)) { vmx_vnmsubfp_ref(d_, a_, b_, c_, vscr); return; }
+    vmx_x_st(d_, vmx_x_flush(vmx_x_fix(_mm_xor_si128(vmx_x_u(r), _mm_set1_epi32((int)0x80000000u))), vscr));
+}
+#endif
 VMX_INL void vmx_vrefp(VMX_D, VMX_B, uint32_t vscr) {
     const __m128i y = vmx_x_flush(vmx_x_ld(b_), vscr);
     vmx_x_st(d_, vmx_x_flush(vmx_x_nan1(vmx_x_u(_mm_div_ps(_mm_set1_ps(1.0f), vmx_x_f(y))), y), vscr));

@@ -1,9 +1,10 @@
-/* The vector forms of ppu_vmx.h's helpers (x86-64-v3, arm64 NEON) against
+/* The vector forms of ppu_vmx.h's helpers (x86-64, arm64 NEON) against
  * their scalar twins (name_ref): bit-identical results and return values,
  * VSCR[NJ] off and on, over random words and the special ones -- zeros,
  * denormals, infinities, NaNs quiet and signalling, the extremes. On x86-64
- * build with -march=x86-64-v3 (or -mavx2 -mfma); tools/test_ppu_vmx_vec.py
- * does. */
+ * build with -march=x86-64-v3 (or -mavx2 -mfma) for the normal build's forms
+ * and with -march=x86-64-v2 for the NoAVX2 build's (SSE4.1, the fused forms
+ * in double precision); tools/test_ppu_vmx_vec.py does the first. */
 #include "../ppu_vmx.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -103,7 +104,8 @@ int main(void)
             if (memcmp(g, w, 16)) report("vmx_vcfsx", a, b, c, g, w, u);
         }
     }
-    printf("ppu_vmx %s forms: %d checks, %d failed\n", VMX_X86 ? "x86-64-v3" : "NEON", g_runs, g_fail);
+    printf("ppu_vmx %s forms: %d checks, %d failed\n",
+           VMX_X86 ? (VMX_X86_V3 ? "x86-64-v3" : "x86-64-v2 (SSE4.1)") : "NEON", g_runs, g_fail);
     return g_fail ? 1 : 0;
 }
 #endif
