@@ -34,6 +34,11 @@
  * light in, linear light out) is given the scene by ps_up_in, and its result
  * comes back through ps_taa_out with k0.y set: each tap encoded first.
  *
+ * ps_cover, ps_cover_take: for frame generation, which is given the frame as
+ * it was before the title's interface: where the interface covers the whole
+ * scene (a loading screen, a fade), that picture becomes the frame itself
+ * (rsx_d3d12_engine.c, eng_fg_cover).
+ *
  * With an HDR back buffer the upscaler works on the HDR picture. ps_up_in_hdr
  * makes it from the scene's 8-bit frame and the composite's HDR plane exactly
  * as the HDR present would show each pixel (kPresentHdrHLSL's texel: k0 its
@@ -220,6 +225,33 @@ static const char kTemporalHLSL[] =
     /* ---- the scene for a library: the frame's 8-bit encoding to linear light ---- */
     "float4 ps_up_in(VSOut i) : SV_Target {\n"
     "    return float4(pow(saturate(cur.Load(int3(int2(i.pos.xy), 0)).rgb), 2.2), 1.0);\n"
+    "}\n"
+    /* ---- frame generation: how much of the scene the title's interface
+     * covers. t0 the frame before the interface, t1 the frame with it (8-bit,
+     * one size); one pixel out. Over a grid of 64 x 36 points: of those where
+     * the scene is not black, the share whose colour the interface changed
+     * (a black cover over a black pixel changes nothing: it cannot count);
+     * 1 too where the scene is black nearly everywhere ---- */
+    "float ps_cover(VSOut i) : SV_Target {\n"
+    "    uint w, h; cur.GetDimensions(w, h);\n"
+    "    float lit = 0.0, changed = 0.0;\n"
+    "    [loop] for (int y = 0; y < 36; y++) {\n"
+    "        [loop] for (int x = 0; x < 64; x++) {\n"
+    "            const int3 p = int3((x * 2 + 1) * int(w) / 128, (y * 2 + 1) * int(h) / 72, 0);\n"
+    "            const float3 a = cur.Load(p).rgb, b = hist.Load(p).rgb;\n"
+    "            if (max(a.r, max(a.g, a.b)) > 2.5 / 255.0) {\n"
+    "                lit += 1.0;\n"
+    "                if (any(abs(a - b) > 0.5 / 255.0)) changed += 1.0;\n"
+    "            }\n"
+    "        }\n"
+    "    }\n"
+    "    return lit < 23.0 ? 1.0 : changed / lit;\n"
+    "}\n"
+    /* ... and the frame with the interface (t0) written over the one before
+     * it where ps_cover's result (t1) is at least k0.x ---- */
+    "float4 ps_cover_take(VSOut i) : SV_Target {\n"
+    "    if (hist.Load(int3(0, 0, 0)).r < k0.x) discard;\n"
+    "    return cur.Load(int3(int2(i.pos.xy), 0));\n"
     "}\n";
 
 static const char kVelocityPS[] =

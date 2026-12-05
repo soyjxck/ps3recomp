@@ -457,6 +457,7 @@ int rsx_upscale_mode(void);                               /* rsx_draw_engine.c *
 static ID3D12PipelineState* s_easu_pso, *s_rcas_pso;
 /* The temporal upscalers' passes (rsx_temporal_passes.h; "temporal" below). */
 static ID3D12PipelineState* s_motion_pso, *s_taa_pso, *s_taa_out_pso, *s_up_in_pso, *s_motion_show_pso;
+static ID3D12PipelineState* s_fg_cover_pso, *s_fg_take_pso;   /* frame generation: eng_fg_cover */
 static ID3D12PipelineState* s_up_in_hdr_pso, *s_up_out_hdr_pso;   /* the same with an HDR back buffer */
 static ID3DBlob* s_vel_ps;   /* kVelocityPS: an "again" draw's pixel shader (object motion) */
 static ID3D12Resource* s_null_tex;
@@ -2639,6 +2640,13 @@ static int eng_init_device(u32 width, u32 height)
               ID3DBlob* ti = eng_compile(kTemporalHLSL, sizeof kTemporalHLSL - 1, "ps_up_in", "ps_5_0", "upscaler input");
               if (tvs && ti) s_up_in_pso = eng_helper_pso(tvs, ti, DXGI_FORMAT_R16G16B16A16_FLOAT);
               RELEASE(ti);
+              if (s_fg_want) {
+                  ID3DBlob* cv = eng_compile(kTemporalHLSL, sizeof kTemporalHLSL - 1, "ps_cover", "ps_5_0", "interface cover");
+                  ID3DBlob* ct = eng_compile(kTemporalHLSL, sizeof kTemporalHLSL - 1, "ps_cover_take", "ps_5_0", "interface cover taken");
+                  if (tvs && cv && !s_fg_cover_pso) s_fg_cover_pso = eng_helper_pso(tvs, cv, DXGI_FORMAT_R16_FLOAT);
+                  if (tvs && ct && !s_fg_take_pso) s_fg_take_pso = eng_helper_pso(tvs, ct, DXGI_FORMAT_R8G8B8A8_UNORM);
+                  RELEASE(cv); RELEASE(ct);
+              }
               {   /* the HDR pair: in as one target, out as the frame and the plane together */
                   ID3DBlob* hi = eng_compile(kTemporalHLSL, sizeof kTemporalHLSL - 1, "ps_up_in_hdr", "ps_5_0", "upscaler input (HDR)");
                   ID3DBlob* ho = eng_compile(kTemporalHLSL, sizeof kTemporalHLSL - 1, "ps_up_out_hdr", "ps_5_0", "upscaler output (HDR)");
@@ -4981,6 +4989,42 @@ static void eng_fg_keep_plain(u32 dh)
     s_fg_plain_frame = s_present_no + 1u;
 }
 
+/* The picture frame generation is given as "the frame without the title's
+ * interface" must not be one the title has hidden. Drakengard 3 goes on
+ * drawing its scene under a loading screen -- the level it is loading, piece
+ * by piece -- and under a fade, and covers it with a black layer of its
+ * interface. The library can only tell the interface by comparing the two
+ * pictures, pixel by pixel: where the hidden scene is as black as the cover
+ * it sees no interface, and shows there what it interpolated from the hidden
+ * pictures -- half of what that spot held a frame ago, in a frame that should
+ * be black. So when the interface has changed the scene (nearly) everywhere,
+ * the frame itself is that picture (ps_cover, ps_cover_take): the library
+ * then interpolates what is shown. final_srv: the frame with the interface,
+ * of s_fg_plain_obj's size, in a shader-resource state.
+ * RSX_FRAMEGEN_COVER=0: the hidden scene, as before. */
+static u32 s_fg_cover_obj;
+static void eng_fg_cover(D3D12_CPU_DESCRIPTOR_HANDLE final_srv)
+{
+    static int on = -1;
+    if (on < 0) { const char* e = getenv("RSX_FRAMEGEN_COVER"); on = !(e && e[0] == '0'); }
+    if (!on || !s_fg_cover_pso || !s_fg_take_pso) return;
+    const u32 cv = eng_temporal_target(&s_fg_cover_obj, DXGI_FORMAT_R16_FLOAT, 1, 1);
+    EngObj* co = eng_obj(cv); EngObj* po = eng_obj(s_fg_plain_obj);
+    if (!co || !po || po->fmt != DXGI_FORMAT_R8G8B8A8_UNORM) return;
+    res_transition(po->res, &po->state, ENG_SHADER_READ);
+    res_transition(co->res, &co->state, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    bar_flush();
+    eng_helper_tex(1, final_srv);
+    eng_fullscreen_pass(s_fg_cover_pso, obj_rtv(cv), 1, 1, obj_srv(s_fg_plain_obj));
+    res_transition(co->res, &co->state, ENG_SHADER_READ);
+    res_transition(po->res, &po->state, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    bar_flush();
+    const float k[32] = { 0.97f };
+    eng_helper_constants(k, 32);
+    eng_helper_tex(1, obj_srv(cv));
+    eng_fullscreen_pass(s_fg_take_pso, obj_rtv(s_fg_plain_obj), po->w, po->h, final_srv);
+}
+
 /* This frame's motion (s_mv_obj) from the scene's depth and the view of this
  * frame and the last, and what else an upscaler needs. 0 if the frame has no
  * view or no depth: there is nothing to accumulate with. */
@@ -7120,6 +7164,8 @@ static void eng_submit(u32 present_surface, int wait)
             const u32 hud = plain ? eng_temporal_target(&s_fg_hudless_obj, s_hdr_on ? DXGI_FORMAT_R16G16B16A16_FLOAT
                                                                                      : DXGI_FORMAT_R8G8B8A8_UNORM, s_win_w, s_win_h) : 0;
             EngObj* hudo = eng_obj(hud);
+            if (hudo) eng_fg_cover(src_srv);   /* a scene the interface covers: the frame instead */
+            hudo = eng_obj(hud);
             plain = hudo ? eng_obj(s_fg_plain_obj) : NULL;
             for (int pass = plain ? 0 : 1; pass < 2; pass++) {
                 const D3D12_CPU_DESCRIPTOR_HANDLE prtv = pass ? rtv : obj_rtv(hud);
@@ -7478,6 +7524,7 @@ static void eng_release_device(void)
     RELEASE(s_present_pso); RELEASE(s_fxaa_pso); RELEASE(s_present_hdr_pso); rsx_hdr_display_release();
     RELEASE(s_easu_pso); RELEASE(s_rcas_pso);
     RELEASE(s_motion_pso); RELEASE(s_taa_pso); RELEASE(s_taa_out_pso); RELEASE(s_up_in_pso);
+    RELEASE(s_fg_cover_pso); RELEASE(s_fg_take_pso);
     RELEASE(s_up_in_hdr_pso); RELEASE(s_up_out_hdr_pso);
     rsx_up_close();
     RELEASE(s_plane); RELEASE(s_plane_rtv); RELEASE(s_plane_srv); s_plane_w = s_plane_h = s_plane_surface = 0;
