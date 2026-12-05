@@ -298,6 +298,38 @@ Things a port can turn on that the console never had. All three backends
   RGBA16F: rgb what went to the frame, a how many times brighter the pixel's
   HDR version is, and its present multiplies by it. Without HDR the second
   output is simply dropped.
+- **Upscaling** (`RSX_UPSCALE=fsr|taa|fsr3|xess|dlss`, `RSX_UPSCALE_QUALITY`;
+  D3D12, `rsx_d3d12_engine.c` "two sizes"): the scene is drawn smaller than
+  the frame (`RSX_SCALE` stays the frame's size; the fraction is `native`,
+  `quality` 1/1.5, `balanced` 1/1.7, `performance` 1/2, `ultra` 1/3, or a
+  number from 0.25 to 1) and the upscaler makes the frame from the title's
+  composite; what the title draws after it, its interface, is drawn at the
+  frame's size. `fsr` is FSR 1.0 on one frame (`third_party/fsr1`). The
+  others are temporal: the draws of the title's view get a sub-pixel offset
+  that changes every frame, and the upscaler is given the scene's depth and
+  each pixel's motion, which the engine makes from the depth and the view's
+  matrices (`rsx_temporal_passes.h`) and, for a surface that moves, by
+  running its vertex program on the last frame's constants too. For that the
+  port says where the title's vertex programs keep the view-projection
+  matrix (`rsx_view_constants_set`, or `RSX_VIEW_CONSTANTS`); without it the
+  temporal upscalers are not used. `taa` is the engine's own accumulation;
+  `fsr3`, `xess` and `dlss` are the vendors' libraries behind
+  `rsx_upscalers.h`, loaded from beside the executable when they are there
+  (DLSS only in a build configured with `PS3RECOMP_DLSS_SDK`,
+  [BUILDING.md](BUILDING.md)). With an HDR back buffer they work on the HDR
+  picture; FSR 1.0 is not used there.
+- **Frame generation** (`RSX_FRAMEGEN=fsr`; D3D12): the window's swap chain
+  is made by the FidelityFX library (`amd_fidelityfx_framegeneration_dx12.dll`
+  beside the loader), which shows a frame of its own making between each two
+  presented. It is given the frame's depth, motion and view before each
+  present, so a temporal upscaler runs while it is on (FSR at the frame's
+  own size when none is chosen). Not in exclusive full screen, nor headless.
+- **An encoder thread** (D3D12: `RSX_ENCODE_THREAD=1`, off by default and not
+  used while an upscaler or frame generation is on; Vulkan: on by default
+  except with MSAA or HDR, `RSX_VK_ENCODER=0` turns it off): the records the
+  FIFO walker makes are
+  turned into command lists and submitted on a thread of their own while
+  the walker goes on. The records, their order and the picture are the same.
 - **A host overlay** (`rsx_overlay_set(fn, user)`, `rsx_draw_engine.h`): the
   port's callback records into the frame's command list after the frame is
   in the window and before the present, with the window's target bound (a
