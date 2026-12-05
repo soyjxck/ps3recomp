@@ -138,6 +138,9 @@ cmake --install build --prefix /usr/local
 | `PS3RECOMP_BUILD_TESTS` | `OFF` | Build and register runtime tests |
 | `PS3RECOMP_RSX_VULKAN` | `OFF` | Linux, and opt-in on Windows: build the Vulkan RSX backend (early -- see [Graphics Backends](#graphics-backends)) |
 | `PS3RECOMP_FFMPEG_RUNTIME` | `OFF` | Decode video (cellVdec: H.264, MPEG-2) through FFmpeg loaded at run time -- see [FFmpeg](#ffmpeg-run-time-loaded-opt-in) |
+| `PS3RECOMP_ATRAC_LGPL` | `OFF` (this fork) | Link the LGPL-2.1 ATRAC3plus decoder for cellAtrac; off, a stub fails every open -- see [FFmpeg](#ffmpeg-run-time-loaded-opt-in) |
+| `PS3RECOMP_DLSS_SDK` | empty | Windows: a checkout of NVIDIA's DLSS SDK, which builds the Direct3D 12 engine's DLSS upscaler |
+| `PS3RECOMP_CONSOLE` | empty | Build for a games console: `ps5`, or `hosttest` for a console's rules on Linux -- see [PS5.md](PS5.md) |
 | `CMAKE_BUILD_TYPE` | — | `Debug`, `Release`, `RelWithDebInfo`, `MinSizeRel` |
 | `CMAKE_INSTALL_PREFIX` | platform default | Installation directory |
 
@@ -166,10 +169,22 @@ enabled (`--enable-gpl`), which changes what you may ship.
 
 cellAtrac decodes ATRAC3plus with a vendored FFmpeg decoder
 (`third_party/at3_standalone`, LGPL-2.1-or-later, kept as a separable
-component), which is compiled into the runtime. For a binary that has to stay
-free of LGPL code, configure with `-DPS3RECOMP_ATRAC_LGPL=OFF`: a stub
-(`third_party/at3_stub`) replaces it, every ATRAC track fails to open, and the
-title sees an ATRAC error. The default is ON.
+component). In this fork it is off by default, so that a binary holds no
+LGPL code unless its port asks for it: a stub (`third_party/at3_stub`) is
+linked in its place, every ATRAC track fails to open, and the title sees an
+ATRAC error. A title that plays ATRAC3plus configures with
+`-DPS3RECOMP_ATRAC_LGPL=ON`, which compiles the decoder into the runtime, and
+ships the LGPL-2.1 text and notice with its build. (Upstream's default is
+ON.)
+
+The Direct3D 12 engine's upscalers (`libs/video/rsx_upscalers.h`, Windows)
+need nothing at build time for FSR and XeSS: their API headers are in
+`third_party/fidelityfx` and `third_party/xess`, and their libraries are
+loaded at run time if they are beside the executable. DLSS is NVIDIA's NGX,
+whose SDK may not be kept in this repository:
+`-DPS3RECOMP_DLSS_SDK=<a checkout of github.com/NVIDIA/DLSS>` compiles the
+DLSS path against it and links its stub library. Without it `RSX_UPSCALE=dlss`
+says that the build has no DLSS.
 
 ### Running the Tests
 
