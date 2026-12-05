@@ -857,6 +857,11 @@ if(PS3RECOMP_BUILD_TESTS)
         target_link_libraries(test_gcm_report_clock PRIVATE m)
     endif()
     add_test(NAME gcm_report_clock COMMAND test_gcm_report_clock)
+    # BC1-3 decoded on the CPU, for a GPU without BC textures (the Vulkan
+    # engine's fallback, libs/video/rsx_bc_decode.h).
+    add_executable(test_bc_decode libs/video/tests/test_bc_decode.c)
+    target_include_directories(test_bc_decode PRIVATE libs/video)
+    add_test(NAME bc_decode COMMAND test_bc_decode)
 
 
     find_package(Python3 3.10 COMPONENTS Interpreter QUIET)

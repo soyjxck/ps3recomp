@@ -2180,6 +2180,12 @@ static int eng_init_device(void)
     e12.samplerMirrorClampToEdge = f12.samplerMirrorClampToEdge;
     em5.maintenance5 = fm5.maintenance5;
     e2.features.textureCompressionBC = f2.features.textureCompressionBC;
+    {
+        const char* nb = getenv("RSX_VK_NO_BC");
+        if (nb && nb[0] == '1') e2.features.textureCompressionBC = VK_FALSE;
+    }
+    s_has_bc = e2.features.textureCompressionBC ? 1 : 0;
+    if (!s_has_bc) fprintf(stderr, "[rsx engine/vulkan] no BC texture compression: BC1-3 textures decoded to RGBA8\n");
     e2.features.occlusionQueryPrecise = f2.features.occlusionQueryPrecise;
     s_query_precise = f2.features.occlusionQueryPrecise ? 1 : 0;
     e2.features.independentBlend = f2.features.independentBlend;

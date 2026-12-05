@@ -129,6 +129,7 @@
 #include "rsx_draw_engine.h"
 #include "rsx_vp_decompiler.h"   /* the point-size blocks of a vertex program's text */
 #include "rsx_texture_layout.h"
+#include "rsx_bc_decode.h"      /* BC textures on a GPU without them */
 #include "rsx_shader_spirv.h"
 #include "rsx_vulkan_engine.h"
 #include "rsx_host_mouse.h"
@@ -286,6 +287,9 @@ typedef struct {
     VkImageView ms_att;
     VkImageLayout ms_layout;
     int ms_stale;
+    /* A BC1-3 texture on a GPU without BC compression (s_has_bc): the image
+     * is RGBA8 and each upload is decoded into it (1, 2 or 3; 0 otherwise). */
+    int bc_src;
 } EngObj;
 
 typedef struct {
@@ -557,6 +561,11 @@ static VkFormat eng_vkfmt(rsx_be_format f)
     }
 }
 static int fmt_is_bc(VkFormat f) { return f == VK_FORMAT_BC1_RGBA_UNORM_BLOCK || f == VK_FORMAT_BC2_UNORM_BLOCK || f == VK_FORMAT_BC3_UNORM_BLOCK; }
+/* The device samples BC1-3 (textureCompressionBC). Without it -- Arm's Mali,
+ * most of Android's GPUs but Adreno -- a BC texture is made RGBA8 and its
+ * uploads decoded on the CPU (rsx_bc_decode.h): four to eight times the
+ * memory, the same picture. RSX_VK_NO_BC=1 decodes on any GPU (a test). */
+static int s_has_bc = 1;
 static u32 eng_bpp(VkFormat f)   /* bytes per texel, or per 4x4 block for BC */
 {
     switch (f) {
@@ -2221,10 +2230,34 @@ static int eng_sampler_slot(const rsx_be_sampler_desc* d, int aniso_ok)
 
 /* ---- resources ------------------------------------------------------------------------ */
 
+/* A BC texture kept as RGBA8 (EngObj.bc_src): `rows` rows of blocks, each
+ * `row_bytes` long, decoded into the staging buffer as 4*rows rows of texels. */
+static void eng_upload_decoded(EngObj* o, u32 handle, u32 layer, u32 mip, u32 w, u32 h, const void* src, u32 row_bytes,
+                               u32 rows)
+{
+    const u32 bx = row_bytes / (u32)rsx_bc_block_bytes(o->bc_src);
+    if (!bx) return;
+    const u32 pitch = bx * 16u;   /* 4 texels of 4 bytes a block */
+    const u64 bytes = (u64)pitch * rows * 4u;
+    u32 off;
+    if (bytes > 0xFFFFFFFFull || !eng_stage_reserve((u32)bytes, &off)) return;
+    rsx_bc_decode(o->bc_src, (const u8*)src, row_bytes, bx, rows, eng_stage_ptr(off), pitch);
+    EngRecord* r = &s_rec[s_rec_count++];
+    memset(r, 0, sizeof *r);
+    r->kind = ENG_REC_UPLOAD;
+    r->depth = handle;
+    r->up_off = off; r->up_layer = layer; r->up_mip = mip;
+    r->up_w = w < bx * 4u ? w : bx * 4u;
+    r->up_h = h < rows * 4u ? h : rows * 4u;
+    r->up_row_texels = bx * 4u;
+    r->up_rows_texels = rows * 4u;
+}
+
 static void eng_upload_rows(u32 handle, u32 layer, u32 mip, u32 w, u32 h, const void* src, u32 row_bytes, u32 rows)
 {
     EngObj* o = eng_obj(handle);
     if (!o || s_rec_count >= ENG_MAX_RECORDS) { s_dropped++; return; }
+    if (o->bc_src) { eng_upload_decoded(o, handle, layer, mip, w, h, src, row_bytes, rows); return; }
     const u32 bpp = eng_bpp(o->fmt);
     const int bc = fmt_is_bc(o->fmt);
     /* A row of texels (or of 4x4 blocks) the buffer can describe in texels. */
@@ -2247,11 +2280,17 @@ static void eng_upload_rows(u32 handle, u32 layer, u32 mip, u32 w, u32 h, const 
 static u32 eng_texture_create(void* user, rsx_be_format fmt, u32 w, u32 h, u32 mips, u32 faces, u32 remap, u32 rsx_fmt)
 {
     (void)user;
-    const VkFormat vf = eng_vkfmt(fmt);
+    VkFormat vf = eng_vkfmt(fmt);
+    int bc_src = 0;
+    if (fmt_is_bc(vf) && !s_has_bc) {
+        bc_src = fmt == RSX_BE_FMT_BC1 ? 1 : fmt == RSX_BE_FMT_BC2 ? 2 : 3;
+        vf = VK_FORMAT_R8G8B8A8_UNORM;
+    }
     const u32 handle = eng_image(OBJ_TEXTURE, vf, w, h, mips, faces,
                                  VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
     if (!handle) return 0;
     EngObj* o = &s_obj[handle - 1];
+    o->bc_src = bc_src;
     o->view = make_view(o->img, vf, o->faces == 6 ? VK_IMAGE_VIEW_TYPE_CUBE : VK_IMAGE_VIEW_TYPE_2D,
                         VK_IMAGE_ASPECT_COLOR_BIT, o->mips, o->faces, eng_mapping(remap, rsx_fmt));
     return handle;

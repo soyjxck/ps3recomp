@@ -330,6 +330,12 @@ Things a port can turn on that the console never had. All three backends
   FIFO walker makes are
   turned into command lists and submitted on a thread of their own while
   the walker goes on. The records, their order and the picture are the same.
+- **BC textures on a GPU without them** (Vulkan): a device without
+  `textureCompressionBC` (Arm's Mali, most Android GPUs but Adreno) gets a
+  BC1-3 texture as RGBA8, each upload decoded on the CPU
+  (`rsx_bc_decode.h`, the Vulkan specification's decoding): four to eight
+  times the memory for those textures, the same picture but for rounding.
+  `RSX_VK_NO_BC=1` decodes on any GPU, to test it.
 - **A host overlay** (`rsx_overlay_set(fn, user)`, `rsx_draw_engine.h`): the
   port's callback records into the frame's command list after the frame is
   in the window and before the present, with the window's target bound (a
