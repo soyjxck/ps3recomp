@@ -28,7 +28,7 @@ jobs:
       # Metal backend's guest-shader path; without them CMake builds the
       # fixed-function backend only.
       - name: Install dependencies
-        run: brew install ninja sdl2 glslang spirv-cross
+        run: brew install ninja sdl3 pkgconf glslang spirv-cross
 
       - name: Configure
         run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=${{ matrix.build_type }}
@@ -255,18 +255,18 @@ jobs:
       # them named as allowed to stay undefined (-U), which leaves them null.
       - name: Run the pad rumble test
         run: |
-          clang -std=gnu17 -I include $(sdl2-config --cflags) -I "$(sdl2-config --prefix)/include" -o /tmp/test_pad_rumble libs/input/tests/test_pad_rumble.c $(sdl2-config --libs) \
+          clang -std=gnu17 -I include $(pkg-config --cflags sdl3) -o /tmp/test_pad_rumble libs/input/tests/test_pad_rumble.c $(pkg-config --libs sdl3) \
             -Wl,-U,_rsx_metal_backend_key_down -Wl,-U,_rsx_metal_backend_window_focused
           /tmp/test_pad_rumble
-          clang -std=gnu17 -I include $(sdl2-config --cflags) -I "$(sdl2-config --prefix)/include" -o /tmp/test_pad_sensor_mode libs/input/tests/test_pad_sensor_mode.c $(sdl2-config --libs) \
+          clang -std=gnu17 -I include $(pkg-config --cflags sdl3) -o /tmp/test_pad_sensor_mode libs/input/tests/test_pad_sensor_mode.c $(pkg-config --libs sdl3) \
             -Wl,-U,_rsx_metal_backend_key_down -Wl,-U,_rsx_metal_backend_window_focused
           /tmp/test_pad_sensor_mode
 
       # cellPad SDL hot-plug: a controller switched off and on again is
-      # reopened into its old port (fake SDL that behaves like sdl2-compat).
+      # reopened into its old port (a fake SDL with SDL 3's device list).
       - name: Run the pad hot-plug test
         run: |
-          clang -std=gnu17 -I include $(sdl2-config --cflags) -I "$(sdl2-config --prefix)/include" -o /tmp/test_pad_hotplug libs/input/tests/test_pad_hotplug.c $(sdl2-config --libs) \
+          clang -std=gnu17 -I include $(pkg-config --cflags sdl3) -o /tmp/test_pad_hotplug libs/input/tests/test_pad_hotplug.c $(pkg-config --libs sdl3) \
             -Wl,-U,_rsx_metal_backend_key_down -Wl,-U,_rsx_metal_backend_window_focused
           /tmp/test_pad_hotplug
 
@@ -274,7 +274,7 @@ jobs:
       # before the controller subsystem starts.
       - name: Run the pad face-button hint test
         run: |
-          clang -std=gnu17 -I include $(sdl2-config --cflags) -I "$(sdl2-config --prefix)/include" -o /tmp/test_pad_face_button_hint libs/input/tests/test_pad_face_button_hint.c $(sdl2-config --libs) \
+          clang -std=gnu17 -I include $(pkg-config --cflags sdl3) -o /tmp/test_pad_face_button_hint libs/input/tests/test_pad_face_button_hint.c $(pkg-config --libs sdl3) \
             -Wl,-U,_rsx_metal_backend_key_down -Wl,-U,_rsx_metal_backend_window_focused
           /tmp/test_pad_face_button_hint
 
@@ -283,7 +283,7 @@ jobs:
       # key monitor).
       - name: Run the pad keyboard test
         run: |
-          clang -std=gnu17 -DPS3RECOMP_PAD_KEYBOARD_SDL -I include $(sdl2-config --cflags) -I "$(sdl2-config --prefix)/include" -o /tmp/test_pad_keyboard libs/input/tests/test_pad_keyboard.c $(sdl2-config --libs) \
+          clang -std=gnu17 -DPS3RECOMP_PAD_KEYBOARD_SDL -I include $(pkg-config --cflags sdl3) -o /tmp/test_pad_keyboard libs/input/tests/test_pad_keyboard.c $(pkg-config --libs sdl3) \
             -Wl,-U,_rsx_metal_backend_key_down -Wl,-U,_rsx_metal_backend_window_focused
           /tmp/test_pad_keyboard
 
@@ -406,10 +406,10 @@ jobs:
           # host stack one frame per guest call, and Darwin's default thread
           # stack is 512 KB, which nothing tells you until a title dies.
           ./build/ps3recomp_host --threads
-          # The SDL2 audio and pad backends, which the Windows build never
+          # The SDL3 audio and pad backends, which the Windows build never
           # reaches (it takes WASAPI and XInput). The dummy audio driver and
           # no controller are the runner's situation and must both be fine.
-          SDL_AUDIODRIVER=dummy ./build/ps3recomp_host --audio-pad
+          SDL_AUDIO_DRIVER=dummy ./build/ps3recomp_host --audio-pad
 
       # ...and the same modes again through the older vtable path, the one
       # driven by rsx_state rather than by the register file. Both have to

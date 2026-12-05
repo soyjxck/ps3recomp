@@ -7,9 +7,9 @@
  *
  * Backend selection:
  *   - Windows default: WASAPI (via mmdeviceapi)
- *   - Everywhere else / if PS3RECOMP_AUDIO_USE_SDL2 defined: SDL2 audio
+ *   - Everywhere else / if PS3RECOMP_AUDIO_USE_SDL3 defined: SDL3 audio
  *
- * Define PS3RECOMP_AUDIO_USE_SDL2 to force SDL2 backend on Windows.
+ * Define PS3RECOMP_AUDIO_USE_SDL3 to force the SDL3 backend on Windows.
  */
 
 #include "../../runtime/memory/vm.h"   /* vm_commit */
@@ -40,21 +40,21 @@ extern uint32_t sys_event_queue_create_direct(uint64_t key, int32_t size);
 #include "../../runtime/platform/host_console.h"
 
 /* A console plays through its own sound service (AUDIO_BACKEND_CONSOLE, the
- * functions of host_console.h) unless its build asks for SDL2. */
-#if defined(PS3RECOMP_AUDIO_USE_SDL2)
-  #define AUDIO_BACKEND_SDL2    1
+ * functions of host_console.h) unless its build asks for SDL3. */
+#if defined(PS3RECOMP_AUDIO_USE_SDL3)
+  #define AUDIO_BACKEND_SDL     1
   #define AUDIO_BACKEND_WASAPI  0
   #define AUDIO_BACKEND_CONSOLE 0
 #elif defined(PS3RECOMP_HOST_CONSOLE)
-  #define AUDIO_BACKEND_SDL2    0
+  #define AUDIO_BACKEND_SDL     0
   #define AUDIO_BACKEND_WASAPI  0
   #define AUDIO_BACKEND_CONSOLE 1
 #elif defined(_WIN32)
-  #define AUDIO_BACKEND_SDL2    0
+  #define AUDIO_BACKEND_SDL     0
   #define AUDIO_BACKEND_WASAPI  1
   #define AUDIO_BACKEND_CONSOLE 0
 #else
-  #define AUDIO_BACKEND_SDL2    1
+  #define AUDIO_BACKEND_SDL     1
   #define AUDIO_BACKEND_WASAPI  0
   #define AUDIO_BACKEND_CONSOLE 0
 #endif
@@ -103,8 +103,8 @@ extern uint32_t sys_event_queue_create_direct(uint64_t key, int32_t size);
   #define IID_IAudioRenderClient   ps3r_IID_IAudioRenderClient
 #endif
 
-#if AUDIO_BACKEND_SDL2
-  #include <SDL2/SDL.h>
+#if AUDIO_BACKEND_SDL
+  #include <SDL3/SDL.h>
 #endif
 
 /* Portable threading */
@@ -193,78 +193,92 @@ volatile int g_audio_hold = 0;
  * Host audio output backend
  * -----------------------------------------------------------------------*/
 
-#if AUDIO_BACKEND_SDL2
+#if AUDIO_BACKEND_SDL
 
-static SDL_AudioDeviceID s_sdl_audio_dev = 0;
+/* The default playback device behind one stream of the mixer's format (48 kHz
+ * float stereo): what is put into the stream waits there until the device
+ * takes it, as SDL 2's queue did, and SDL converts to whatever the device
+ * runs at. SDL moves the stream by itself when the system's default device
+ * changes, and keeps taking from it at the device's pace when the device is
+ * lost, so the mixer never stalls on a device that went away. */
+static SDL_AudioStream* s_sdl_audio_stream = NULL;
 
 static int audio_backend_init(void)
 {
     if (SDL_WasInit(SDL_INIT_AUDIO) == 0) {
-#if defined(SDL_HINT_NO_SIGNAL_HANDLERS) && !defined(PS3RECOMP_RSX_VULKAN)
+#if !defined(PS3RECOMP_RSX_VULKAN)
         /* SDL would take SIGINT and SIGTERM and nothing would act on them:
          * see pad_sdl_start in libs/input/cellPad.c. Whichever of the two
          * starts SDL first has to say so. */
         SDL_SetHint(SDL_HINT_NO_SIGNAL_HANDLERS, "1");
 #endif
-        if (SDL_InitSubSystem(SDL_INIT_AUDIO) < 0) {
+        if (!SDL_InitSubSystem(SDL_INIT_AUDIO)) {   /* true is success in SDL 3 */
             printf("[cellAudio] SDL audio init failed: %s\n", SDL_GetError());
             return -1;
         }
     }
 
-    SDL_AudioSpec want, have;
-    memset(&want, 0, sizeof(want));
-    want.freq     = CELL_AUDIO_SAMPLE_RATE;
-    want.format   = AUDIO_F32SYS;
-    want.channels = 2;
-    want.samples  = CELL_AUDIO_BLOCK_SAMPLES;
-    want.callback = NULL; /* We'll use SDL_QueueAudio */
+    /* The device takes one guest block (256 frames, 5.33 ms) at a time. Left
+     * to itself SDL 3 opens a 48 kHz device with 1024 frames: four blocks
+     * taken at once, so four blocks mixed back to back and the title's
+     * events in bursts of four (audio_pace.h says what that does). The
+     * environment's SDL_AUDIO_DEVICE_SAMPLE_FRAMES still wins over this. */
+    { char frames[16];
+      snprintf(frames, sizeof frames, "%d", CELL_AUDIO_BLOCK_SAMPLES);
+      SDL_SetHint(SDL_HINT_AUDIO_DEVICE_SAMPLE_FRAMES, frames); }
 
-    s_sdl_audio_dev = SDL_OpenAudioDevice(NULL, 0, &want, &have, 0);
-    if (s_sdl_audio_dev == 0) {
-        printf("[cellAudio] SDL_OpenAudioDevice failed: %s\n", SDL_GetError());
+    const SDL_AudioSpec want = { SDL_AUDIO_F32, 2, CELL_AUDIO_SAMPLE_RATE };
+    s_sdl_audio_stream = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &want, NULL, NULL);
+    if (!s_sdl_audio_stream) {
+        printf("[cellAudio] SDL_OpenAudioDeviceStream failed: %s\n", SDL_GetError());
         return -1;
     }
+    { SDL_AudioSpec have; int frames = 0;
+      if (SDL_GetAudioDeviceFormat(SDL_GetAudioStreamDevice(s_sdl_audio_stream), &have, &frames))
+          printf("[cellAudio] SDL %s: %d Hz, %d channels, %d frames a period\n",
+                 SDL_GetCurrentAudioDriver(), have.freq, have.channels, frames); }
 
-    SDL_PauseAudioDevice(s_sdl_audio_dev, 0); /* Start playback */
+    SDL_ResumeAudioStreamDevice(s_sdl_audio_stream);   /* a new device is paused: start playback */
     return 0;
 }
 
 static void audio_backend_shutdown(void)
 {
-    if (s_sdl_audio_dev) {
-        SDL_CloseAudioDevice(s_sdl_audio_dev);
-        s_sdl_audio_dev = 0;
+    if (s_sdl_audio_stream) {
+        SDL_DestroyAudioStream(s_sdl_audio_stream);   /* closes the device it was opened with */
+        s_sdl_audio_stream = NULL;
     }
 }
 
 static void audio_backend_submit(const float* stereo_samples, u32 num_samples)
 {
-    if (s_sdl_audio_dev) {
-        SDL_QueueAudio(s_sdl_audio_dev, stereo_samples,
-                       num_samples * 2 * sizeof(float));
+    if (s_sdl_audio_stream) {
+        SDL_PutAudioStreamData(s_sdl_audio_stream, stereo_samples,
+                               (int)(num_samples * 2 * sizeof(float)));
     }
 }
 
-/* SDL queues without bound: keep about four blocks ahead of the device. */
-static int audio_backend_room(void)
-{
-    if (!s_sdl_audio_dev) return -1;
-    return SDL_GetQueuedAudioSize(s_sdl_audio_dev) / (2 * sizeof(float)) <
-           CELL_AUDIO_BLOCK_SAMPLES * 4 ? CELL_AUDIO_BLOCK_SAMPLES : 0;
-}
-
-static void audio_backend_wait(void) { SDL_Delay(1); }
-
+/* Frames the device has not taken yet (the stream's queue is in the mixer's
+ * format, so this counts what was submitted, whatever the device runs at). */
 static u32 audio_backend_queued_samples(void)
 {
-    if (s_sdl_audio_dev) {
-        return SDL_GetQueuedAudioSize(s_sdl_audio_dev) / (2 * sizeof(float));
+    if (s_sdl_audio_stream) {
+        const int bytes = SDL_GetAudioStreamQueued(s_sdl_audio_stream);
+        return bytes > 0 ? (u32)bytes / (u32)(2 * sizeof(float)) : 0;
     }
     return 0;
 }
 
-#endif /* AUDIO_BACKEND_SDL2 */
+/* The stream queues without bound: keep about four blocks ahead of the device. */
+static int audio_backend_room(void)
+{
+    if (!s_sdl_audio_stream) return -1;
+    return audio_backend_queued_samples() < CELL_AUDIO_BLOCK_SAMPLES * 4 ? CELL_AUDIO_BLOCK_SAMPLES : 0;
+}
+
+static void audio_backend_wait(void) { SDL_Delay(1); }
+
+#endif /* AUDIO_BACKEND_SDL */
 
 #if AUDIO_BACKEND_CONSOLE
 

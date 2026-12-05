@@ -4,7 +4,7 @@
  * on its own, with no command stream. No game files are involved.
  *
  * Headless by default; PS3RECOMP_VK_WINDOW=1 adds the window (Win32 on
- * Windows, SDL2 elsewhere) and checks the pump keeps it open. Exit 0 on
+ * Windows, SDL3 elsewhere) and checks the pump keeps it open. Exit 0 on
  * success, 1 on a failed check, 77 when no Vulkan loader or device exists.
  */
 #include <stdint.h>

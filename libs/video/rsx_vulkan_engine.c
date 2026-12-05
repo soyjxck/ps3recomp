@@ -103,14 +103,14 @@
 #define _strdup strdup
 #define _aligned_free free
 #else
-/* Linux: the window is SDL2's (SDL_Vulkan_CreateSurface picks X11 or
+/* Linux: the window is SDL3's (SDL_Vulkan_CreateSurface picks X11 or
  * Wayland), libvulkan.so.1 is opened at run time as vulkan-1.dll is on
  * Windows, and the Win32 locks and clocks come from the toolkit's shim. */
 #include "win32_compat.h"
 #define VK_NO_PROTOTYPES
 #include <vulkan/vulkan.h>
-#include <SDL2/SDL.h>
-#include <SDL2/SDL_vulkan.h>
+#include <SDL3/SDL.h>
+#include <SDL3/SDL_vulkan.h>
 #include <dlfcn.h>
 #include <strings.h>
 #include <unistd.h>
@@ -1563,7 +1563,7 @@ int rsx_vulkan_engine_key_down(unsigned scancode) { (void)scancode; return 0; }
 int rsx_vulkan_engine_mouse_button_down(unsigned button) { (void)button; return 0; }
 int rsx_vulkan_engine_window_focused(void) { return 1; }
 
-#else   /* Linux: an SDL2 window */
+#else   /* Linux: an SDL3 window */
 
 /* What the window was sent, for the port's keyboard and mouse
  * (rsx_vulkan_engine.h): keys by SDL scancode -- a place on the keyboard,
@@ -1571,19 +1571,22 @@ int rsx_vulkan_engine_window_focused(void) { return 1; }
  * are -- the mouse's buttons and the focus. Written by the pump (the
  * window's thread), read from any. Let go when the focus goes, so nothing
  * stays held behind another window. */
-static volatile unsigned char s_key_down[SDL_NUM_SCANCODES];
+static volatile unsigned char s_key_down[SDL_SCANCODE_COUNT];
 static volatile LONG s_mouse_buttons;   /* bit b: 0 left, 1 right, 2 middle, 3, 4 */
 static volatile LONG s_focused;
 /* The mouse of rsx_host_mouse.h, as rsx_host_mouse.c has it on Windows:
  * relative motion and the wheel's notches, counted only while captured. */
 static volatile LONG s_m_want, s_m_held, s_m_dx, s_m_dy, s_m_wheel;
+/* SDL 3 reports motion and the wheel as floats: what has not made a whole
+ * count yet waits here for the next event (the pump's own). */
+static float s_m_frac_x, s_m_frac_y, s_m_frac_wheel;
 static volatile LONG s_escape_closes = 1;
 
 static int eng_sdl_video(void)
 {
     static int ok = -1;
     if (ok < 0) {
-        ok = SDL_InitSubSystem(SDL_INIT_VIDEO) == 0;
+        ok = SDL_InitSubSystem(SDL_INIT_VIDEO) ? 1 : 0;   /* true is success in SDL 3 */
         if (!ok) fprintf(stderr, "[RSX vulkan] SDL video: %s\n", SDL_GetError());
     }
     return ok;
@@ -1591,10 +1594,15 @@ static int eng_sdl_video(void)
 
 static void eng_screen_size(u32* w, u32* h)
 {
-    SDL_DisplayMode dm;
-    const int d = s_hwnd ? SDL_GetWindowDisplayIndex(s_hwnd) : 0;
-    if (eng_sdl_video() && SDL_GetDesktopDisplayMode(d < 0 ? 0 : d, &dm) == 0 && dm.w > 0 && dm.h > 0) {
-        *w = (u32)dm.w; *h = (u32)dm.h;
+    /* the display the window is on, else the primary one; 0 is no display */
+    const SDL_DisplayMode* dm = NULL;
+    if (eng_sdl_video()) {
+        SDL_DisplayID d = s_hwnd ? SDL_GetDisplayForWindow(s_hwnd) : 0;
+        if (!d) d = SDL_GetPrimaryDisplay();
+        if (d) dm = SDL_GetDesktopDisplayMode(d);   /* SDL's own: not ours to free */
+    }
+    if (dm && dm->w > 0 && dm->h > 0) {
+        *w = (u32)dm->w; *h = (u32)dm->h;
     } else {
         *w = 1920; *h = 1080;
     }
@@ -1604,10 +1612,23 @@ static SDL_Window* eng_create_window(u32 width, u32 height, const char* title)
 {
     if (!eng_sdl_video()) return NULL;
     SDL_DisableScreenSaver();   /* SetThreadExecutionState's counterpart */
-    Uint32 flags = SDL_WINDOW_VULKAN | SDL_WINDOW_SHOWN | SDL_WINDOW_ALLOW_HIGHDPI;
-    flags |= s_display != DISP_WINDOWED ? SDL_WINDOW_FULLSCREEN_DESKTOP : SDL_WINDOW_RESIZABLE;
-    SDL_Window* w = SDL_CreateWindow(title ? title : "ps3recomp (Vulkan)", SDL_WINDOWPOS_CENTERED,
-                                     SDL_WINDOWPOS_CENTERED, (int)width, (int)height, flags);
+    /* Shown (SDL 3 shows a window unless told not to), centred, in the
+     * display's own pixels. Full screen with no mode chosen is the desktop's
+     * mode in a borderless window (SDL 2's FULLSCREEN_DESKTOP). */
+    SDL_WindowFlags flags = SDL_WINDOW_VULKAN | SDL_WINDOW_HIGH_PIXEL_DENSITY;
+    flags |= s_display != DISP_WINDOWED ? SDL_WINDOW_FULLSCREEN : SDL_WINDOW_RESIZABLE;
+    SDL_Window* w = NULL;
+    const SDL_PropertiesID props = SDL_CreateProperties();
+    if (props) {
+        SDL_SetStringProperty(props, SDL_PROP_WINDOW_CREATE_TITLE_STRING, title ? title : "ps3recomp (Vulkan)");
+        SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_X_NUMBER, SDL_WINDOWPOS_CENTERED);
+        SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_Y_NUMBER, SDL_WINDOWPOS_CENTERED);
+        SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_WIDTH_NUMBER, (Sint64)width);
+        SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_HEIGHT_NUMBER, (Sint64)height);
+        SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_FLAGS_NUMBER, (Sint64)flags);
+        w = SDL_CreateWindowWithProperties(props);
+        SDL_DestroyProperties(props);
+    }
     if (!w) fprintf(stderr, "[RSX vulkan] SDL_CreateWindow: %s\n", SDL_GetError());
     else s_focused = (SDL_GetWindowFlags(w) & SDL_WINDOW_INPUT_FOCUS) != 0;
     return w;
@@ -1620,11 +1641,12 @@ static void eng_mouse_apply(void)
 {
     if (!s_hwnd) return;
     const int hold = s_m_want && s_focused && !(SDL_GetWindowFlags(s_hwnd) & SDL_WINDOW_MINIMIZED);
-    if ((SDL_GetRelativeMouseMode() == SDL_TRUE) != (hold != 0)) SDL_SetRelativeMouseMode(hold ? SDL_TRUE : SDL_FALSE);
+    if (SDL_GetWindowRelativeMouseMode(s_hwnd) != (hold != 0)) SDL_SetWindowRelativeMouseMode(s_hwnd, hold != 0);
     if (hold && !s_m_held) {   /* what the mouse did while it was someone else's is not ours */
         InterlockedExchange(&s_m_dx, 0);
         InterlockedExchange(&s_m_dy, 0);
         InterlockedExchange(&s_m_wheel, 0);
+        s_m_frac_x = s_m_frac_y = s_m_frac_wheel = 0.0f;
     }
     InterlockedExchange(&s_m_held, hold ? 1 : 0);
     /* The cursor over the window: hidden while it has the focus, taken or not
@@ -1632,51 +1654,58 @@ static void eng_mouse_apply(void)
      * moves it whether or not the game reads the mouse. */
     static int shown = -1;
     const int show = !s_focused;
-    if (show != shown) { SDL_ShowCursor(show ? SDL_ENABLE : SDL_DISABLE); shown = show; }
+    if (show != shown) { if (show) SDL_ShowCursor(); else SDL_HideCursor(); shown = show; }
+}
+
+/* The whole counts of a float amount; the rest stays in *frac. */
+static int eng_whole(float* frac, float amount)
+{
+    *frac += amount;
+    const int n = (int)*frac;
+    *frac -= (float)n;
+    return n;
 }
 
 static void eng_sdl_event(const SDL_Event* e)
 {
     switch (e->type) {
-    case SDL_QUIT: s_window_closed = 1; break;
-    case SDL_WINDOWEVENT:
-        if (e->window.event == SDL_WINDOWEVENT_CLOSE) s_window_closed = 1;
-        else if (e->window.event == SDL_WINDOWEVENT_FOCUS_GAINED) s_focused = 1;
-        else if (e->window.event == SDL_WINDOWEVENT_FOCUS_LOST) {
-            s_focused = 0;
-            memset((void*)s_key_down, 0, sizeof s_key_down);
-            InterlockedExchange(&s_mouse_buttons, 0);
-        }
+    case SDL_EVENT_QUIT: s_window_closed = 1; break;
+    case SDL_EVENT_WINDOW_CLOSE_REQUESTED: s_window_closed = 1; break;
+    case SDL_EVENT_WINDOW_FOCUS_GAINED: s_focused = 1; break;
+    case SDL_EVENT_WINDOW_FOCUS_LOST:
+        s_focused = 0;
+        memset((void*)s_key_down, 0, sizeof s_key_down);
+        InterlockedExchange(&s_mouse_buttons, 0);
         break;
-    case SDL_KEYDOWN:
-    case SDL_KEYUP:
-        if ((unsigned)e->key.keysym.scancode < SDL_NUM_SCANCODES)
-            s_key_down[e->key.keysym.scancode] = e->type == SDL_KEYDOWN;
+    case SDL_EVENT_KEY_DOWN:
+    case SDL_EVENT_KEY_UP:
+        if ((unsigned)e->key.scancode < SDL_SCANCODE_COUNT)
+            s_key_down[e->key.scancode] = e->type == SDL_EVENT_KEY_DOWN;
         /* Escape closes the window unless the port wants the key (Alt+F4 always does) */
-        if (e->type == SDL_KEYDOWN && e->key.keysym.scancode == SDL_SCANCODE_ESCAPE && s_escape_closes)
+        if (e->type == SDL_EVENT_KEY_DOWN && e->key.scancode == SDL_SCANCODE_ESCAPE && s_escape_closes)
             s_window_closed = 1;
         break;
-    case SDL_MOUSEBUTTONDOWN:
-    case SDL_MOUSEBUTTONUP: {
+    case SDL_EVENT_MOUSE_BUTTON_DOWN:
+    case SDL_EVENT_MOUSE_BUTTON_UP: {
         /* SDL's 1 left, 2 middle, 3 right, 4 and 5 the side buttons */
         static const int map[6] = { -1, 0, 2, 1, 3, 4 };
         const int b = e->button.button < 6 ? map[e->button.button] : -1;
         if (b < 0) break;
         LONG m = s_mouse_buttons;
-        m = e->type == SDL_MOUSEBUTTONDOWN ? (m | (1 << b)) : (m & ~(1 << b));
+        m = e->type == SDL_EVENT_MOUSE_BUTTON_DOWN ? (m | (1 << b)) : (m & ~(1 << b));
         InterlockedExchange(&s_mouse_buttons, m);
         break;
     }
-    case SDL_MOUSEMOTION:
+    case SDL_EVENT_MOUSE_MOTION:
         if (s_m_held) {
-            InterlockedExchangeAdd(&s_m_dx, e->motion.xrel);
-            InterlockedExchangeAdd(&s_m_dy, e->motion.yrel);
+            InterlockedExchangeAdd(&s_m_dx, eng_whole(&s_m_frac_x, e->motion.xrel));
+            InterlockedExchangeAdd(&s_m_dy, eng_whole(&s_m_frac_y, e->motion.yrel));
         }
         break;
-    case SDL_MOUSEWHEEL:
+    case SDL_EVENT_MOUSE_WHEEL:
         if (s_m_held) {
-            const int y = e->wheel.direction == SDL_MOUSEWHEEL_FLIPPED ? -e->wheel.y : e->wheel.y;
-            InterlockedExchangeAdd(&s_m_wheel, y);
+            const float y = e->wheel.direction == SDL_MOUSEWHEEL_FLIPPED ? -e->wheel.y : e->wheel.y;
+            InterlockedExchangeAdd(&s_m_wheel, eng_whole(&s_m_frac_wheel, y));
         }
         break;
     }
@@ -1684,7 +1713,7 @@ static void eng_sdl_event(const SDL_Event* e)
 
 int rsx_vulkan_engine_key_down(unsigned scancode)
 {
-    return scancode < SDL_NUM_SCANCODES && s_key_down[scancode];
+    return scancode < SDL_SCANCODE_COUNT && s_key_down[scancode];
 }
 int rsx_vulkan_engine_mouse_button_down(unsigned button) { return button < 5 && (s_mouse_buttons >> button) & 1; }
 int rsx_vulkan_engine_window_focused(void) { return s_hwnd && s_focused; }

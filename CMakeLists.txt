@@ -229,19 +229,28 @@ if(WIN32)
     )
 endif()
 
-# cellPad and cellAudio select their SDL2 backends unconditionally off Windows
-# (see PAD_BACKEND_SDL2 / AUDIO_BACKEND_SDL2), so SDL2 is required there --
-# docs/BUILDING.md already lists it as the Linux/macOS dependency. On Windows
-# the pad reads XInput unless PS3RECOMP_PAD_SDL2 asks for SDL2 there too, for
-# the pads XInput never sees (DualShock 4, DualSense, Switch Pro, ...); audio
-# stays on WASAPI.
-option(PS3RECOMP_PAD_SDL2 "Windows: read controllers through SDL2 instead of XInput" OFF)
-if(WIN32 AND PS3RECOMP_PAD_SDL2)
-    target_compile_definitions(ps3recomp_runtime PRIVATE PS3RECOMP_PAD_USE_SDL2)
+# cellPad and cellAudio select their SDL backends unconditionally off Windows
+# (see PAD_BACKEND_SDL / AUDIO_BACKEND_SDL), so SDL3 is required there --
+# docs/BUILDING.md lists it as the Linux/macOS dependency. On Windows the pad
+# reads XInput unless PS3RECOMP_PAD_SDL3 asks for SDL3 there too, for the pads
+# XInput never sees (DualShock 4, DualSense, Switch Pro, ...); audio stays on
+# WASAPI.
+option(PS3RECOMP_PAD_SDL3 "Windows: read controllers through SDL3 instead of XInput" OFF)
+if(PS3RECOMP_PAD_SDL2 AND NOT DEFINED PS3RECOMP_PAD_SDL3)
+    message(FATAL_ERROR "PS3RECOMP_PAD_SDL2 is PS3RECOMP_PAD_SDL3 now: the pad backend is SDL3's.")
 endif()
+if(WIN32 AND PS3RECOMP_PAD_SDL3)
+    target_compile_definitions(ps3recomp_runtime PRIVATE PS3RECOMP_PAD_USE_SDL3)
+endif()
+# Which SDL3 library the runtime links: the shared one (SDL3::SDL3, which is
+# what a system's or vcpkg's package gives), or with PS3RECOMP_SDL3_STATIC=ON
+# the static one (SDL3::SDL3-static: an SDL3 built with SDL_STATIC=ON, found
+# through CMAKE_PREFIX_PATH), for a release that must not depend on the
+# player's SDL3.
+option(PS3RECOMP_SDL3_STATIC "Link SDL3 statically (SDL3::SDL3-static)" OFF)
 if(PS3RECOMP_CONSOLE)
     # The console's own services (PAD_BACKEND_CONSOLE, AUDIO_BACKEND_CONSOLE):
-    # no SDL2. PUBLIC: a port selects its console paths on it.
+    # no SDL. PUBLIC: a port selects its console paths on it.
     target_compile_definitions(ps3recomp_runtime PUBLIC PS3RECOMP_HOST_CONSOLE=1)
     # A pending tail call lives in the guest context, not in a thread-local: a
     # console's compiler may emulate thread-locals (the PlayStation 5's does),
@@ -261,40 +270,42 @@ if(PS3RECOMP_CONSOLE)
         endif()
     endif()
     message(STATUS "  Console:      ${PS3RECOMP_CONSOLE} (pad, sound and memory through runtime/platform/${PS3RECOMP_CONSOLE})")
-elseif(NOT WIN32 OR PS3RECOMP_PAD_SDL2)
-    find_package(SDL2 QUIET)
-    if(SDL2_FOUND)
-        if(TARGET SDL2::SDL2)
-            target_link_libraries(ps3recomp_runtime PRIVATE SDL2::SDL2)
-            # SDL2::SDL2 exports <prefix>/include/SDL2, but the sources include
-            # <SDL2/SDL.h>. /usr/include hides that on Linux; Homebrew does not.
-            get_target_property(_sdl2_incs SDL2::SDL2 INTERFACE_INCLUDE_DIRECTORIES)
-            foreach(_inc IN LISTS _sdl2_incs)
-                get_filename_component(_parent "${_inc}" DIRECTORY)
-                target_include_directories(ps3recomp_runtime PRIVATE "${_parent}")
-            endforeach()
-        else()
-            target_include_directories(ps3recomp_runtime PRIVATE ${SDL2_INCLUDE_DIRS})
-            foreach(_inc IN LISTS SDL2_INCLUDE_DIRS)
-                get_filename_component(_parent "${_inc}" DIRECTORY)
-                target_include_directories(ps3recomp_runtime PRIVATE "${_parent}")
-            endforeach()
-            target_link_libraries(ps3recomp_runtime PRIVATE ${SDL2_LIBRARIES})
-        endif()
-        if(WIN32)
-            message(STATUS "  SDL2:         found (input backend)")
-        else()
-            message(STATUS "  SDL2:         found (input + audio backends enabled)")
-        endif()
-    else()
+elseif(NOT WIN32 OR PS3RECOMP_PAD_SDL3)
+    # SDL's own package files (SDL3Config.cmake): every SDL3 installs them.
+    find_package(SDL3 CONFIG QUIET)
+    if(NOT SDL3_FOUND)
         message(FATAL_ERROR
-            "SDL2 not found. It provides the cellPad and cellAudio backends on "
-            "non-Windows hosts, and cellPad on Windows with PS3RECOMP_PAD_SDL2.\n"
-            "  macOS:   brew install sdl2\n"
-            "  Debian:  apt install libsdl2-dev\n"
-            "  Windows: vcpkg install sdl2:x64-windows\n"
-            "If SDL2 is installed in a non-standard prefix, pass "
-            "-DCMAKE_PREFIX_PATH=<prefix>.")
+            "SDL3 not found. It provides the cellPad and cellAudio backends on "
+            "non-Windows hosts, and cellPad on Windows with PS3RECOMP_PAD_SDL3.\n"
+            "  macOS:   brew install sdl3\n"
+            "  Debian:  apt install libsdl3-dev (Debian 13 / Ubuntu 25.04 and newer; "
+            "older ones: build SDL3 from source)\n"
+            "  Windows: vcpkg install sdl3:x64-windows, or SDL's own "
+            "SDL3-devel-<version>-VC.zip\n"
+            "If SDL3 is installed in a non-standard prefix, pass "
+            "-DCMAKE_PREFIX_PATH=<prefix> (or set SDL3_ROOT).")
+    endif()
+    if(PS3RECOMP_SDL3_STATIC)
+        if(NOT TARGET SDL3::SDL3-static)
+            message(FATAL_ERROR
+                "PS3RECOMP_SDL3_STATIC=ON, but the SDL3 found (${SDL3_DIR}) has no static "
+                "library (SDL3::SDL3-static): build SDL3 with -DSDL_STATIC=ON and point "
+                "CMAKE_PREFIX_PATH at its prefix.")
+        endif()
+        set(PS3RECOMP_SDL3_TARGET SDL3::SDL3-static)
+    else()
+        # SDL3::SDL3 is the shared library when the package has one, else
+        # its static one.
+        set(PS3RECOMP_SDL3_TARGET SDL3::SDL3)
+    endif()
+    # The headers are <SDL3/SDL.h> under the target's include directory.
+    target_link_libraries(ps3recomp_runtime PRIVATE ${PS3RECOMP_SDL3_TARGET})
+    if(WIN32)
+        message(STATUS "  SDL3:         ${SDL3_VERSION} (input backend)")
+    elseif(PS3RECOMP_SDL3_STATIC)
+        message(STATUS "  SDL3:         ${SDL3_VERSION}, static (input + audio backends enabled)")
+    else()
+        message(STATUS "  SDL3:         ${SDL3_VERSION} (input + audio backends enabled)")
     endif()
 endif()
 
@@ -527,7 +538,7 @@ if(PS3RECOMP_RSX_VULKAN)
         message(STATUS "  Vulkan:       guest programs available (glslang ${glslang_VERSION}); "
                        "opt in with PS3RECOMP_VK_GUEST_PROGRAMS=1")
         # The draw engine over Vulkan 1.3 (rsx_vulkan_engine.c), the one the
-        # Windows build runs with RSX_BACKEND=vulkan, in an SDL2 window: what a
+        # Windows build runs with RSX_BACKEND=vulkan, in an SDL3 window: what a
         # port boots on Linux (rsx_vulkan_engine_init). It brings the mouse
         # (rsx_host_mouse.h) with its window, so rsx_host_mouse.c stands down.
         if(CMAKE_SYSTEM_NAME STREQUAL "Linux" OR ANDROID)
@@ -539,7 +550,7 @@ if(PS3RECOMP_RSX_VULKAN)
                          APPEND PROPERTY COMPILE_DEFINITIONS PS3RECOMP_VULKAN_ENGINE_SDL=1)
             # PUBLIC: a port selects its renderer on it
             target_compile_definitions(ps3recomp_runtime PUBLIC PS3RECOMP_VULKAN_ENGINE_SDL=1)
-            message(STATUS "  Vulkan:       draw engine (rsx_vulkan_engine.c) in an SDL2 window")
+            message(STATUS "  Vulkan:       draw engine (rsx_vulkan_engine.c) in an SDL3 window")
         endif()
     else()
         message(STATUS "  Vulkan:       glslang not found; guest programs unavailable")
@@ -1107,7 +1118,7 @@ if(UNIX AND NOT PS3RECOMP_CONSOLE)
         # Direct and read-back engine presents leave the same frame
         # (PS3RECOMP_VK_DIRECT_PRESENT). Needs a Vulkan device (lavapipe in
         # CI); skips without one.
-        if(SDL2_FOUND)
+        if(SDL3_FOUND)
             add_executable(test_vulkan_direct_present
                 libs/video/tests/test_vulkan_direct_present.c
                 libs/video/tests/metal_test_standins.c   # the fork's runtime hooks
@@ -1129,12 +1140,7 @@ if(UNIX AND NOT PS3RECOMP_CONSOLE)
                 "${CMAKE_CURRENT_SOURCE_DIR}/libs/video"
                 "${CMAKE_CURRENT_SOURCE_DIR}/include"
             )
-            if(TARGET SDL2::SDL2)
-                target_link_libraries(test_vulkan_direct_present PRIVATE SDL2::SDL2)
-            else()
-                target_include_directories(test_vulkan_direct_present PRIVATE ${SDL2_INCLUDE_DIRS})
-                target_link_libraries(test_vulkan_direct_present PRIVATE ${SDL2_LIBRARIES})
-            endif()
+            target_link_libraries(test_vulkan_direct_present PRIVATE ${PS3RECOMP_SDL3_TARGET})
             target_link_libraries(test_vulkan_direct_present PRIVATE
                 glslang::glslang glslang::SPIRV ${CMAKE_DL_LIBS} Threads::Threads m)
             if(TARGET glslang::glslang-default-resource-limits)
@@ -1142,6 +1148,24 @@ if(UNIX AND NOT PS3RECOMP_CONSOLE)
                     glslang::glslang-default-resource-limits)
             endif()
             set_target_properties(test_vulkan_direct_present PROPERTIES LINKER_LANGUAGE CXX)
+        endif()
+
+        # The engine's own window on Linux (rsx_vulkan_engine.c, SDL3): it
+        # comes up on SDL's offscreen video driver, and the events a desktop
+        # would send reach a port's keyboard and mouse. Needs a Vulkan 1.3
+        # device with VK_EXT_headless_surface (lavapipe in CI).
+        if(SDL3_FOUND AND PS3RECOMP_RSX_VULKAN AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+            add_executable(test_vulkan_engine_window
+                libs/video/tests/test_vulkan_engine_window.c
+                runtime/host/host_stubs.c
+            )
+            target_include_directories(test_vulkan_engine_window PRIVATE
+                "${CMAKE_CURRENT_SOURCE_DIR}/libs/video"
+                "${CMAKE_CURRENT_SOURCE_DIR}/include"
+            )
+            target_link_libraries(test_vulkan_engine_window PRIVATE
+                ps3recomp_runtime ${PS3RECOMP_SDL3_TARGET} m)
+            set_target_properties(test_vulkan_engine_window PROPERTIES LINKER_LANGUAGE CXX)
         endif()
     endif()
 endif()

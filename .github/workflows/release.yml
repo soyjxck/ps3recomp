@@ -85,13 +85,22 @@ jobs:
 
       - name: Install dependencies (macOS)
         if: runner.os == 'macOS'
-        run: brew install ninja sdl2
+        run: brew install ninja sdl3 pkgconf
 
       - name: Install dependencies (Linux)
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends ninja-build libsdl2-dev
+          sudo apt-get install -y --no-install-recommends ninja-build pkg-config \
+            libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxfixes-dev libxi-dev \
+            libxss-dev libxtst-dev libxkbcommon-dev libwayland-dev libdecor-0-dev \
+            libdrm-dev libgbm-dev libegl1-mesa-dev libasound2-dev libpulse-dev \
+            libpipewire-0.3-dev libudev-dev libdbus-1-dev libibus-1.0-dev libusb-1.0-0-dev
+          # Ubuntu 24.04 has no SDL3 package: the pinned release, from its sources.
+          sh tools/ci_sdl3.sh "$HOME/sdl3"
+          echo "CMAKE_PREFIX_PATH=$HOME/sdl3" >> "$GITHUB_ENV"
+          echo "PKG_CONFIG_PATH=$HOME/sdl3/lib/pkgconfig" >> "$GITHUB_ENV"
+          echo "LD_LIBRARY_PATH=$HOME/sdl3/lib" >> "$GITHUB_ENV"
 
       # clang-cl on Windows: the loader uses __builtin_bswap* and weak symbols
       # that plain MSVC does not provide (docs/BUILDING.md).

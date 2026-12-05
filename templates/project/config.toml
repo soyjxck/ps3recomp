@@ -93,8 +93,8 @@ vsync = "on"
 scale_factor = 1
 
 [audio]
-# Audio backend, likewise chosen at build time: WASAPI on Windows, SDL2
-# everywhere else (see libs/audio/cellAudio.c). Set SDL_AUDIODRIVER=dummy to
+# Audio backend, likewise chosen at build time: WASAPI on Windows, SDL3
+# everywhere else (see libs/audio/cellAudio.c). Set SDL_AUDIO_DRIVER=dummy to
 # run with no sound device at all.
 #
 # Recognised names: "wasapi", "sdl", "null"

@@ -37,7 +37,8 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
-      # As in linux.yml: SDL2 is required off Windows, and Ubuntu's glslang
+      # As in linux.yml: SDL3 is required off Windows (built from its sources,
+      # against the packages below), and Ubuntu's glslang
       # CMake config refuses to load without glslang-tools. spirv-tools is
       # what glslang's HLSL legalization runs on -- without it the translator
       # emits different, possibly invalid, SPIR-V. The Vulkan headers build
@@ -46,9 +47,21 @@ jobs:
       - name: Install dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y ninja-build libsdl2-dev clang \
+          sudo apt-get install -y ninja-build clang pkg-config \
             glslang-dev glslang-tools spirv-tools \
-            libvulkan-dev mesa-vulkan-drivers vulkan-validationlayers
+            libvulkan-dev mesa-vulkan-drivers vulkan-validationlayers \
+            libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxfixes-dev libxi-dev \
+            libxss-dev libxtst-dev libxkbcommon-dev libwayland-dev libdecor-0-dev \
+            libdrm-dev libgbm-dev libegl1-mesa-dev libasound2-dev libpulse-dev \
+            libpipewire-0.3-dev libudev-dev libdbus-1-dev libibus-1.0-dev libusb-1.0-0-dev
+
+      # Ubuntu 24.04 has no SDL3 package: the pinned release, from its sources.
+      - name: Build SDL3
+        run: |
+          sh tools/ci_sdl3.sh "$HOME/sdl3"
+          echo "CMAKE_PREFIX_PATH=$HOME/sdl3" >> "$GITHUB_ENV"
+          echo "PKG_CONFIG_PATH=$HOME/sdl3/lib/pkgconfig" >> "$GITHUB_ENV"
+          echo "LD_LIBRARY_PATH=$HOME/sdl3/lib" >> "$GITHUB_ENV"
 
       - name: Configure
         run: |
@@ -117,6 +130,26 @@ jobs:
               if grep -q "unsupported" run.log; then echo "::error::batch=$batch dump mode=$mode: present thread refused"; fail=1; fi
             done
             cmp "dump-$batch-readback.ppm" "dump-$batch-thread.ppm" || { echo "::error::batch=$batch: threaded and read-back dumps differ"; fail=1; }
+          done
+          exit $fail
+
+      # The draw engine's own window (rsx_vulkan_engine.c: an SDL3 window on
+      # Linux) on SDL's offscreen video driver, so with no desktop: the
+      # window, its surface and swap chain, the keys, buttons, motion and
+      # wheel a desktop sends, the focus, a change of display mode, the two
+      # ways a window is closed.
+      - name: The engine's window (SDL's offscreen driver)
+        env:
+          SDL_VIDEO_DRIVER: offscreen
+          VK_INSTANCE_LAYERS: VK_LAYER_KHRONOS_validation
+        run: |
+          cmake --build build --target test_vulkan_engine_window
+          fail=0
+          for mode in "" close; do
+            rc=0; ./build/test_vulkan_engine_window $mode > run.log 2>&1 || rc=$?
+            echo "::group::test_vulkan_engine_window $mode -> exit $rc"; cat run.log; echo "::endgroup::"
+            [ "$rc" -eq 0 ] || { echo "::error::test_vulkan_engine_window $mode: exit $rc"; fail=1; }
+            if grep -q "VUID" run.log; then echo "::error::test_vulkan_engine_window $mode: validation messages"; fail=1; fi
           done
           exit $fail
 

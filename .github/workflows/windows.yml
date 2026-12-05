@@ -132,6 +132,28 @@ jobs:
           .\test_env_once_clang.exe
           if ($LASTEXITCODE -ne 0) { exit 1 }
 
+      # cellPad's SDL backend (PS3RECOMP_PAD_SDL3=ON: what a port that wants
+      # more than Xbox pads builds with) against the real SDL3, SDL's virtual
+      # joysticks for controllers: start, mappings file, hot-plug, ports,
+      # buttons by position, the pad's kind, rumble. SDL's own package for
+      # Visual C++, pinned and hash-checked.
+      - name: Run the pad test on SDL3's virtual pads
+        shell: pwsh
+        run: |
+          $ver = '3.4.22'
+          $sha = '8e2abf2c6a0d91593b1cc9af6da5368f916da7fc8defae1bb1921247ba30954b'
+          $zip = "$env:RUNNER_TEMP\SDL3-devel-$ver-VC.zip"
+          Invoke-WebRequest "https://github.com/libsdl-org/SDL/releases/download/release-$ver/SDL3-devel-$ver-VC.zip" -OutFile $zip
+          $got = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
+          if ($got -ne $sha) { throw "SDL3 package sha256 $got, expected $sha" }
+          Expand-Archive $zip -DestinationPath "$env:RUNNER_TEMP\sdl3"
+          $sdl = "$env:RUNNER_TEMP\sdl3\SDL3-$ver"
+          clang-cl /nologo /W0 /D_CRT_SECURE_NO_WARNINGS /DPS3RECOMP_PAD_USE_SDL3 /I include /I "$sdl\include" /Fe:test_pad_sdl3_virtual.exe libs/input/tests/test_pad_sdl3_virtual.c "$sdl\lib\x64\SDL3.lib" user32.lib
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          Copy-Item "$sdl\lib\x64\SDL3.dll" .
+          .\test_pad_sdl3_virtual.exe
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+
       - name: Run self-contained SPU helper tests
         run: |
           clang-cl /nologo /W0 /D_CRT_SECURE_NO_WARNINGS /I include /I runtime/spu /Fe:test_spu_helpers.exe runtime/spu/tests/test_spu_helpers.c

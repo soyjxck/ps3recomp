@@ -31,7 +31,7 @@ endif()
 find_package(Threads REQUIRED)
 
 # The backend is compiled here rather than linked from the runtime library, so
-# this stays a unit test of the switch itself: no HLE, RSX or SDL2 dependency.
+# this stays a unit test of the switch itself: no HLE, RSX or SDL3 dependency.
 set(HF_BACKEND
     "${PS3RECOMP_TREE_ROOT}/runtime/platform/host_fiber_aarch64.c"
     "${PS3RECOMP_TREE_ROOT}/runtime/platform/host_fiber_aarch64.S")

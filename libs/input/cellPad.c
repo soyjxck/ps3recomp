@@ -7,9 +7,9 @@
  *   - Windows default: XInput (Xbox-type pads only), loaded at run time from
  *     System32 (XInput1_4.dll, XInput1_3.dll, XInput9_1_0.dll); no XInput DLL
  *     means no pads
- *   - Everywhere else / if PS3RECOMP_PAD_USE_SDL2 is defined: SDL2 GameController
+ *   - Everywhere else / if PS3RECOMP_PAD_USE_SDL3 is defined: SDL3's gamepads
  *
- * Define PS3RECOMP_PAD_USE_SDL2 (CMake: PS3RECOMP_PAD_SDL2=ON) for SDL2 on
+ * Define PS3RECOMP_PAD_USE_SDL3 (CMake: PS3RECOMP_PAD_SDL3=ON) for SDL3 on
  * Windows as well: DualShock 4, DualSense, Switch Pro and the other pads
  * XInput never sees, wired or over Bluetooth.
  */
@@ -44,21 +44,21 @@ static double pad_clock(unsigned long long t0_ms)
 #include "../../runtime/platform/host_console.h"
 
 /* A console reads its own pad service (PAD_BACKEND_CONSOLE, the functions of
- * host_console.h) unless its build asks for SDL2. */
-#if defined(PS3RECOMP_PAD_USE_SDL2)
-  #define PAD_BACKEND_SDL2  1
+ * host_console.h) unless its build asks for SDL3. */
+#if defined(PS3RECOMP_PAD_USE_SDL3)
+  #define PAD_BACKEND_SDL  1
   #define PAD_BACKEND_XINPUT 0
   #define PAD_BACKEND_CONSOLE 0
 #elif defined(PS3RECOMP_HOST_CONSOLE)
-  #define PAD_BACKEND_SDL2  0
+  #define PAD_BACKEND_SDL  0
   #define PAD_BACKEND_XINPUT 0
   #define PAD_BACKEND_CONSOLE 1
 #elif defined(_WIN32)
-  #define PAD_BACKEND_SDL2  0
+  #define PAD_BACKEND_SDL  0
   #define PAD_BACKEND_XINPUT 1
   #define PAD_BACKEND_CONSOLE 0
 #else
-  #define PAD_BACKEND_SDL2  1
+  #define PAD_BACKEND_SDL  1
   #define PAD_BACKEND_XINPUT 0
   #define PAD_BACKEND_CONSOLE 0
 #endif
@@ -75,8 +75,8 @@ static double pad_clock(unsigned long long t0_ms)
   #include <xinput.h>
 #endif
 
-#if PAD_BACKEND_SDL2
-  #include <SDL2/SDL.h>
+#if PAD_BACKEND_SDL
+  #include <SDL3/SDL.h>
 #endif
 
 /* ---------------------------------------------------------------------------
@@ -153,7 +153,7 @@ int cellPad_host_kind(u32 port)
 
 /* A port with no device behind it: nothing pressed and both sticks CENTRED.
  * Zero is not neutral for a stick -- 0 is full deflection up / left. Port 0 is
- * served even with no device (see cellPadGetData), and with the SDL2 backend
+ * served even with no device (see cellPadGetData), and with the SDL backend
  * and no controller plugged in its state was the zeroed array: every title
  * read both sticks pushed to the top-left corner. Twisted Metal's car drove
  * itself in circles and its chase camera pitched up at the sky, so the
@@ -206,7 +206,7 @@ static u32 pad_status_take(u32 port)
  * large one (motor[1]) takes 0-255. A title sets them and they stay that way
  * until it sets them again; some titles only call when the value changes.
  * SDL's rumble runs for a duration instead, so the last request per port is
- * kept and renewed while it is non-zero: by the pad thread (see the SDL2
+ * kept and renewed while it is non-zero: by the pad thread (see the SDL
  * backend), or from the pad poll where that thread is not running. Only while
  * the title polls the pad: if it stops (a hang, a closed window), the motors
  * stop within PAD_RUMBLE_HOLD_MS. Large -> the host's low-frequency motor,
@@ -286,7 +286,7 @@ static int pad_key_down(int key) { return (GetAsyncKeyState(key) & 0x8000) != 0;
 #define PADKEY_2 '2'
 #define PADKEY_RETURN VK_RETURN
 #define PADKEY_TAB VK_TAB
-#elif PAD_BACKEND_SDL2 && !PAD_KEYBOARD_METAL
+#elif PAD_BACKEND_SDL && !PAD_KEYBOARD_METAL
 /* Everywhere else the keyboard is SDL's: scancodes are physical keys. The state is kept
  * current by whoever pumps SDL's events (the window of the RSX backend); without a video subsystem nothing is ever
  * pressed. "Focused" is that some window of this process has the keyboard focus. */
@@ -296,7 +296,7 @@ static int pad_host_window_focused(void)
 }
 static int pad_key_down(int key)
 {
-    return SDL_GetKeyboardState(NULL)[key] != 0;
+    return SDL_GetKeyboardState(NULL)[key];
 }
 #define PADKEY_UP SDL_SCANCODE_UP
 #define PADKEY_DOWN SDL_SCANCODE_DOWN
@@ -579,14 +579,14 @@ static void pad_shutdown_backend(void)
 #endif /* PAD_BACKEND_XINPUT */
 
 /* ---------------------------------------------------------------------------
- * SDL2 backend
+ * SDL backend (SDL3)
  * -----------------------------------------------------------------------*/
 
-#if PAD_BACKEND_SDL2
+#if PAD_BACKEND_SDL
 
 /* SDL is driven from a thread of its own, and the guest never calls it.
  *
- * SDL_GameControllerUpdate also runs every driver's device detection, and on
+ * SDL_UpdateGamepads also runs every driver's device detection, and on
  * Windows a pad plugged in or out makes that enumerate the DirectInput and HID
  * devices on the calling thread, with the joystick lock held: hundreds of
  * milliseconds to seconds. Polled from the game thread, one plug event
@@ -598,7 +598,7 @@ static void pad_shutdown_backend(void)
  *
  * Should the thread fail to start, the guest's poll does the sweep itself, as
  * it did before the thread existed. */
-static SDL_mutex*          s_sdl_lock;
+static SDL_Mutex*          s_sdl_lock;
 static SDL_Thread*         s_sdl_thread;
 static volatile int        s_sdl_quit;
 static PadHostState        s_sdl_state[PAD_MAX_HOST_PORTS];      /* under s_sdl_lock */
@@ -607,8 +607,8 @@ static int                 s_sdl_rumble_new[PAD_MAX_HOST_PORTS]; /* under s_sdl_
 static unsigned long long  s_sdl_guest_ms;                       /* the title's last poll; under s_sdl_lock */
 /* The pad thread's own. Each port keeps the GUID of the last pad it had, so
  * that pad gets the same port back when it is switched off and on again. */
-static SDL_GameController* s_sdl_controllers[PAD_MAX_HOST_PORTS];
-static SDL_JoystickGUID    s_sdl_last_guid[PAD_MAX_HOST_PORTS];
+static SDL_Gamepad*        s_sdl_controllers[PAD_MAX_HOST_PORTS];
+static SDL_GUID            s_sdl_last_guid[PAD_MAX_HOST_PORTS];
 static int                 s_sdl_had[PAD_MAX_HOST_PORTS];
 
 static u8 pad_sdl_axis_to_u8(int raw)
@@ -633,11 +633,11 @@ static u8 pad_sdl_trigger_to_u8(int raw)
 /* Send port i's rumble state to its controller, with a fresh duration. */
 static void pad_sdl_rumble_send(int i)
 {
-    SDL_GameController* gc = s_sdl_controllers[i];
+    SDL_Gamepad* gc = s_sdl_controllers[i];
     if (!gc) return;
     PadRumble* r = &s_rumble[i];
     const int on = r->lo || r->hi;
-    SDL_GameControllerRumble(gc, r->lo, r->hi, on ? PAD_RUMBLE_HOLD_MS : 0);
+    SDL_RumbleGamepad(gc, r->lo, r->hi, on ? PAD_RUMBLE_HOLD_MS : 0);
     r->sent_ms = on ? pad_now_ms() : 0;
 }
 
@@ -653,13 +653,12 @@ static void pad_sdl_load_mappings(void)
     const char* path = getenv("PAD_MAPPINGS");
     char beside[1024];
     if (!path || !*path) {
-        char* base = SDL_GetBasePath();
+        const char* base = SDL_GetBasePath();   /* SDL's own string: not ours to free */
         if (!base) return;
         snprintf(beside, sizeof beside, "%sgamecontrollerdb.txt", base);
-        SDL_free(base);
         path = beside;
     }
-    const int n = SDL_GameControllerAddMappingsFromFile(path);
+    const int n = SDL_AddGamepadMappingsFromFile(path);
     if (n > 0) {
         printf("[cellPad] %d controller mappings from %s\n", n, path);
         fflush(stdout);
@@ -675,10 +674,10 @@ static void pad_sdl_load_mappings(void)
  * and a full push as a full push. */
 static int s_sdl_deadzone = 32767 * 8 / 100;
 
-static void pad_sdl_stick(SDL_GameController* gc, SDL_GameControllerAxis ax, SDL_GameControllerAxis ay,
+static void pad_sdl_stick(SDL_Gamepad* gc, SDL_GamepadAxis ax, SDL_GamepadAxis ay,
                           u8* out_x, u8* out_y)
 {
-    int x = SDL_GameControllerGetAxis(gc, ax), y = SDL_GameControllerGetAxis(gc, ay);
+    int x = SDL_GetGamepadAxis(gc, ax), y = SDL_GetGamepadAxis(gc, ay);
     const double dz = (double)s_sdl_deadzone;
     if (dz > 0.0) {
         const double m = sqrt((double)x * x + (double)y * y);
@@ -702,33 +701,25 @@ static int pad_sdl_start(void)
      * XInput backend does; a port decides for itself what to do in the
      * background. (Only matters where the window is SDL's.) */
     SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
-    /* Face buttons by position, as on a PlayStation pad: SDL's A is the
-     * bottom one (Cross), B the right one (Circle). By default SDL 2 maps a
-     * Nintendo controller by its printed labels, which put Cross on the
-     * right (the button marked A) and Circle at the bottom: confirm and
-     * cancel swapped against a PS3 pad, with Square and Triangle swapped
-     * too. Everything a PS3 title shows is a PS3 symbol, so the position is
-     * what counts. Xbox and PlayStation pads are the same either way. Set
-     * whether or not the subsystem is already up, so it holds for the first
-     * controller. SDL_GAMECONTROLLER_USE_BUTTON_LABELS=1 in the environment
-     * still wins over this. */
-    SDL_SetHint(SDL_HINT_GAMECONTROLLER_USE_BUTTON_LABELS, "0");
-#ifdef SDL_HINT_JOYSTICK_HIDAPI_PS4_RUMBLE
-    /* Extended reports over Bluetooth, which carry the rumble. */
-    SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI_PS4_RUMBLE, "1");
-#endif
-#ifdef SDL_HINT_JOYSTICK_HIDAPI_PS5_RUMBLE
-    SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI_PS5_RUMBLE, "1");
-#endif
+    /* Face buttons are read by position, as on a PlayStation pad: SOUTH is
+     * the bottom one (Cross), EAST the right one (Circle), on a Nintendo
+     * controller too, whose printed labels have A on the right. Everything a
+     * PS3 title shows is a PS3 symbol, so the position is what counts. SDL 3
+     * names the buttons by position and has no hint to ask for the labels
+     * (SDL 2's SDL_GAMECONTROLLER_USE_BUTTON_LABELS is gone), so there is
+     * nothing to set for it here. */
+    /* A DualShock 4's or DualSense's enhanced reports over Bluetooth, which
+     * carry the rumble, from the start and not from the first rumble on. */
+    SDL_SetHint(SDL_HINT_JOYSTICK_ENHANCED_REPORTS, "1");
 #ifdef _WIN32
     /* No SDL_PumpEvents runs anywhere here: SDL's own joystick thread owns
      * the DirectInput/XInput device-notification window and re-checks the
      * XInput slots by itself. */
     SDL_SetHint(SDL_HINT_JOYSTICK_THREAD, "1");
 #endif
-#if defined(SDL_HINT_NO_SIGNAL_HANDLERS) && !defined(PS3RECOMP_RSX_VULKAN)
+#if !defined(PS3RECOMP_RSX_VULKAN)
     /* SDL's events subsystem, which the pad brings up with it, takes SIGINT
-     * and SIGTERM for itself and turns each into an SDL_QUIT event. Nothing
+     * and SIGTERM for itself and turns each into a quit event. Nothing
      * here reads SDL's events -- the window is not SDL's -- so the process
      * then ignored Ctrl-C and `kill` alike, and only SIGKILL ended it. The
      * signals are left as the system has them. (Not under the Linux Vulkan
@@ -736,16 +727,19 @@ static int pad_sdl_start(void)
      * audio backend says the same, as either may start SDL first. */
     SDL_SetHint(SDL_HINT_NO_SIGNAL_HANDLERS, "1");
 #endif
-    if (SDL_WasInit(SDL_INIT_GAMECONTROLLER) == 0 &&
-        SDL_InitSubSystem(SDL_INIT_GAMECONTROLLER) != 0) {
-        printf("[cellPad] SDL_InitSubSystem(GAMECONTROLLER) failed: %s\n", SDL_GetError());
+    /* SDL 3 answers true for success, where SDL 2 answered 0. */
+    if (SDL_WasInit(SDL_INIT_GAMEPAD) == 0 && !SDL_InitSubSystem(SDL_INIT_GAMEPAD)) {
+        printf("[cellPad] SDL_InitSubSystem(GAMEPAD) failed: %s\n", SDL_GetError());
         fflush(stdout);
         return 0;   /* no pad: the keyboard fallback */
     }
+    { const int v = SDL_GetVersion();
+      printf("[cellPad] SDL %d.%d.%d\n", SDL_VERSIONNUM_MAJOR(v), SDL_VERSIONNUM_MINOR(v), SDL_VERSIONNUM_MICRO(v));
+      fflush(stdout); }
     /* State is read by polling; nobody drains SDL's event queue, so stop it
      * from filling with every stick movement. */
-    SDL_JoystickEventState(SDL_IGNORE);
-    SDL_GameControllerEventState(SDL_IGNORE);
+    SDL_SetJoystickEventsEnabled(false);
+    SDL_SetGamepadEventsEnabled(false);
     pad_sdl_load_mappings();
     if (getenv("PAD_DEADZONE")) {
         const int pct = atoi(getenv("PAD_DEADZONE"));
@@ -755,94 +749,85 @@ static int pad_sdl_start(void)
 }
 
 /* The pad's family, as SDL names it. */
-static int pad_sdl_kind(SDL_GameController* gc)
+static int pad_sdl_kind(SDL_Gamepad* gc)
 {
-#if SDL_VERSION_ATLEAST(2, 0, 12)
-    switch (SDL_GameControllerGetType(gc)) {
-    case SDL_CONTROLLER_TYPE_XBOX360:
-    case SDL_CONTROLLER_TYPE_XBOXONE:             return CELL_PAD_HOST_XBOX;
-    case SDL_CONTROLLER_TYPE_PS3:                 return CELL_PAD_HOST_PS3;
-    case SDL_CONTROLLER_TYPE_PS4:                 return CELL_PAD_HOST_PS4;
-#if SDL_VERSION_ATLEAST(2, 0, 14)
-    case SDL_CONTROLLER_TYPE_PS5:                 return CELL_PAD_HOST_PS5;
-#endif
-    case SDL_CONTROLLER_TYPE_NINTENDO_SWITCH_PRO: return CELL_PAD_HOST_SWITCH;
-#if SDL_VERSION_ATLEAST(2, 24, 0)
-    case SDL_CONTROLLER_TYPE_NINTENDO_SWITCH_JOYCON_LEFT:
-    case SDL_CONTROLLER_TYPE_NINTENDO_SWITCH_JOYCON_RIGHT:
-    case SDL_CONTROLLER_TYPE_NINTENDO_SWITCH_JOYCON_PAIR: return CELL_PAD_HOST_SWITCH;
-#endif
-    default:                                      return CELL_PAD_HOST_OTHER;
+    switch (SDL_GetGamepadType(gc)) {
+    case SDL_GAMEPAD_TYPE_XBOX360:
+    case SDL_GAMEPAD_TYPE_XBOXONE:             return CELL_PAD_HOST_XBOX;
+    case SDL_GAMEPAD_TYPE_PS3:                 return CELL_PAD_HOST_PS3;
+    case SDL_GAMEPAD_TYPE_PS4:                 return CELL_PAD_HOST_PS4;
+    case SDL_GAMEPAD_TYPE_PS5:                 return CELL_PAD_HOST_PS5;
+    case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_PRO:
+    case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_LEFT:
+    case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_RIGHT:
+    case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_PAIR: return CELL_PAD_HOST_SWITCH;
+    default:                                   return CELL_PAD_HOST_OTHER;
     }
-#else
-    (void)gc;
-    return CELL_PAD_HOST_OTHER;
-#endif
 }
 
 /* Put every pad SDL knows and no slot holds into a free slot: the one its
  * GUID had last (a pad switched off and on again comes back as a new device,
  * and gets its port back), else the lowest free one.
  *
- * By instance id, not device index: the index of a pad shifts down when one
- * before it is unplugged, and SDL_GameControllerOpen on a device that is
- * already open hands back the same object -- slot 0 would reopen slot 1's pad
- * after player 1 unplugged, and both ports would then read it.
- * SDL_NumJoysticks also refreshes sdl2-compat's device list, which with no
- * SDL window nothing else does. */
+ * By instance id, which is how SDL 3 lists its joysticks (SDL_GetJoysticks):
+ * an id names one connection of one device and is never reused, and 0 is no
+ * device. SDL_OpenGamepad on a device that is already open hands back the
+ * same object, so a pad a port holds is not opened again. */
 /* A joystick SDL has no controller mapping for is not opened. Say so, once
  * a device, with what identifies it: a report of "my pad does nothing" can
  * then name the pad, and the mode it is in. */
-static void pad_sdl_note_unmapped(int d)
+static void pad_sdl_note_unmapped(SDL_JoystickID id)
 {
     static SDL_JoystickID noted[16];
     static int count;
-    const SDL_JoystickID id = SDL_JoystickGetDeviceInstanceID(d);
     for (int i = 0; i < count; i++)
         if (noted[i] == id) return;
     if (count == (int)(sizeof noted / sizeof noted[0])) return;
     noted[count++] = id;
     char guid[40];
-    SDL_JoystickGetGUIDString(SDL_JoystickGetDeviceGUID(d), guid, sizeof guid);
-    const char* name = SDL_JoystickNameForIndex(d);
+    SDL_GUIDToString(SDL_GetJoystickGUIDForID(id), guid, (int)sizeof guid);
+    const char* name = SDL_GetJoystickNameForID(id);
     printf("[cellPad] %s [%04x:%04x, %s]: no controller mapping for it, left out "
            "(its XInput mode, or a gamecontrollerdb.txt entry, makes it a pad)\n",
-           name ? name : "joystick", SDL_JoystickGetDeviceVendor(d), SDL_JoystickGetDeviceProduct(d), guid);
+           name ? name : "joystick", SDL_GetJoystickVendorForID(id), SDL_GetJoystickProductForID(id), guid);
     fflush(stdout);
 }
 
 static void pad_sdl_open_new(void)
 {
-    const int num = SDL_NumJoysticks();
+    int num = 0;
+    SDL_JoystickID* ids = SDL_GetJoysticks(&num);   /* ours to free */
+    if (!ids) return;
     for (int d = 0; d < num; d++) {
-        if (!SDL_IsGameController(d)) { pad_sdl_note_unmapped(d); continue; }
-        const SDL_JoystickID id = SDL_JoystickGetDeviceInstanceID(d);
-        if (id < 0) continue;
+        const SDL_JoystickID id = ids[d];
+        if (id == 0) continue;
+        if (!SDL_IsGamepad(id)) { pad_sdl_note_unmapped(id); continue; }
         int slot = -1, open = 0;
         for (int i = 0; i < PAD_MAX_HOST_PORTS && !open; i++) {
-            SDL_GameController* gc = s_sdl_controllers[i];
+            SDL_Gamepad* gc = s_sdl_controllers[i];
             if (!gc) { if (slot < 0) slot = i; continue; }
-            open = SDL_JoystickInstanceID(SDL_GameControllerGetJoystick(gc)) == id;
+            open = SDL_GetGamepadID(gc) == id;
         }
         if (open || slot < 0) continue;
-        const SDL_JoystickGUID guid = SDL_JoystickGetDeviceGUID(d);
+        const SDL_GUID guid = SDL_GetJoystickGUIDForID(id);
         int back = 0;
         for (int i = 0; i < PAD_MAX_HOST_PORTS; i++)
             if (!s_sdl_controllers[i] && s_sdl_had[i] && !memcmp(&s_sdl_last_guid[i], &guid, sizeof guid)) {
                 slot = i; back = 1; break;
             }
-        SDL_GameController* gc = SDL_GameControllerOpen(d);
+        SDL_Gamepad* gc = SDL_OpenGamepad(id);
         if (!gc) continue;
         s_sdl_controllers[slot] = gc;
         s_sdl_last_guid[slot] = guid;
         s_sdl_had[slot] = 1;
         s_host_kind[slot] = pad_sdl_kind(gc);
-        SDL_GameControllerRumble(gc, 0, 0, 0);   /* a new pad starts with its motors off */
-        const char* name = SDL_GameControllerName(gc);
+        SDL_RumbleGamepad(gc, 0, 0, 0);   /* a new pad starts with its motors off */
+        const char* name = SDL_GetGamepadName(gc);
         printf("[cellPad] port %d: %s [%04x:%04x]%s\n", slot, name ? name : "controller",
-               SDL_GameControllerGetVendor(gc), SDL_GameControllerGetProduct(gc), back ? " (reconnected)" : "");
+               SDL_GetGamepadVendor(gc), SDL_GetGamepadProduct(gc), back ? " (reconnected)" : "");
         fflush(stdout);
     }
+    SDL_free(ids);
 }
 
 /* One sweep: pads gone, pads new, then every port into st. */
@@ -850,14 +835,14 @@ static void pad_sdl_read(PadHostState* st)
 {
     /* Also runs every driver's device detection, so a pad plugged in
      * mid-game is seen without anyone pumping SDL's event queue. */
-    SDL_GameControllerUpdate();
+    SDL_UpdateGamepads();
 
     for (int i = 0; i < PAD_MAX_HOST_PORTS; i++) {
-        SDL_GameController* gc = s_sdl_controllers[i];
-        if (gc && !SDL_GameControllerGetAttached(gc)) {
+        SDL_Gamepad* gc = s_sdl_controllers[i];
+        if (gc && !SDL_GamepadConnected(gc)) {
             printf("[cellPad] port %d: disconnected\n", i);
             fflush(stdout);
-            SDL_GameControllerClose(gc);
+            SDL_CloseGamepad(gc);
             s_sdl_controllers[i] = NULL;
             s_host_kind[i] = CELL_PAD_HOST_NONE;
             /* its rumble is dropped by pad_sdl_rumble_apply */
@@ -866,7 +851,7 @@ static void pad_sdl_read(PadHostState* st)
     pad_sdl_open_new();
 
     for (int i = 0; i < PAD_MAX_HOST_PORTS; i++) {
-        SDL_GameController* gc = s_sdl_controllers[i];
+        SDL_Gamepad* gc = s_sdl_controllers[i];
         PadHostState* hs = &st[i];
         if (!gc) { pad_host_release(hs); continue; }
         memset(hs, 0, sizeof *hs);
@@ -874,32 +859,32 @@ static void pad_sdl_read(PadHostState* st)
         hs->connected = 1;
 
         u16 btns = 0;
-        if (SDL_GameControllerGetButton(gc, SDL_CONTROLLER_BUTTON_BACK))          btns |= CELL_PAD_CTRL_SELECT;
-        if (SDL_GameControllerGetButton(gc, SDL_CONTROLLER_BUTTON_LEFTSTICK))     btns |= CELL_PAD_CTRL_L3;
-        if (SDL_GameControllerGetButton(gc, SDL_CONTROLLER_BUTTON_RIGHTSTICK))    btns |= CELL_PAD_CTRL_R3;
-        if (SDL_GameControllerGetButton(gc, SDL_CONTROLLER_BUTTON_START))         btns |= CELL_PAD_CTRL_START;
-        if (SDL_GameControllerGetButton(gc, SDL_CONTROLLER_BUTTON_DPAD_UP))       btns |= CELL_PAD_CTRL_UP;
-        if (SDL_GameControllerGetButton(gc, SDL_CONTROLLER_BUTTON_DPAD_RIGHT))    btns |= CELL_PAD_CTRL_RIGHT;
-        if (SDL_GameControllerGetButton(gc, SDL_CONTROLLER_BUTTON_DPAD_DOWN))     btns |= CELL_PAD_CTRL_DOWN;
-        if (SDL_GameControllerGetButton(gc, SDL_CONTROLLER_BUTTON_DPAD_LEFT))     btns |= CELL_PAD_CTRL_LEFT;
-        if (SDL_GameControllerGetButton(gc, SDL_CONTROLLER_BUTTON_LEFTSHOULDER))  btns |= CELL_PAD_CTRL_L1;
-        if (SDL_GameControllerGetButton(gc, SDL_CONTROLLER_BUTTON_RIGHTSHOULDER)) btns |= CELL_PAD_CTRL_R1;
-        if (SDL_GameControllerGetButton(gc, SDL_CONTROLLER_BUTTON_Y))             btns |= CELL_PAD_CTRL_TRIANGLE;
-        if (SDL_GameControllerGetButton(gc, SDL_CONTROLLER_BUTTON_B))             btns |= CELL_PAD_CTRL_CIRCLE;
-        if (SDL_GameControllerGetButton(gc, SDL_CONTROLLER_BUTTON_A))             btns |= CELL_PAD_CTRL_CROSS;
-        if (SDL_GameControllerGetButton(gc, SDL_CONTROLLER_BUTTON_X))             btns |= CELL_PAD_CTRL_SQUARE;
+        if (SDL_GetGamepadButton(gc, SDL_GAMEPAD_BUTTON_BACK))          btns |= CELL_PAD_CTRL_SELECT;
+        if (SDL_GetGamepadButton(gc, SDL_GAMEPAD_BUTTON_LEFT_STICK))     btns |= CELL_PAD_CTRL_L3;
+        if (SDL_GetGamepadButton(gc, SDL_GAMEPAD_BUTTON_RIGHT_STICK))    btns |= CELL_PAD_CTRL_R3;
+        if (SDL_GetGamepadButton(gc, SDL_GAMEPAD_BUTTON_START))         btns |= CELL_PAD_CTRL_START;
+        if (SDL_GetGamepadButton(gc, SDL_GAMEPAD_BUTTON_DPAD_UP))       btns |= CELL_PAD_CTRL_UP;
+        if (SDL_GetGamepadButton(gc, SDL_GAMEPAD_BUTTON_DPAD_RIGHT))    btns |= CELL_PAD_CTRL_RIGHT;
+        if (SDL_GetGamepadButton(gc, SDL_GAMEPAD_BUTTON_DPAD_DOWN))     btns |= CELL_PAD_CTRL_DOWN;
+        if (SDL_GetGamepadButton(gc, SDL_GAMEPAD_BUTTON_DPAD_LEFT))     btns |= CELL_PAD_CTRL_LEFT;
+        if (SDL_GetGamepadButton(gc, SDL_GAMEPAD_BUTTON_LEFT_SHOULDER))  btns |= CELL_PAD_CTRL_L1;
+        if (SDL_GetGamepadButton(gc, SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER)) btns |= CELL_PAD_CTRL_R1;
+        if (SDL_GetGamepadButton(gc, SDL_GAMEPAD_BUTTON_NORTH))             btns |= CELL_PAD_CTRL_TRIANGLE;
+        if (SDL_GetGamepadButton(gc, SDL_GAMEPAD_BUTTON_EAST))             btns |= CELL_PAD_CTRL_CIRCLE;
+        if (SDL_GetGamepadButton(gc, SDL_GAMEPAD_BUTTON_SOUTH))             btns |= CELL_PAD_CTRL_CROSS;
+        if (SDL_GetGamepadButton(gc, SDL_GAMEPAD_BUTTON_WEST))             btns |= CELL_PAD_CTRL_SQUARE;
 
         /* Triggers via axis */
-        int lt = SDL_GameControllerGetAxis(gc, SDL_CONTROLLER_AXIS_TRIGGERLEFT);
-        int rt = SDL_GameControllerGetAxis(gc, SDL_CONTROLLER_AXIS_TRIGGERRIGHT);
+        int lt = SDL_GetGamepadAxis(gc, SDL_GAMEPAD_AXIS_LEFT_TRIGGER);
+        int rt = SDL_GetGamepadAxis(gc, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER);
         if (lt > 3000) btns |= CELL_PAD_CTRL_L2;
         if (rt > 3000) btns |= CELL_PAD_CTRL_R2;
 
         hs->buttons = btns;
 
         /* Analog sticks */
-        pad_sdl_stick(gc, SDL_CONTROLLER_AXIS_LEFTX, SDL_CONTROLLER_AXIS_LEFTY, &hs->analog_lx, &hs->analog_ly);
-        pad_sdl_stick(gc, SDL_CONTROLLER_AXIS_RIGHTX, SDL_CONTROLLER_AXIS_RIGHTY, &hs->analog_rx, &hs->analog_ry);
+        pad_sdl_stick(gc, SDL_GAMEPAD_AXIS_LEFTX, SDL_GAMEPAD_AXIS_LEFTY, &hs->analog_lx, &hs->analog_ly);
+        pad_sdl_stick(gc, SDL_GAMEPAD_AXIS_RIGHTX, SDL_GAMEPAD_AXIS_RIGHTY, &hs->analog_rx, &hs->analog_ry);
 
         /* Triggers */
         hs->trigger_l2 = pad_sdl_trigger_to_u8(lt);
@@ -946,8 +931,8 @@ static void pad_sdl_close_all(void)
 {
     for (int i = 0; i < PAD_MAX_HOST_PORTS; i++) {
         if (s_sdl_controllers[i]) {
-            SDL_GameControllerRumble(s_sdl_controllers[i], 0, 0, 0);
-            SDL_GameControllerClose(s_sdl_controllers[i]);
+            SDL_RumbleGamepad(s_sdl_controllers[i], 0, 0, 0);
+            SDL_CloseGamepad(s_sdl_controllers[i]);
             s_sdl_controllers[i] = NULL;
         }
     }
@@ -984,7 +969,7 @@ static int SDLCALL pad_sdl_thread_main(void* arg)
 
 /* The guest's side: the latest snapshot. With no pad thread, the sweep and
  * the rumble from here. */
-static void pad_poll_sdl2(void)
+static void pad_poll_sdl(void)
 {
     if (!s_sdl_thread) {
         PadHostState st[PAD_MAX_HOST_PORTS];
@@ -1029,7 +1014,7 @@ static void pad_shutdown_backend(void)
     memset(s_rumble, 0, sizeof s_rumble);
 }
 
-#endif /* PAD_BACKEND_SDL2 */
+#endif /* PAD_BACKEND_SDL */
 
 
 /* The keyboard fallback on macOS (the other hosts' is above the backends).
@@ -1099,7 +1084,7 @@ static void pad_poll_keyboard(void)
 
     { static int said = 0;
       if (!said && (btns || sticks)) { said = 1;
-          printf("[cellPad] keyboard fallback active on port 0 (no SDL2 pad)\n");
+          printf("[cellPad] keyboard fallback active on port 0 (no controller)\n");
           fflush(stdout); } }
 }
 #endif /* PAD_KEYBOARD_METAL */
@@ -1198,8 +1183,8 @@ static void pad_poll_sweep(void)
 
 #if PAD_BACKEND_XINPUT
     pad_poll_xinput();
-#elif PAD_BACKEND_SDL2
-    pad_poll_sdl2();
+#elif PAD_BACKEND_SDL
+    pad_poll_sdl();
 #elif PAD_BACKEND_CONSOLE
     pad_poll_console();
 #endif
@@ -1956,7 +1941,7 @@ s32 cellPadSetActDirect(u32 port_no, CellPadActParam* param)
         ps3_console_pad_rumble((int)port_no, hi != 0, (u8)(lo >> 8));
 #endif
 
-#if PAD_BACKEND_SDL2
+#if PAD_BACKEND_SDL
     if (s_sdl_thread) {
         /* The pad thread sends it (pad_sdl_rumble_apply). */
         SDL_LockMutex(s_sdl_lock);

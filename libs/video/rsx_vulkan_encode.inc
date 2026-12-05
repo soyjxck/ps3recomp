@@ -1902,7 +1902,7 @@ static int eng_swapchain_create(void)
         /* The surface leaves the size to the swap chain (Wayland): the window's, in pixels. */
         int w = (int)s_win_w, h = (int)s_win_h;
 #if !defined(_WIN32) && !defined(PS3RECOMP_VULKAN_ENGINE_CONSOLE)
-        if (s_hwnd) SDL_Vulkan_GetDrawableSize(s_hwnd, &w, &h);
+        if (s_hwnd) SDL_GetWindowSizeInPixels(s_hwnd, &w, &h);
 #endif
         if (w < (int)caps.minImageExtent.width) w = (int)caps.minImageExtent.width;
         if (h < (int)caps.minImageExtent.height) h = (int)caps.minImageExtent.height;
@@ -2048,12 +2048,13 @@ static int eng_init_device(void)
 #else
     /* the surface extensions SDL needs for this window (X11 or Wayland) */
     if (!s_headless) {
-        unsigned n = 0;
-        if (!SDL_Vulkan_GetInstanceExtensions(s_hwnd, &n, NULL) || n > 6 ||
-            !SDL_Vulkan_GetInstanceExtensions(s_hwnd, &n, exts)) {
-            fprintf(stderr, "[RSX vulkan] SDL_Vulkan_GetInstanceExtensions: %s\n", SDL_GetError());
+        Uint32 n = 0;
+        const char* const* names = SDL_Vulkan_GetInstanceExtensions(&n);   /* SDL's own list */
+        if (!names || n > 6) {
+            fprintf(stderr, "[RSX vulkan] SDL_Vulkan_GetInstanceExtensions: %s\n", names ? "too many" : SDL_GetError());
             return -1;
         }
+        for (Uint32 i = 0; i < n; i++) exts[i] = names[i];
         next = n;
     }
 #endif
@@ -2111,7 +2112,7 @@ static int eng_init_device(void)
           if (rc != 0 || !surface) { fprintf(stderr, "[RSX vulkan] the console's display surface: %d\n", rc); return -1; }
           s_surface = (VkSurfaceKHR)surface; }
 #else
-        if (!SDL_Vulkan_CreateSurface(s_hwnd, s_inst, &s_surface)) {
+        if (!SDL_Vulkan_CreateSurface(s_hwnd, s_inst, NULL, &s_surface)) {
             fprintf(stderr, "[RSX vulkan] SDL_Vulkan_CreateSurface: %s\n", SDL_GetError());
             return -1;
         }
@@ -2656,13 +2657,17 @@ static void eng_display_reload(void)
         /* nothing to move or resize */
 #elif !defined(_WIN32)
         if (s_display == DISP_WINDOWED) {
-            SDL_SetWindowFullscreen(s_hwnd, 0);
-            SDL_SetWindowResizable(s_hwnd, SDL_TRUE);
+            SDL_SetWindowFullscreen(s_hwnd, false);
+            SDL_SetWindowResizable(s_hwnd, true);
             SDL_SetWindowSize(s_hwnd, (int)s_win_w, (int)s_win_h);
             SDL_SetWindowPosition(s_hwnd, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED);
         } else {
-            SDL_SetWindowFullscreen(s_hwnd, SDL_WINDOW_FULLSCREEN_DESKTOP);
+            SDL_SetWindowFullscreenMode(s_hwnd, NULL);   /* the desktop's mode, borderless */
+            SDL_SetWindowFullscreen(s_hwnd, true);
         }
+        /* SDL 3 only asks the window system for these: wait until it has
+         * done them, so the swap chain made next is the new size. */
+        SDL_SyncWindow(s_hwnd);
 #else
         if (s_display == DISP_WINDOWED) {
             RECT wr = {0, 0, (LONG)s_win_w, (LONG)s_win_h};

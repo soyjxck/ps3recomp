@@ -36,9 +36,10 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
-      # SDL2 is not optional off Windows: cellPad and cellAudio select their
-      # SDL2 backends unconditionally there, and CMakeLists.txt hard-fails
-      # without it.
+      # SDL3 is not optional off Windows: cellPad and cellAudio select their
+      # SDL backends unconditionally there, and CMakeLists.txt hard-fails
+      # without it. The X11, Wayland and sound packages are what SDL3 itself
+      # is built against (tools/ci_sdl3.sh).
       # glslang and spirv-cross are what the Metal backend's guest-shader path
       # translates with. There is no Metal here, but the translation itself
       # has no GPU in it, so Linux is where the decompilers' HLSL meets
@@ -48,8 +49,20 @@ jobs:
       - name: Install dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y ninja-build libsdl2-dev clang \
-            glslang-dev glslang-tools spirv-tools libspirv-cross-c-shared-dev
+          sudo apt-get install -y ninja-build clang pkg-config \
+            glslang-dev glslang-tools spirv-tools libspirv-cross-c-shared-dev \
+            libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxfixes-dev libxi-dev \
+            libxss-dev libxtst-dev libxkbcommon-dev libwayland-dev libdecor-0-dev \
+            libdrm-dev libgbm-dev libegl1-mesa-dev libasound2-dev libpulse-dev \
+            libpipewire-0.3-dev libudev-dev libdbus-1-dev libibus-1.0-dev libusb-1.0-0-dev
+
+      # Ubuntu 24.04 has no SDL3 package: the pinned release, from its sources.
+      - name: Build SDL3
+        run: |
+          sh tools/ci_sdl3.sh "$HOME/sdl3"
+          echo "CMAKE_PREFIX_PATH=$HOME/sdl3" >> "$GITHUB_ENV"
+          echo "PKG_CONFIG_PATH=$HOME/sdl3/lib/pkgconfig" >> "$GITHUB_ENV"
+          echo "LD_LIBRARY_PATH=$HOME/sdl3/lib" >> "$GITHUB_ENV"
 
       - name: Configure
         run: |
@@ -263,30 +276,38 @@ jobs:
       # a rumble lasts until the title changes it (renewed from the pad poll).
       - name: Run the pad rumble test
         run: |
-          ${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }} -std=gnu17 -I include $(sdl2-config --cflags) -o /tmp/test_pad_rumble libs/input/tests/test_pad_rumble.c $(sdl2-config --libs) -lm
+          ${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }} -std=gnu17 -I include $(pkg-config --cflags sdl3) -o /tmp/test_pad_rumble libs/input/tests/test_pad_rumble.c $(pkg-config --libs sdl3) -lm
           /tmp/test_pad_rumble
-          ${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }} -std=gnu17 -I include $(sdl2-config --cflags) -o /tmp/test_pad_sensor_mode libs/input/tests/test_pad_sensor_mode.c $(sdl2-config --libs) -lm
+          ${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }} -std=gnu17 -I include $(pkg-config --cflags sdl3) -o /tmp/test_pad_sensor_mode libs/input/tests/test_pad_sensor_mode.c $(pkg-config --libs sdl3) -lm
           /tmp/test_pad_sensor_mode
 
       # cellPad SDL hot-plug: a controller switched off and on again is
-      # reopened into its old port (fake SDL that behaves like sdl2-compat).
+      # reopened into its old port (a fake SDL with SDL 3's device list).
       - name: Run the pad hot-plug test
         run: |
-          ${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }} -std=gnu17 -I include $(sdl2-config --cflags) -o /tmp/test_pad_hotplug libs/input/tests/test_pad_hotplug.c $(sdl2-config --libs) -lm
+          ${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }} -std=gnu17 -I include $(pkg-config --cflags sdl3) -o /tmp/test_pad_hotplug libs/input/tests/test_pad_hotplug.c $(pkg-config --libs sdl3) -lm
           /tmp/test_pad_hotplug
 
-      # cellPad asks SDL for face buttons by position (not by printed label)
-      # before the controller subsystem starts.
+      # cellPad reads face buttons by position (not by printed label), on a
+      # Nintendo-layout pad too, and sets its hints before the subsystem starts.
       - name: Run the pad face-button hint test
         run: |
-          ${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }} -std=gnu17 -I include $(sdl2-config --cflags) -o /tmp/test_pad_face_button_hint libs/input/tests/test_pad_face_button_hint.c $(sdl2-config --libs) -lm
+          ${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }} -std=gnu17 -I include $(pkg-config --cflags sdl3) -o /tmp/test_pad_face_button_hint libs/input/tests/test_pad_face_button_hint.c $(pkg-config --libs sdl3) -lm
           /tmp/test_pad_face_button_hint
 
       # cellPad keyboard fallback on port 0 (SDL source, fake keyboard and focus).
       - name: Run the pad keyboard test
         run: |
-          ${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }} -std=gnu17 -DPS3RECOMP_PAD_KEYBOARD_SDL -I include $(sdl2-config --cflags) -o /tmp/test_pad_keyboard libs/input/tests/test_pad_keyboard.c $(sdl2-config --libs) -lm
+          ${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }} -std=gnu17 -DPS3RECOMP_PAD_KEYBOARD_SDL -I include $(pkg-config --cflags sdl3) -o /tmp/test_pad_keyboard libs/input/tests/test_pad_keyboard.c $(pkg-config --libs sdl3) -lm
           /tmp/test_pad_keyboard
+
+      # The SDL backend against the real SDL3, its virtual joysticks for
+      # controllers: start, mappings file, hot-plug, ports, buttons by
+      # position, the pad's kind, rumble.
+      - name: Run the pad test on SDL3's virtual pads
+        run: |
+          ${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }} -std=gnu17 -I include $(pkg-config --cflags sdl3) -o /tmp/test_pad_sdl3_virtual libs/input/tests/test_pad_sdl3_virtual.c $(pkg-config --libs sdl3) -lm
+          /tmp/test_pad_sdl3_virtual
 
 
       # Guest vertex and fragment programs through the decompilers, glslang
@@ -390,10 +411,10 @@ jobs:
           # host stack one frame per guest call, so the default stack is not
           # enough and nothing says so until a title dies with no diagnosis.
           ./build/ps3recomp_host --threads
-          # The SDL2 audio and pad backends, which the Windows build never
+          # The SDL3 audio and pad backends, which the Windows build never
           # reaches (it takes WASAPI and XInput). The dummy audio driver and
           # no controller are the runner's situation and must both be fine.
-          SDL_AUDIODRIVER=dummy ./build/ps3recomp_host --audio-pad
+          SDL_AUDIO_DRIVER=dummy ./build/ps3recomp_host --audio-pad
 
       # RSX texture layout -- format class, row sizes, Morton addressing. Pure
       # arithmetic with no host API in it, so it runs everywhere, and it is the

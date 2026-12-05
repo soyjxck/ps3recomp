@@ -45,19 +45,27 @@ CI builds with the compilers on GitHub's `windows-latest`, `ubuntu-latest` and `
 - clang-cl (LLVM) with Visual Studio 2022 (MSVC 17.x) for the headers and libraries (what CI uses); plain MSVC `cl` builds the runtime library (see the Windows notes below), but lifted game code needs clang-cl
 - Windows SDK 10.0.19041+
 - System libraries (auto-linked): `ws2_32.lib`, `xinput.lib`, `ole32.lib`, `bcrypt.lib`
-- Optional: SDL2 (`vcpkg install sdl2:x64-windows`) with `-DPS3RECOMP_PAD_SDL2=ON`
-  reads controllers through SDL2 instead of XInput (DualShock 4, DualSense,
-  Switch Pro and other non-Xbox pads, wired or Bluetooth)
+- Optional: SDL3 (`vcpkg install sdl3:x64-windows`, or SDL's own
+  `SDL3-devel-<version>-VC.zip` with `-DCMAKE_PREFIX_PATH=<its SDL3-<version> folder>`)
+  with `-DPS3RECOMP_PAD_SDL3=ON` reads controllers through SDL3 instead of
+  XInput (DualShock 4, DualSense, Switch Pro and other non-Xbox pads, wired or
+  Bluetooth). `SDL3.dll` then goes beside the program
 
 **Linux:**
 - GCC or Clang
 - Development headers: `libpthread`, `libm`
-- SDL2 development package (`libsdl2-dev` on Debian/Ubuntu) for input/audio
+- SDL3 for input/audio (and the Vulkan backends' window): `libsdl3-dev` on
+  Debian 13 / Ubuntu 25.04 and newer. An older distribution has no package:
+  `tools/ci_sdl3.sh <prefix>` builds the release CI uses from its sources (it
+  lists the packages SDL itself wants), then configure with
+  `-DCMAKE_PREFIX_PATH=<prefix>`. `-DPS3RECOMP_SDL3_STATIC=ON` links SDL3's
+  static library (`SDL3::SDL3-static`) instead of the shared one, for a
+  program that must not depend on the system's SDL3
 
 **macOS:**
 - Xcode or the Xcode Command Line Tools (Apple Clang)
-- CMake, Ninja, Python 3.12 and SDL2:
-  `brew install cmake ninja python@3.12 sdl2`
+- CMake, Ninja, Python 3.12 and SDL3:
+  `brew install cmake ninja python@3.12 sdl3`
 - Optional guest-shader translation: `brew install glslang spirv-cross`
 
 ---
@@ -348,9 +356,9 @@ build\test_vulkan_backend_smoke.exe
 | `PS3RECOMP_VK_DUMP=<path>` | Write each presented frame to *path* as a binary PPM |
 | `PS3RECOMP_VK_DUMP_EVERY=<n>` | With a dump: write only every *n*th presented frame (default 1). A full-frame write per present slows a running title noticeably |
 | `PS3RECOMP_VK_DIRECT_PRESENT=1` | On the draw engine path, present without reading the frame back: one submission blits the flipped surface into the window, waiting for the swapchain image on the GPU, and the CPU waits for nothing (a ring of three presents stays in flight). The presents `PS3RECOMP_VK_DUMP` writes still read back. Off (the default): every present copies the frame to host memory and waits for it, then blits it to the window and waits again |
-| `PS3RECOMP_VK_WINDOW=1` | Also show frames in an SDL2 window; if it cannot, the run continues headless and says why |
+| `PS3RECOMP_VK_WINDOW=1` | Also show frames in an SDL3 window; if it cannot, the run continues headless and says why |
 | `PS3RECOMP_VK_FPS=1` | Once a second, log `[RSX FPS] display=… guest=…`: completed guest presents and accepted window presents, with interval average/p95/max. Window times are host clock readings when `vkQueuePresentKHR` returns, not compositor presentation timestamps (`clock=host_present_call`) |
-| `PS3RECOMP_VK_WINDOW=1` | Also show frames in a window (SDL2; Win32 on Windows), resizable, with F11 or Alt+Enter for borderless full screen; if it cannot, the run continues headless and says why |
+| `PS3RECOMP_VK_WINDOW=1` | Also show frames in a window (SDL3; Win32 on Windows), resizable, with F11 or Alt+Enter for borderless full screen; if it cannot, the run continues headless and says why |
 | `PS3RECOMP_VK_FULLSCREEN=1` | With a window: borderless full screen |
 | `PS3RECOMP_VK_HOLD=<sec>` | With a window: keep the last frame up for that long before exiting |
 
@@ -457,7 +465,7 @@ guarded now (see `include/ps3emu/endian.h`) and that is no longer true.
 
 **Link Libraries (auto-linked by CMake):**
 - `ws2_32` — Winsock2 for networking (sys_net, cellHttp, cellNet)
-- `xinput` — XInput for gamepad (cellPad; `PS3RECOMP_PAD_SDL2=ON` reads pads through SDL2 instead)
+- `xinput` — XInput for gamepad (cellPad; `PS3RECOMP_PAD_SDL3=ON` reads pads through SDL3 instead)
 - `ole32` — COM initialization for WASAPI audio (cellAudio)
 - `bcrypt` — BCryptGenRandom for cryptographic RNG (cellSsl)
 
@@ -513,7 +521,7 @@ that an NV4097 triangle covers the centre pixel. A green tick means the
 graphics bridge works, not merely that it compiled.
 
 ```bash
-brew install cmake ninja python@3.12 sdl2
+brew install cmake ninja python@3.12 sdl3
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build
 PS3RECOMP_METAL_HEADLESS=1 ./build/ps3recomp_host --draw
@@ -677,11 +685,11 @@ target_link_libraries(my_game PRIVATE
 
 Both are single-header public domain libraries from [nothings/stb](https://github.com/nothings/stb).
 
-On Linux with SDL2:
+On Linux with SDL3:
 ```cmake
-find_package(SDL2 REQUIRED)
+find_package(SDL3 CONFIG REQUIRED)
 target_link_libraries(my_game PRIVATE
-    SDL2::SDL2 pthread m
+    SDL3::SDL3 pthread m
 )
 ```
 
@@ -791,13 +799,15 @@ The `__attribute__((aligned(16)))` on `u128` in a struct may warn if the alignme
 
 Make sure `ws2_32` is in your link libraries. The CMake build does this automatically for `ps3recomp_runtime`, but if you're building separately you need to add it manually.
 
-### "cannot find -lSDL2"
+### "SDL3 not found" / "cannot find -lSDL3"
 
-Install SDL2 development package:
-- Ubuntu/Debian: `sudo apt install libsdl2-dev`
-- Fedora: `sudo dnf install SDL2-devel`
-- macOS: `brew install sdl2`
-- Windows: Download from libsdl.org, set `SDL2_DIR` in CMake
+Install the SDL3 development package:
+- Debian 13 / Ubuntu 25.04 and newer: `sudo apt install libsdl3-dev`
+  (older ones: `tools/ci_sdl3.sh <prefix>`, then `-DCMAKE_PREFIX_PATH=<prefix>`)
+- Fedora: `sudo dnf install SDL3-devel`
+- macOS: `brew install sdl3`
+- Windows: `vcpkg install sdl3:x64-windows`, or download `SDL3-devel-<version>-VC.zip`
+  from libsdl.org and pass `-DCMAKE_PREFIX_PATH=<its SDL3-<version> folder>`
 
 ### Build takes too long
 

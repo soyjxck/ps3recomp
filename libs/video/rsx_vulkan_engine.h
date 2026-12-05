@@ -28,7 +28,7 @@ int  rsx_vulkan_engine_pump_messages(void);
 /* 1 when RSX_BACKEND asks for Vulkan. */
 int  rsx_vulkan_engine_wanted(void);
 
-/* Linux, where the engine's window is SDL2's: what it was sent, for a port
+/* Linux, where the engine's window is SDL3's: what it was sent, for a port
  * played with keyboard and mouse (the Metal backend's key_down and
  * mouse_button_down, by SDL scancode). Any thread. */
 int  rsx_vulkan_engine_key_down(unsigned scancode);
