@@ -668,10 +668,12 @@ target_link_libraries(my_game PRIVATE
 | `uuid` | COM interface GUIDs |
 
 **Vendored dependencies** (in-tree, no external install needed):
-- `stb_image.h` v2.30 — PNG/JPG/GIF decoding for cellPngDec/cellJpgDec/cellGifDec
-- `stb_truetype.h` v1.26 — TTF font rendering for cellFont
+- `stb_image.h` v2.34 — PNG/JPG/GIF decoding for cellPngDec/cellJpgDec/cellGifDec
+- `stb_image_write.h` v1.19 — PNG/JPEG encoding for cellPngEnc/cellJpgEnc
+- `stb_truetype.h` v1.28 — TTF font rendering for cellFont
 
-Both are single-header public domain libraries from [nothings/stb](https://github.com/nothings/stb).
+All are single-header public domain libraries from [nothings/stb](https://github.com/nothings/stb)
+(revision 6b5799ba, unmodified).
 
 On Linux with SDL2:
 ```cmake
