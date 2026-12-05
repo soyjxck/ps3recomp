@@ -138,9 +138,10 @@ list(APPEND HLE_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/rsx_shader_spirv
 list(APPEND HLE_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/rsx_upscalers_d3d12.cpp")
 # cellAtrac decodes with FFmpeg's ATRAC3plus decoder as extracted by PPSSPP
 # (LGPL-2.1, kept separate in third_party/at3_standalone -- see its README).
-# PS3RECOMP_ATRAC_LGPL=OFF swaps the decoder for a stub that fails every open, which keeps the library and any
-# binary linked from it free of LGPL code (third_party/at3_stub); the title then sees an ATRAC error.
-option(PS3RECOMP_ATRAC_LGPL "Link the LGPL-2.1 ATRAC3plus decoder (cellAtrac)" ON)
+# Off by default: the stub (third_party/at3_stub) fails every open, which keeps the library and any binary
+# linked from it free of LGPL code; a title that calls cellAtrac then sees an ATRAC error. A title that plays
+# ATRAC3plus turns it on (-DPS3RECOMP_ATRAC_LGPL=ON) and ships the LGPL-2.1 text and notice with its build.
+option(PS3RECOMP_ATRAC_LGPL "Link the LGPL-2.1 ATRAC3plus decoder (cellAtrac)" OFF)
 if(PS3RECOMP_ATRAC_LGPL)
     file(GLOB AT3_SOURCES "third_party/at3_standalone/*.cpp")
     set_source_files_properties(${AT3_SOURCES} PROPERTIES COMPILE_OPTIONS "-w")  # upstream code
