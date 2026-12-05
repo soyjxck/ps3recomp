@@ -222,10 +222,18 @@ static int audio_backend_init(void)
      * to itself SDL 3 opens a 48 kHz device with 1024 frames: four blocks
      * taken at once, so four blocks mixed back to back and the title's
      * events in bursts of four (audio_pace.h says what that does). The
-     * environment's SDL_AUDIO_DEVICE_SAMPLE_FRAMES still wins over this. */
+     * environment's SDL_AUDIO_DEVICE_SAMPLE_FRAMES still wins over this.
+     * Not on Android: SDL 3's AAudio backend hands the device a callback of
+     * that size with three such buffers behind it, and a device that takes
+     * more than three at once (the emulator's takes 960 frames a burst) finds
+     * them empty for the rest and plays silence -- 6% of the time there, the
+     * mixer at 176 blocks a second instead of 187.5. SDL's own default there
+     * is 20 ms (960 frames), which keeps up with it. */
+#ifndef __ANDROID__
     { char frames[16];
       snprintf(frames, sizeof frames, "%d", CELL_AUDIO_BLOCK_SAMPLES);
       SDL_SetHint(SDL_HINT_AUDIO_DEVICE_SAMPLE_FRAMES, frames); }
+#endif
 
     const SDL_AudioSpec want = { SDL_AUDIO_F32, 2, CELL_AUDIO_SAMPLE_RATE };
     s_sdl_audio_stream = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &want, NULL, NULL);
