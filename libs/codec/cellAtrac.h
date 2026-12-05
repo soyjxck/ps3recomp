@@ -2,8 +2,9 @@
  * ps3recomp - cellAtrac HLE
  *
  * libatrac3plus: decodes an ATRAC3plus RIFF (.at3) file to float PCM. On the
- * console the decode runs on an SPU; here it runs FFmpeg's decoder
- * (third_party/at3_standalone) on the calling thread.
+ * console the decode runs on an SPU; here it runs on the calling thread,
+ * through third_party/at3_stub/at3_bridge.h (no decoder is in this tree, and
+ * the stub fails every open).
  *
  * Pointer parameters are guest EAs.
  */

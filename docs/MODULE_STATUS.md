@@ -73,8 +73,8 @@ Status of HLE (High-Level Emulation) implementations for PS3 system modules in p
 | cellJpgEnc | JPEG Encode | **Complete** | Handle management, encode returns NOT_SUPPORTED (needs stb_image_write) |
 | cellPngEnc | PNG Encode | **Complete** | Handle management, encode returns NOT_SUPPORTED (needs stb_image_write) |
 | cellSail | Media Player | **Complete** | Player lifecycle/state machine, open/start/stop/pause, immediate finish (no actual playback) |
-| cellAtrac | ATRAC3plus | Partial | All-data-on-memory decode of ATRAC3plus RIFF files with looping, through FFmpeg loaded at run time. No streaming, no plain ATRAC3. In this fork the decoder is built only with `-DPS3RECOMP_ATRAC_LGPL=ON`; by default a stub fails every open ([BUILDING.md](BUILDING.md)) |
-| cellAdecAtrac3p | ATRAC3+ Decode | Partial | Open/close/decode/reset, mono/stereo, 44.1/48kHz; outputs silence (2048 samples/frame). Real ATRAC3plus is in cellAtrac |
+| cellAtrac | ATRAC3plus | Partial | ATRAC3plus RIFF parsing, looping and sample bookkeeping for all-data-on-memory files. No streaming, no plain ATRAC3. This fork holds no decoder: a stub fails every open ([BUILDING.md](BUILDING.md)) |
+| cellAdecAtrac3p | ATRAC3+ Decode | Partial | Open/close/decode/reset, mono/stereo, 44.1/48kHz; outputs silence (2048 samples/frame) |
 | cellAdecCelp8 | CELP8 Decode | **Complete** | CELP8 voice codec — open/close/decode/reset, outputs silence (160 samples/frame @ 8kHz mono), multiple bitrate modes |
 | cellVdecDivx | DivX Decode | **Complete** | DivX video decoder — open/close/decode/reset, outputs black frames, Mobile/Home/HD profiles |
 

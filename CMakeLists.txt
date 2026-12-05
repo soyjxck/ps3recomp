@@ -144,19 +144,10 @@ list(APPEND HLE_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/rsx_shader_spirv
 # The vendors' temporal upscalers for the Direct3D 12 engine (FSR, XeSS, DLSS:
 # libs/video/rsx_upscalers.h); empty off Windows. See "Upscalers" below.
 list(APPEND HLE_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/rsx_upscalers_d3d12.cpp")
-# cellAtrac decodes with FFmpeg's ATRAC3plus decoder as extracted by PPSSPP
-# (LGPL-2.1, kept separate in third_party/at3_standalone -- see its README).
-# Off by default: the stub (third_party/at3_stub) fails every open, which keeps the library and any binary
-# linked from it free of LGPL code; a title that calls cellAtrac then sees an ATRAC error. A title that plays
-# ATRAC3plus turns it on (-DPS3RECOMP_ATRAC_LGPL=ON) and ships the LGPL-2.1 text and notice with its build.
-option(PS3RECOMP_ATRAC_LGPL "Link the LGPL-2.1 ATRAC3plus decoder (cellAtrac)" OFF)
-if(PS3RECOMP_ATRAC_LGPL)
-    file(GLOB AT3_SOURCES "third_party/at3_standalone/*.cpp")
-    set_source_files_properties(${AT3_SOURCES} PROPERTIES COMPILE_OPTIONS "-w")  # upstream code
-    list(APPEND HLE_SOURCES ${AT3_SOURCES})
-else()
-    list(APPEND HLE_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/third_party/at3_stub/at3_stub.c")
-endif()
+# This fork holds no ATRAC3plus decoder. cellAtrac parses the file and keeps its bookkeeping, and calls the
+# decoder through third_party/at3_stub/at3_bridge.h; the stub beside it fails every open, so a title that
+# calls cellAtrac sees an ATRAC error.
+list(APPEND HLE_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/third_party/at3_stub/at3_stub.c")
 
 # Runtime core (syscalls, PPU, SPU, memory)
 file(GLOB_RECURSE RUNTIME_SOURCES

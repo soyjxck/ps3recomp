@@ -34,7 +34,7 @@ jobs:
         build_type: [Debug, Release]
 
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       # SDL3 is not optional off Windows: cellPad and cellAudio select their
       # SDL backends unconditionally there, and CMakeLists.txt hard-fails
@@ -92,25 +92,12 @@ jobs:
             exit 1
           fi
 
-      # PS3RECOMP_ATRAC_LGPL=OFF links a stub instead of the LGPL-2.1 ATRAC3plus
-      # decoder: the library builds, and no decoder object is in the archive.
-      - name: Build without the LGPL ATRAC decoder
-        if: matrix.compiler == 'gcc' && matrix.build_type == 'Release'
-        run: |
-          CC=gcc CXX=g++ cmake -S . -B build-nolgpl -G Ninja -DCMAKE_BUILD_TYPE=Release -DPS3RECOMP_ATRAC_LGPL=OFF
-          cmake --build build-nolgpl --target ps3recomp_runtime
-          ar t build-nolgpl/libps3recomp_runtime.a | grep -q '^at3_stub.c.o$'
-          if ar t build-nolgpl/libps3recomp_runtime.a | grep -qE '^(atrac3|atrac3plus|at3_bridge)'; then
-            echo "an LGPL decoder object is in the library"
-            exit 1
-          fi
-
       # The Python suites are the project's real correctness net -- the
       # conformance one compiles and runs 1300+ lifted instruction cases with
       # the host compiler, so it is genuinely testing this platform's codegen
       # and not just re-checking the lifter's Python.
       - name: Set up Python
-        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.12'
 
