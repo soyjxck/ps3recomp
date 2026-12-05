@@ -1046,12 +1046,6 @@ First release here, 1 PR in **v0.20.0**.
 
 ## Third-party code
 
-- **ATRAC3 / ATRAC3plus decoders** (`third_party/at3_standalone`, used by
-  `cellAtrac`) — from [FFmpeg](https://ffmpeg.org/), as extracted to a
-  standalone library by the [PPSSPP](https://github.com/hrydgard/ppsspp) project
-  (`ext/at3_standalone`). LGPL-2.1-or-later, kept as a separable component; see
-  its `README.txt` and `COPYING.LGPLv2.1`.
-
 - **SMAA** (used by the Metal engine's `PS3_AA=smaa`) — Jorge Jimenez et al.'s
   [SMAA](https://github.com/iryoku/smaa), MIT. The AreaTex and SearchTex
   tables and the MSL generated from the reference shader.

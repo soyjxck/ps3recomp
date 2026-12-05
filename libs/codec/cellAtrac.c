@@ -5,6 +5,10 @@
  * title hands over the whole .at3 file (SetDataAndGetMemSize), creates a
  * decoder, and then pulls one frame of float PCM per cellAtracDecode.
  *
+ * The decoder itself is behind third_party/at3_stub/at3_bridge.h. This tree
+ * holds none: the stub there fails at3p_open, so CreateDecoder fails and the
+ * title sees an ATRAC error.
+ *
  * Sample positions. FFmpeg's decoder output is a linear stream of 2048-sample
  * frames. The file's first audible sample sits at index
  *     first = fact[1] + 0x170
@@ -22,7 +26,7 @@
 
 #include "cellAtrac.h"
 #include "../../runtime/ppu/ppu_memory.h"
-#include "../../third_party/at3_standalone/at3_bridge.h"
+#include "../../third_party/at3_stub/at3_bridge.h"
 #include <stdio.h>
 #include <string.h>
 

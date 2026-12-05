@@ -1,5 +1,5 @@
-/* C entry points to the (C++) ATRAC3plus decoder, for libs/codec/cellAtrac.c.
- * This bridge is ps3recomp's own (MIT); the decoder around it is LGPL-2.1. */
+/* The C entry points libs/codec/cellAtrac.c calls an ATRAC3plus decoder through. This tree holds no decoder:
+ * at3_stub.c answers them. ps3recomp's own (MIT). */
 #pragma once
 #include <stdint.h>
 #ifdef __cplusplus
