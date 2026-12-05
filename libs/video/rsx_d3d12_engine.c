@@ -2441,10 +2441,12 @@ static ID3D12InfoQueue* s_infoq;
 static int eng_debug_fresh(int id)
 {
     static struct { int id; unsigned n; } seen[64];
+    static unsigned lim;   /* D3D12_DBG_LIMIT=<n>: that many of each kind */
+    if (!lim) { const char* e = getenv("D3D12_DBG_LIMIT"); lim = e && atoi(e) > 0 ? (unsigned)atoi(e) : 3u; }
     for (int i = 0; i < 64; i++) {
         if (seen[i].n && seen[i].id != id) continue;
         seen[i].id = id;
-        if (seen[i].n >= 3) return 0;
+        if (seen[i].n >= lim) return 0;
         seen[i].n++;
         return 1;
     }
@@ -2473,13 +2475,34 @@ static int eng_init_device(u32 width, u32 height)
     if (getenv("D3D12_DBG")) {
         ID3D12Debug* dbg = NULL;
         if (SUCCEEDED(D3D12GetDebugInterface(&IID_ID3D12Debug, (void**)&dbg)) && dbg) {
-            CALL0(dbg, EnableDebugLayer); RELEASE(dbg);
+            CALL0(dbg, EnableDebugLayer);
             fprintf(stderr, "[rsx engine/d3d12] debug layer enabled\n");
+            /* D3D12_DBG=2: GPU-based validation as well (slow): what the
+             * shaders read and the state each resource is in when they do. */
+            if (atoi(getenv("D3D12_DBG")) >= 2) {
+                ID3D12Debug1* dbg1 = NULL;
+                if (SUCCEEDED(CALL(dbg, QueryInterface, &IID_ID3D12Debug1, (void**)&dbg1)) && dbg1) {
+                    CALL(dbg1, SetEnableGPUBasedValidation, TRUE); RELEASE(dbg1);
+                    fprintf(stderr, "[rsx engine/d3d12] GPU-based validation enabled\n");
+                }
+            }
+            RELEASE(dbg);
         }
     }
     IDXGIFactory4* factory = NULL;
     if (FAILED(CreateDXGIFactory1(&IID_IDXGIFactory4, (void**)&factory))) return -1;
-    {
+    /* RSX_D3D12_WARP=1: Microsoft's software adapter, for tests: it holds the
+     * renderer to the letter of the API where a vendor's driver forgives. */
+    { const char* e = getenv("RSX_D3D12_WARP");
+      if (e && e[0] == '1') {
+        IDXGIAdapter* warp = NULL;
+        if (SUCCEEDED(CALL(factory, EnumWarpAdapter, &IID_IDXGIAdapter, (void**)&warp)) && warp) {
+            if (SUCCEEDED(D3D12CreateDevice((IUnknown*)warp, D3D_FEATURE_LEVEL_11_0, &IID_ID3D12Device, (void**)&s_dev)))
+                fprintf(stderr, "[rsx engine/d3d12] adapter: WARP (RSX_D3D12_WARP)\n");
+            RELEASE(warp);
+        }
+      } }
+    if (!s_dev) {
         IDXGIFactory6* f6 = NULL;
         if (SUCCEEDED(CALL(factory, QueryInterface, &IID_IDXGIFactory6, (void**)&f6))) {
             DXGI_GPU_PREFERENCE pref = getenv("CELLMARK_IGPU") ? DXGI_GPU_PREFERENCE_MINIMUM_POWER
@@ -2489,8 +2512,13 @@ static int eng_init_device(u32 width, u32 height)
                 DXGI_ADAPTER_DESC1 desc; CALL(ad, GetDesc1, &desc);
                 if (!(desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) &&
                     SUCCEEDED(D3D12CreateDevice((IUnknown*)ad, D3D_FEATURE_LEVEL_11_0, &IID_ID3D12Device, (void**)&s_dev))) {
-                    fprintf(stderr, "[rsx engine/d3d12] adapter: %ls (%llu MB)\n", desc.Description,
-                            (unsigned long long)(desc.DedicatedVideoMemory >> 20));
+                    /* (the driver's version: what a report about one vendor's picture needs first) */
+                    LARGE_INTEGER drv; drv.QuadPart = 0;
+                    if (FAILED(CALL(ad, CheckInterfaceSupport, &IID_IDXGIDevice, &drv))) drv.QuadPart = 0;
+                    fprintf(stderr, "[rsx engine/d3d12] adapter: %ls (%llu MB), driver %u.%u.%u.%u\n", desc.Description,
+                            (unsigned long long)(desc.DedicatedVideoMemory >> 20),
+                            (unsigned)HIWORD(drv.HighPart), (unsigned)LOWORD(drv.HighPart),
+                            (unsigned)HIWORD(drv.LowPart), (unsigned)LOWORD(drv.LowPart));
                     RELEASE(ad); break;
                 }
                 RELEASE(ad);
