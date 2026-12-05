@@ -345,6 +345,10 @@ int main(int argc, char** argv)
             check("long VP HLSL", g_hlsl, "if (_pc == 514) {");
             check("long VP HLSL", g_hlsl, "if (_pc == 515) {");
             check("long VP HLSL", g_hlsl, "if (_pc == 518) {");
+            /* Forward branches only: one pass down the blocks, no loop. */
+            check("long VP HLSL", g_hlsl, "    int _pc = 0;\n    [flatten] if (_pc == 0) {");
+            check("long VP HLSL", g_hlsl, "[flatten] if (_pc == 514) {");
+            check_absent("long VP HLSL", g_hlsl, "[loop]");
             if (translate("long VP", RSX_SHADER_STAGE_VERTEX) == 0)
                 check("long VP MSL", g_msl, "vertex ");
         } else {
@@ -393,6 +397,9 @@ int main(int argc, char** argv)
             if (rsx_vp_decompile(vp, sizeof vp, g_hlsl, sizeof g_hlsl) > 0) {
                 check("bool VP HLSL", g_hlsl, cases[i].brb);
                 check("bool VP HLSL", g_hlsl, cases[i].clb);
+                /* A call and a return: the state machine in its loop. */
+                check("bool VP HLSL", g_hlsl, "[loop] for (int _it = 0;");
+                check_absent("bool VP HLSL", g_hlsl, "[flatten]");
                 check_absent("bool VP HLSL", g_hlsl, "not modelled");
                 if (translate("bool VP", RSX_SHADER_STAGE_VERTEX) == 0)
                     check("bool VP MSL", g_msl, "vertex ");
