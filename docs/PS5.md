@@ -34,7 +34,11 @@ publishes a PS5 build.
 supplies, and the only way the shared code reaches it. A console differs from
 the desktop hosts in kind:
 
-- **Memory.** An anonymous mapping comes out of a small budget (448 MiB), and
+- **Memory.** An anonymous mapping comes out of a small budget (448 MiB
+  unless the title's `param.json` asks for more, up to 1 GiB:
+  `tools/ps5/link-title.sh --flexible-mb`; on the console the program's own
+  image is charged to it, so a title with hundreds of MiB of code needs the
+  larger figure), and
   the large pool (12 GiB of "direct memory") is physical memory a program maps
   itself. So guest memory is reserved as address space and committed 64 KiB at
   a time on first touch, as on Windows: `runtime/platform/console_vm.c` is the
@@ -84,6 +88,9 @@ the desktop hosts in kind:
 - **Thread-locals** are emulated by the console's compiler: an access is a
   call, and each variable is an allocation of its own on each thread, so
   nothing may assume a distance between two (`ps3_indirect_call` did).
+  Lifted code looks at a pending tail call after every call it makes, so on
+  a console that lives in the guest context instead
+  (`PS3RECOMP_CTX_TRAMPOLINE`, which a console build defines).
 - **The C library** is short of names a desktop's has, and a missing one is
   not a link error: a stub library defines it, no module a title loads
   exports it, and the call jumps to address 0. `tools/ps5/link-title.sh`
@@ -183,6 +190,18 @@ folder and in the kernel log.
 On Linux the same test runs under `PS3RECOMP_CONSOLE=hosttest`
 (`cmake --build <dir> --target console_selftest`, with `SELFTEST_NO_PAD=1`).
 
+## A profiler on the console
+
+A console has no profiler a title can be run under, so the title samples
+itself (`runtime/platform/console_prof.h`). It is off unless the data folder
+holds a file `prof.txt` when the first frame is shown; its lines are `ms=2`
+(sample every so many milliseconds), `window=20` (write `prof_01.txt`,
+`prof_02.txt`... every so many seconds) and `ab=0` (N: every N seconds the
+two busiest threads get a core each, or not, in turn, with both frame times
+in the windows). `tools/console_prof.py
+<the title's ELF> <prof_01.txt>...` names what is in the windows: the frame
+times, then the busiest threads with their hottest functions.
+
 ## The memory code against a stand-in kernel
 
 `hosttest` has Linux's memory under it, which arrives zeroed and cannot show
@@ -208,4 +227,9 @@ links nothing of it.
   with four threads racing, protection and decommit, 64 threads with capped
   stacks, the display path on a headless surface, the C library names above.
 - The PlayStation 5 host's memory code passes `tools/ps5/test_vm.sh` (above).
-- Nothing has been run on a console yet.
+- On a console (firmware 13.60, 2026-12-03) both self-test titles pass every
+  test, the one with 300 MiB of code among them, and a game on this runtime,
+  Drakengard 3, runs at about 60 frames a second at 1080p (that port's
+  `docs/CONSOLES.md`). Those runs were from folders under `/data/homebrew`:
+  no image has been mounted on a console, and `/download0` has not been
+  seen there.
