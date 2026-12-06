@@ -13,7 +13,9 @@
  *   - a thread's stack is capped as a console's is (PS3_CONSOLE_STACK_MB,
  *     default 32), so code that only survives on a desktop's lazily backed
  *     256 MB stacks shows here;
- *   - no pad; the sound is a clock that takes samples at 48 kHz.
+ *   - no pad, unless a test presses one through a file
+ *     (PS3_CONSOLE_PAD_FILE); the sound is a clock that takes samples at
+ *     48 kHz.
  *
  * The display is in hosttest_display.c.
  */
@@ -387,12 +389,54 @@ int ps3_console_vm_query(void* address, void** start, void** end, int* prot)
 
 /* ---- the pad and the sound ------------------------------------------------------ */
 
+/* No pad, unless a test brings one: PS3_CONSOLE_PAD_FILE=<path>. Port 0 is
+ * then a pad at rest, and a line in that file presses its buttons:
+ *
+ *   echo 0x4000 > pad.txt       # Cross (the PS3_CONSOLE_PAD_* bits) for 4 reads
+ *   echo 0x0040 12 > pad.txt    # Down for 12 reads
+ *
+ * The file is emptied when its line is taken, which tells whoever wrote it
+ * that the press went in; the buttons are let go for two reads before the
+ * next line is looked for, so what reads the pad sees every press end. This
+ * is the pad a title's own pages read (a launcher on the console's display);
+ * cellPad's PAD_FILE presses the guest's pad without going through here. */
 int ps3_console_pad_read(int port, ps3_console_pad* pad)
 {
-    (void)port;
+    static int s_on = -1, s_held, s_rest;
+    static char s_path[512];
+    static unsigned s_mask;
     memset(pad, 0, sizeof *pad);
     pad->lx = pad->ly = pad->rx = pad->ry = 128;
-    return 0;
+    if (s_on < 0) {
+        const char* e = getenv("PS3_CONSOLE_PAD_FILE");
+        s_on = e && *e && strlen(e) < sizeof s_path;
+        if (s_on) strcpy(s_path, e);
+    }
+    if (!s_on || port != 0) return 0;
+    if (s_held > 0) {
+        if (--s_held == 0) s_rest = 2;
+    } else if (s_rest > 0) {
+        s_rest--;
+        s_mask = 0;
+    } else {
+        s_mask = 0;
+        FILE* f = fopen(s_path, "r");
+        if (f) {
+            unsigned mask = 0;
+            int reads = 4;
+            const int n = fscanf(f, "%i %d", (int*)&mask, &reads);
+            fclose(f);
+            if (n >= 1 && mask) {
+                s_mask = mask & 0xFFFFu;
+                s_held = reads > 0 ? reads : 4;
+                f = fopen(s_path, "w");   /* taken */
+                if (f) fclose(f);
+            }
+        }
+    }
+    pad->connected = 1;
+    pad->buttons = (uint16_t)s_mask;
+    return 1;
 }
 
 void ps3_console_pad_rumble(int port, int small_on, uint8_t large) { (void)port; (void)small_on; (void)large; }

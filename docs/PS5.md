@@ -109,7 +109,12 @@ the desktop hosts in kind:
 (`runtime/platform/hosttest`: memory with a console's granularity, capped
 stacks placed by the host, a headless Vulkan surface), which is where they
 can be debugged. `PS3_CONSOLE_STACK_REPORT=<seconds>` says there how much of
-its stack each thread has used.
+its stack each thread has used. It has no pad of its own;
+`PS3_CONSOLE_PAD_FILE=<path>` gives port 0 one that a test presses by
+writing a line to that file, a mask of the `PS3_CONSOLE_PAD_*` bits and
+optionally for how many reads (`echo 0x4000 > pad.txt` is Cross). The file
+is emptied when the line is taken. That is the pad a title's own pages read
+through `ps3_console_pad_read`; the guest's pad has cellPad's `PAD_FILE`.
 
 ## Building
 
