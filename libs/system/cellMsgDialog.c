@@ -2,10 +2,12 @@
  * ps3recomp - cellMsgDialog HLE implementation
  *
  * Prints dialog messages to stdout and queues callbacks for sysutil polling.
- * No actual UI is rendered.
+ * No actual UI is rendered here; a port that draws the dialogs is told about
+ * them through msgdialog_host.h.
  */
 
 #include "cellMsgDialog.h"
+#include "msgdialog_host.h"
 #include "cellSysutil.h"
 #include "ps3emu/guest_call.h"
 #include <stdio.h>
@@ -85,6 +87,45 @@ typedef struct {
 } ProgressBarState;
 
 static ProgressBarState s_progress[MAX_PROGRESS_BARS];
+
+/* ---------------------------------------------------------------------------
+ * The port's listener (msgdialog_host.h)
+ * -----------------------------------------------------------------------*/
+
+static msgdialog_host_listener s_host_fn   = NULL;
+static void*                   s_host_user = NULL;
+/* The host was told of a dialog and not yet that it is gone. Kept apart from
+ * s_dialog_open, which an answer given at once clears while the dialog would
+ * still be on the console's screen. */
+static int                     s_host_up   = 0;
+
+void msgdialog_host_set_listener(msgdialog_host_listener fn, void* user)
+{
+    s_host_user = user;
+    s_host_fn   = fn;
+}
+
+static void host_tell(int event, const char* text, int32_t answered,
+                      u32 bar, u32 percent, int by_title)
+{
+    if (event == MSGDIALOG_HOST_CLOSE) {
+        if (!s_host_up) return;
+        s_host_up = 0;
+    } else if (event == MSGDIALOG_HOST_OPEN) {
+        s_host_up = 1;
+    }
+    if (!s_host_fn) return;
+    MsgDialogHostEvent e;
+    memset(&e, 0, sizeof e);
+    e.event    = event;
+    e.type     = s_type;
+    e.text     = text;
+    e.answered = answered;
+    e.bar      = bar;
+    e.percent  = percent;
+    e.by_title = by_title;
+    s_host_fn(&e, s_host_user);
+}
 
 /* ---------------------------------------------------------------------------
  * API implementations
@@ -232,6 +273,9 @@ s32 cellMsgDialogOpen2(CellMsgDialogType type, const char* msgString,
             printf("[cellMsgDialog] Auto-responding: NONE (no buttons)\n");
         }
 
+        /* The port's drawing of it, if any: told before the answer is queued. */
+        host_tell(MSGDIALOG_HOST_OPEN, msgString ? guest_str(msgString) : "", result, 0, 0, 0);
+
         /* Close and queue the callback; never enter guest code here. */
         s_dialog_open = 0;
         if (s_callback) {
@@ -244,6 +288,8 @@ s32 cellMsgDialogOpen2(CellMsgDialogType type, const char* msgString,
                has_progress ? "Progress bar" : "No-button");
         s_nobutton_deadline = (!has_progress && nobutton_grace_ms())
             ? GetTickCount64() + nobutton_grace_ms() : 0;
+        host_tell(MSGDIALOG_HOST_OPEN, msgString ? guest_str(msgString) : "",
+                  CELL_MSGDIALOG_BUTTON_INVALID, 0, 0, 0);
     }
 
     return CELL_OK;
@@ -264,6 +310,9 @@ s32 cellMsgDialogOpen(CellMsgDialogType type, const char* msgString,
 s32 cellMsgDialogClose(float delayMs)
 {
     printf("[cellMsgDialog] Close(delay=%.1f ms)\n", delayMs);
+
+    /* a dialog answered at once is gone for the HLE, not from the port's screen */
+    host_tell(MSGDIALOG_HOST_CLOSE, NULL, 0, 0, 0, 1);
 
     if (!s_dialog_open) {
         return CELL_MSGDIALOG_ERROR_DIALOG_NOT_OPENED;
@@ -288,6 +337,7 @@ s32 cellMsgDialogAbort(void)
     /* Abort removes a dialog without reporting a button press. It also
      * succeeds when no dialog is open (RPCS3 documents this as HW-tested).
      * A queued ESCAPE here can cancel the title's next dialog or operation. */
+    host_tell(MSGDIALOG_HOST_CLOSE, NULL, 0, 0, 0, 1);
     s_dialog_open = 0;
     s_nobutton_deadline = 0;
     s_callback = NULL;
@@ -309,6 +359,8 @@ s32 cellMsgDialogProgressBarSetMsg(u32 progressBarIndex, const char* msgString)
                 sizeof(s_progress[progressBarIndex].message) - 1);
         s_progress[progressBarIndex].message[sizeof(s_progress[progressBarIndex].message) - 1] = '\0';
         printf("[cellMsgDialog] ProgressBar[%u] msg='%s'\n", progressBarIndex, guest_str(msgString));
+        host_tell(MSGDIALOG_HOST_PROGRESS, s_progress[progressBarIndex].message, 0, progressBarIndex,
+                  s_progress[progressBarIndex].value, 0);
     }
 
     return CELL_OK;
@@ -324,6 +376,7 @@ s32 cellMsgDialogProgressBarReset(u32 progressBarIndex)
 
     s_progress[progressBarIndex].value = 0;
     printf("[cellMsgDialog] ProgressBar[%u] reset to 0%%\n", progressBarIndex);
+    host_tell(MSGDIALOG_HOST_PROGRESS, NULL, 0, progressBarIndex, 0, 0);
 
     return CELL_OK;
 }
@@ -342,6 +395,8 @@ s32 cellMsgDialogProgressBarInc(u32 progressBarIndex, u32 delta)
 
     printf("[cellMsgDialog] ProgressBar[%u] = %u%%\n",
            progressBarIndex, s_progress[progressBarIndex].value);
+    host_tell(MSGDIALOG_HOST_PROGRESS, NULL, 0, progressBarIndex,
+              s_progress[progressBarIndex].value, 0);
 
     return CELL_OK;
 }
@@ -358,6 +413,7 @@ void cellMsgDialog_tick(void)
     s_dialog_open = 0;
     printf("[cellMsgDialog] no-button dialog auto-dismissed after %u ms\n",
            nobutton_grace_ms());
+    host_tell(MSGDIALOG_HOST_CLOSE, NULL, 0, 0, 0, 0);
     if (s_callback) {
         CellMsgDialogCallback cb = s_callback;
         s_callback = NULL;
