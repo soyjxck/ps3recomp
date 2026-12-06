@@ -39,6 +39,7 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <tlhelp32.h>
 #include <d3d12.h>
 #include <d3d12sdklayers.h>
 #include <dxgi1_4.h>
@@ -204,6 +205,8 @@ float rsx_render_fraction(void);                 /* rsx_draw_engine.c */
  * in exclusive full screen, nor headless. */
 int rsx_framegen_mode(void);                     /* rsx_draw_engine.c */
 static int s_fg_want, s_fg_on;
+static int eng_reshade_on(void);                 /* RSX_RESHADE: see "ReShade" below */
+int g_rsx_reshade_depth = 1;                     /* its depth passes, while it is on; a host's A/B may switch them */
 extern volatile int g_rsx_display_reload;   /* rsx_draw_engine.c */
 static u32 s_win_w, s_win_h;                 /* the window and swap chain */
 typedef enum { DISP_WINDOWED = 0, DISP_BORDERLESS, DISP_FULLSCREEN } EngDisplayMode;
@@ -234,6 +237,13 @@ static void eng_read_scale(void)
     s_out_scale = s_scale;
     s_up_mode = rsx_upscale_mode();
     s_fg_want = rsx_framegen_mode() == 1;
+    /* ReShade cannot see into the frame generation library's swap chain: it
+     * is DXGI's own while ReShade is there. */
+    if (s_fg_want && eng_reshade_on()) {
+        static int said;
+        if (!said++) fprintf(stderr, "[RSX d3d12] ReShade: frame generation off (RSX_FRAMEGEN asks for it; ReShade needs the game's own swap chain)\n");
+        s_fg_want = 0;
+    }
     if (s_fg_want && s_up_mode < RSX_UPSCALE_TAA) s_up_mode = RSX_UPSCALE_FSR3;   /* its inputs are a temporal upscaler's */
     const float frac = rsx_render_fraction();
     s_split = 0;
@@ -4784,6 +4794,7 @@ static void eng_fsr1_constants(u32 iwu, u32 ihu, u32 uw, u32 uh, float ec[16], f
  * this frame. */
 static u32 s_scene_depth;
 static u32 s_zdraws, s_zkept;
+static u32 s_zpipe;                       /* the pipeline of the last draw noted */
 static u32 s_up_z_obj;
 static void eng_scene_depth_keep(void);   /* below */
 static u32 s_present_no;                  /* presents so far */
@@ -4808,6 +4819,7 @@ static void eng_scene_depth_note(const EngRecord* r, u32 depth)
     if (depth != s_scene_depth) s_zdraws = 0;
     s_scene_depth = depth;
     s_zdraws++;
+    s_zpipe = r->pipeline;
 }
 
 /* Whether a display buffer's first draw of the frame with every channel
@@ -4937,26 +4949,350 @@ static u32 eng_temporal_target(u32* slot, DXGI_FORMAT fmt, u32 w, u32 h)
 }
 
 /* The scene's depth into its copy, if more draws went into it than into the
-     * copy kept so far this frame (see s_scene_depth). */
+ * copy kept so far this frame (see s_scene_depth): for a temporal upscaler,
+ * and for ReShade (eng_reshade_depth). */
 static void eng_scene_depth_keep(void)
 {
-    if (s_up_mode < RSX_UPSCALE_TAA || !s_split || !s_depth_pso || s_zdraws <= s_zkept) return;
+    if (((s_up_mode < RSX_UPSCALE_TAA || !s_split) && !(eng_reshade_on() && g_rsx_reshade_depth)) || !s_depth_pso || s_zdraws <= s_zkept) return;
     EngObj* z = eng_owner(s_scene_depth);
     const u32 rw = sc_dim(s_width), rh = sc_dim(s_height);
     if (!z || !z->has_dsv || z->w < rw || z->h < rh) return;
     const u32 zc = eng_temporal_target(&s_up_z_obj, DXGI_FORMAT_R32_FLOAT, rw, rh);
     EngObj* zo = eng_obj(zc);
-    if (!zo) return;
-    obj_transition(s_scene_depth, ENG_SHADER_READ);
+    z = eng_owner(s_scene_depth);
+    if (!zo || !z) return;
+    /* MSAA (no upscaler is on with it): the passes drew into the twin, whose
+     * first sample is taken. */
+    const int twin = z->ms && z->ms_znewer && !z->ms_stale && s_depth_ms_pso;
+    if (twin) res_transition(z->ms, &z->ms_state, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+    else {
+        if (z->zc_flags) eng_ms_clear_due((u32)(z - s_obj) + 1);
+        obj_transition(s_scene_depth, ENG_SHADER_READ);
+    }
     res_transition(zo->res, &zo->state, D3D12_RESOURCE_STATE_RENDER_TARGET);
     bar_flush();
-    eng_fullscreen_pass(s_depth_pso, obj_rtv(zc), rw, rh, obj_srv(s_scene_depth));
+    if (twin) eng_fullscreen_pass(s_depth_ms_pso, obj_rtv(zc), rw, rh, obj_srv_ms((u32)(z - s_obj) + 1));
+    else eng_fullscreen_pass(s_depth_pso, obj_rtv(zc), rw, rh, obj_srv(s_scene_depth));
     { static u32 n;
       const EngObj* zl = eng_owner(s_scene_depth);
       if (zl && eng_depth_note_log() && n++ < 200)
           fprintf(stderr, "[depth-keep] present %u: depth %u (%ux%u guest %ux%u) kept with %u draws (the copy before had %u)\n",
                   s_present_no, s_scene_depth, zl->w, zl->h, zl->gw, zl->gh, s_zdraws, s_zkept); }
     s_zkept = s_zdraws;
+}
+
+/* ---- ReShade (RSX_RESHADE) -----------------------------------------------------
+ *
+ * ReShade puts its effects over the picture at the swap chain's Present; the
+ * ones that use depth read the depth target it picked from those bound to
+ * the frame's draws (its Generic Depth add-on: of those about the back
+ * buffer's size and shape, the one the most vertices were drawn against).
+ * Here that went wrong in three ways:
+ *   - at Present the scene's depth is gone: Unreal Engine 3 clears it
+ *     between its world and its foreground groups (s_scene_depth);
+ *   - it is not the window's size: the scene is the title's 1280x720 times
+ *     RSX_SCALE, the back buffer the window's, the picture placed in it by
+ *     rsx_present_layout with bars when the shapes differ;
+ *   - with a frame cap the present is made on a thread of its own
+ *     (eng_present_thread) while the walker goes on submitting the next
+ *     frame to the same queue, so ReShade read part of the next frame.
+ * And frame generation presents through the library's own swap chain.
+ *
+ * RSX_RESHADE = auto (unset), 1 or 0. auto: on when a module in the process
+ * exports ReShadeRegisterAddon, as ReShade does whichever name it is loaded
+ * by (dxgi.dll beside the game). While on:
+ *   - a submit waits for the present handed to the thread before it
+ *     (eng_present_order), so Present comes between two frames' work;
+ *   - frame generation is off (eng_read_scale), the encoder thread too (the
+ *     depth is kept while the records are encoded);
+ *   - the scene's depth is kept before the title clears it, as for the
+ *     temporal upscalers (eng_scene_depth_keep), and just before Present it
+ *     is drawn into a depth target of its own (eng_reshade_depth): D32_FLOAT,
+ *     the back buffer's size, the depth placed where the picture is and the
+ *     bars far. Its direction is ReShade's default, reversed: 1 near, 0 far
+ *     (RSX_RESHADE_DEPTH_REVERSED=0: the title's own, 0 near, 1 far). A
+ *     frame without the scene (a menu, a movie) is far everywhere.
+ *     The depth is a strip of four vertices (ReShade passes over a target
+ *     with three or fewer, a full-screen triangle, and takes six in one
+ *     instance for a full-screen pass that clears), and two more draws of
+ *     instanced points follow it, so that the target's count -- vertices
+ *     times instances -- is above all the vertices the frame drew
+ *     (s_rs_verts): the title's own depth target, drawn into hundreds of
+ *     times, would otherwise be ReShade's pick whenever it is about the
+ *     window's size and shape, and hold only the foreground at Present.
+ *     Three draws, because ReShade weighs a target with fewer than three by
+ *     its draw count instead of its vertices. The points (from vertex 4 on)
+ *     are dropped before the pixels: the cost is a trivial vertex shader
+ *     per vertex the title drew. RSX_RESHADE_DEPTH_WEIGHT=0 draws the strip
+ *     alone, for a player who picks the target in ReShade instead.
+ * Off, none of this runs: the places it starts test one cached flag.
+ *
+ *   RSX_RESHADE_DUMP=<prefix>  while <prefix>.req exists, the next present
+ *                              writes the depth target (<prefix>.depth.pfm,
+ *                              32-bit float) and the back buffer as ReShade
+ *                              gets it (<prefix>.window.ppm), then removes it
+ *   RSX_PRESENT_ORDER_LOG=1    every 600 presents: the submits that waited
+ *                              for a present, and those that went to the
+ *                              queue before it (ReShade off) */
+static int s_reshade = -1;   /* -1 not yet decided */
+static char s_reshade_dll[MAX_PATH];
+static int s_rs_reversed = 1;
+static u64 s_rs_verts;       /* vertices the frame drew so far (ReShade on) */
+
+/* The module that exports ReShade's add-on entry, if one is loaded. */
+static int eng_reshade_find(char* name, size_t n)
+{
+    HANDLE snap = INVALID_HANDLE_VALUE;
+    for (int tries = 0; tries < 3 && snap == INVALID_HANDLE_VALUE; tries++)   /* ERROR_BAD_LENGTH: a module was loading */
+        snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, GetCurrentProcessId());
+    if (snap == INVALID_HANDLE_VALUE) return 0;
+    MODULEENTRY32W me;
+    me.dwSize = sizeof me;
+    int hit = 0;
+    for (BOOL ok = Module32FirstW(snap, &me); ok && !hit; ok = Module32NextW(snap, &me))
+        if (GetProcAddress(me.hModule, "ReShadeRegisterAddon")) {
+            WideCharToMultiByte(CP_UTF8, 0, me.szModule, -1, name, (int)n, NULL, NULL);
+            hit = 1;
+        }
+    CloseHandle(snap);
+    return hit;
+}
+
+static int eng_reshade_on(void)
+{
+    if (s_reshade >= 0) return s_reshade;
+    const char* e = getenv("RSX_RESHADE");
+    int want = -1;   /* auto */
+    if (e && *e && _stricmp(e, "auto")) {
+        if (!strcmp(e, "0") || !strcmp(e, "1")) want = e[0] == '1';
+        else fprintf(stderr, "[RSX d3d12] RSX_RESHADE=%s ignored (auto, 0 or 1)\n", e);
+    }
+    const int found = eng_reshade_find(s_reshade_dll, sizeof s_reshade_dll);
+    s_reshade = want >= 0 ? want : found;
+    const char* r = getenv("RSX_RESHADE_DEPTH_REVERSED");
+    s_rs_reversed = !(r && r[0] == '0');
+    if (s_reshade)
+        fprintf(stderr, "[RSX d3d12] ReShade mode on (%s%s%s): frames presented in order, no frame generation, the scene's depth "
+                        "in a depth target the window's size for ReShade's effects (%s)\n",
+                want > 0 ? "RSX_RESHADE=1" : "RSX_RESHADE=auto", found ? ", ReShade loaded as " : ", ReShade not loaded",
+                found ? s_reshade_dll : "",
+                s_rs_reversed ? "reversed: 1 near, 0 far, ReShade's default" : "0 near, 1 far: RESHADE_DEPTH_INPUT_IS_REVERSED=0");
+    else if (found)
+        fprintf(stderr, "[RSX d3d12] ReShade is loaded (%s) but RSX_RESHADE=0: its depth effects will not see the scene\n", s_reshade_dll);
+    return s_reshade;
+}
+
+static const char kReshadeDepthHLSL[] =
+    /* A strip of four vertices over the target; from vertex 4 on, and in an
+     * instance after the first, one point, drawn as nothing (see the weight
+     * above). */
+    "float4 vs_main(uint vid : SV_VertexID, uint iid : SV_InstanceID) : SV_Position {\n"
+    "    if (iid != 0u || vid >= 4u) return float4(0.0, 0.0, 0.0, 1.0);\n"
+    "    float2 p = float2(float(vid & 1u), float(vid >> 1));\n"
+    "    return float4(p.x * 2.0 - 1.0, 1.0 - p.y * 2.0, 0.0, 1.0);\n"
+    "}\n"
+    /* rect: the picture's pixels in the target (x0, y0, x1, y1); vp: where
+     * the whole frame lies (x, y, w, h); src: the kept depth's size, whether
+     * there is one this frame, and the direction. */
+    "cbuffer ReshadeConstants : register(b0) { float4 rect; float4 vp; float4 src; };\n"
+    "Texture2D<float> zsrc : register(t0);\n"
+    "float ps_main(float4 pos : SV_Position) : SV_Depth {\n"
+    "    float2 p = pos.xy;\n"
+    "    float z = 1.0;\n"
+    "    if (src.z > 0.5 && p.x >= rect.x && p.y >= rect.y && p.x < rect.z && p.y < rect.w) {\n"
+    "        int2 t = clamp(int2((p - vp.xy) / vp.zw * src.xy), int2(0, 0), int2(src.xy) - 1);\n"
+    "        z = saturate(zsrc.Load(int3(t, 0)));\n"
+    "    }\n"
+    "    return src.w > 0.5 ? 1.0 - z : z;\n"
+    "}\n";
+static ID3D12PipelineState* s_rs_pso;
+static int s_rs_pso_tried;
+static u32 s_rs_z_obj;   /* the depth target ReShade is shown */
+
+static ID3D12PipelineState* eng_reshade_pso(void)
+{
+    if (s_rs_pso || s_rs_pso_tried) return s_rs_pso;
+    s_rs_pso_tried = 1;
+    ID3DBlob* vs = eng_compile(kReshadeDepthHLSL, sizeof kReshadeDepthHLSL - 1, "vs_main", "vs_5_0", "reshade depth vs");
+    ID3DBlob* ps = eng_compile(kReshadeDepthHLSL, sizeof kReshadeDepthHLSL - 1, "ps_main", "ps_5_0", "reshade depth ps");
+    if (vs && ps) {
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC pd = {0};
+        pd.pRootSignature = s_helper_rootsig;
+        pd.VS.pShaderBytecode = CALL0(vs, GetBufferPointer); pd.VS.BytecodeLength = CALL0(vs, GetBufferSize);
+        pd.PS.pShaderBytecode = CALL0(ps, GetBufferPointer); pd.PS.BytecodeLength = CALL0(ps, GetBufferSize);
+        pd.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+        pd.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+        pd.SampleMask = UINT_MAX;
+        pd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+        pd.NumRenderTargets = 0;
+        pd.DSVFormat = DXGI_FORMAT_D32_FLOAT;
+        pd.DepthStencilState.DepthEnable = TRUE;
+        pd.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
+        pd.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+        pd.SampleDesc.Count = 1;
+        if (FAILED(CALL(s_dev, CreateGraphicsPipelineState, &pd, &IID_ID3D12PipelineState, (void**)&s_rs_pso))) s_rs_pso = NULL;
+    }
+    if (!s_rs_pso) fprintf(stderr, "[RSX d3d12] ReShade: the depth pass could not be made; ReShade gets no depth from us\n");
+    RELEASE(vs); RELEASE(ps);
+    return s_rs_pso;
+}
+
+/* The target, made (again) at w x h: R32_TYPELESS, so ReShade can read it as
+ * R32_FLOAT, written as D32_FLOAT. */
+static u32 eng_reshade_target(u32 w, u32 h)
+{
+    EngObj* o = eng_obj(s_rs_z_obj);
+    if (o && o->w == w && o->h == h) return s_rs_z_obj;
+    if (o) eng_obj_release(NULL, s_rs_z_obj);
+    s_rs_z_obj = 0;
+    D3D12_CLEAR_VALUE cv = {0}; cv.Format = DXGI_FORMAT_D32_FLOAT; cv.DepthStencil.Depth = s_rs_reversed ? 0.0f : 1.0f;
+    ID3D12Resource* t = make_texture(DXGI_FORMAT_R32_TYPELESS, w, h, 1, 1, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+                                     D3D12_RESOURCE_STATE_DEPTH_WRITE, &cv);
+    const u32 handle = eng_obj_add(t, OBJ_DEPTH, DXGI_FORMAT_D32_FLOAT, w, h, 1, 1, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+    if (!handle) return 0;
+    s_obj[handle - 1].gw = s_obj[handle - 1].gh = 0;   /* host-only: eng_rescale leaves it be */
+    D3D12_DEPTH_STENCIL_VIEW_DESC dd = {0};
+    dd.Format = DXGI_FORMAT_D32_FLOAT; dd.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2D;
+    CALL(s_dev, CreateDepthStencilView, t, &dd, obj_dsv(handle));
+    s_obj[handle - 1].has_dsv = 1;
+    eng_write_srv(handle, t, DXGI_FORMAT_R32_FLOAT, 1, 1, D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING);
+    s_rs_z_obj = handle;
+    fprintf(stderr, "[RSX d3d12] ReShade: depth target %ux%u (D32_FLOAT), the scene's depth %ux%u\n", w, h, sc_dim(s_width), sc_dim(s_height));
+    return handle;
+}
+
+/* Just before Present: the scene's depth into the target, placed as the
+ * picture is in the back buffer (rsx_present_layout's vp and rect). */
+static void eng_reshade_depth(const float* vp, const int* rect)
+{
+    if (!eng_reshade_pso()) return;
+    eng_scene_depth_keep();   /* the depth as it stands, if more went into it than into the copy */
+    const u32 zt = eng_reshade_target(s_win_w, s_win_h);
+    if (!zt) return;
+    EngObj* zk = s_zkept ? eng_obj(s_up_z_obj) : NULL;
+    if (zk && !zk->res) zk = NULL;
+    const float k[12] = { (float)rect[0], (float)rect[1], (float)(rect[0] + rect[2]), (float)(rect[1] + rect[3]),
+                          vp[0], vp[1], vp[2] > 0.0f ? vp[2] : 1.0f, vp[3] > 0.0f ? vp[3] : 1.0f,
+                          zk ? (float)zk->w : 1.0f, zk ? (float)zk->h : 1.0f, zk ? 1.0f : 0.0f, s_rs_reversed ? 1.0f : 0.0f };
+    if (zk) res_transition(zk->res, &zk->state, ENG_SHADER_READ);
+    obj_transition(zt, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+    bar_flush();
+    eng_helper_constants(k, 12);
+    const D3D12_CPU_DESCRIPTOR_HANDLE dsv = obj_dsv(zt);
+    CALL(s_list, OMSetRenderTargets, 0, NULL, FALSE, &dsv);
+    const D3D12_VIEWPORT v = { 0.0f, 0.0f, (float)s_win_w, (float)s_win_h, 0.0f, 1.0f };
+    const D3D12_RECT sc = { 0, 0, (LONG)s_win_w, (LONG)s_win_h };
+    CALL(s_list, RSSetViewports, 1, &v);
+    CALL(s_list, RSSetScissorRects, 1, &sc);
+    CALL(s_list, SetPipelineState, s_rs_pso);
+    CALL(s_list, IASetPrimitiveTopology, D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+    s_cur_topo = D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP;
+    D3D12_CPU_DESCRIPTOR_HANDLE tex[ENG_HELPER_SRVS];
+    tex[0] = zk ? obj_srv(s_up_z_obj) : obj_srv(0);
+    for (u32 u = 1; u < ENG_HELPER_SRVS; u++) tex[u] = obj_srv(0);
+    CALL(s_list, SetGraphicsRootDescriptorTable, 0, eng_srv_table(tex, ENG_HELPER_SRVS));
+    static int weight = -1;
+    if (weight < 0) { const char* e = getenv("RSX_RESHADE_DEPTH_WEIGHT"); weight = !(e && e[0] == '0'); }
+    CALL(s_list, DrawInstanced, 4, 1, 0, 0);
+    /* the points: two draws of `half` instances (the margin: the title's own
+     * three-vertex passes against a depth target) */
+    const u64 half = weight ? 1u + (s_rs_verts + 4096u) / 8u : 0u;
+    const UINT hn = half < 0x1FFFFFFFu ? (UINT)half : 0x1FFFFFFFu;
+    if (hn) { CALL(s_list, DrawInstanced, 4, hn, 4, 0); CALL(s_list, DrawInstanced, 4, hn, 4, 0); }
+    const u64 inst = 1u + 2u * (u64)hn;
+    { static u32 n;   /* RSX_DEPTH_NOTE_LOG: the frame's count */
+      if (eng_depth_note_log() && n++ < 200)
+          fprintf(stderr, "[reshade-depth] present %u: the frame drew %llu vertices; the depth draw has %llu, the copy %u draws\n",
+                  s_present_no, (unsigned long long)s_rs_verts, (unsigned long long)inst * 4u, s_zkept); }
+    s_cur_pso = NULL; s_cur_targets_valid = 0;
+}
+
+/* RSX_RESHADE_DUMP: the depth target and the back buffer copied out in the
+ * present's own list (eng_reshade_dump_copy), written once it has run. */
+static ID3D12Resource* s_rs_rb[2];
+static u32 s_rs_rb_w, s_rs_rb_h, s_rs_rb_pitch[2];
+static int s_rs_dump_due;
+static const char* eng_reshade_dump_prefix(void)
+{
+    static const char* pre = (const char*)1;
+    if (pre == (const char*)1) { pre = getenv("RSX_RESHADE_DUMP"); if (pre && !*pre) pre = NULL; }
+    return pre;
+}
+static void eng_reshade_dump_copy(ID3D12Resource* back, D3D12_RESOURCE_STATES* back_state, DXGI_FORMAT back_fmt)
+{
+    const char* pre = eng_reshade_dump_prefix();
+    if (!pre || s_rs_dump_due) return;
+    char req[1024];
+    snprintf(req, sizeof req, "%s.req", pre);
+    if (_access(req, 0) != 0) return;
+    EngObj* z = eng_obj(s_rs_z_obj);
+    if (!z || !z->res) return;
+    const u32 w = z->w, h = z->h;
+    const DXGI_FORMAT fmt[2] = { DXGI_FORMAT_R32_TYPELESS, back_fmt };
+    for (int i = 0; i < 2; i++) {
+        s_rs_rb_pitch[i] = (w * (i && back_fmt == DXGI_FORMAT_R16G16B16A16_FLOAT ? 8u : 4u) + 255u) & ~255u;
+        RELEASE(s_rs_rb[i]);
+        s_rs_rb[i] = make_buffer(D3D12_HEAP_TYPE_READBACK, (u64)s_rs_rb_pitch[i] * h, D3D12_RESOURCE_STATE_COPY_DEST);
+        if (!s_rs_rb[i]) return;
+    }
+    obj_transition(s_rs_z_obj, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    res_transition(back, back_state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    bar_flush();
+    ID3D12Resource* src[2] = { z->res, back };
+    for (int i = 0; i < 2; i++) {
+        D3D12_TEXTURE_COPY_LOCATION d = {0}, s = {0};
+        s.pResource = src[i]; s.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX; s.SubresourceIndex = 0;
+        d.pResource = s_rs_rb[i]; d.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+        d.PlacedFootprint.Footprint.Format = fmt[i];
+        d.PlacedFootprint.Footprint.Width = w; d.PlacedFootprint.Footprint.Height = h;
+        d.PlacedFootprint.Footprint.Depth = 1; d.PlacedFootprint.Footprint.RowPitch = s_rs_rb_pitch[i];
+        CALL(s_list, CopyTextureRegion, &d, 0, 0, 0, &s, NULL);
+    }
+    obj_transition(s_rs_z_obj, D3D12_RESOURCE_STATE_DEPTH_WRITE);   /* as ReShade finds it every other frame */
+    bar_flush();
+    s_rs_rb_w = w; s_rs_rb_h = h;
+    s_rs_dump_due = back_fmt == DXGI_FORMAT_R8G8B8A8_UNORM ? 2 : 1;   /* (the picture as a PPM in SDR only) */
+}
+static void eng_reshade_dump_write(u64 fence)
+{
+    if (!s_rs_dump_due) return;
+    const int both = s_rs_dump_due == 2;
+    s_rs_dump_due = 0;
+    fence_wait(fence);
+    const char* pre = eng_reshade_dump_prefix();
+    char path[1024];
+    const u32 w = s_rs_rb_w, h = s_rs_rb_h;
+    u8* p = NULL; D3D12_RANGE rg = { 0, (SIZE_T)s_rs_rb_pitch[0] * h };
+    snprintf(path, sizeof path, "%s.depth.pfm", pre);
+    FILE* f = fopen(path, "wb");
+    if (f && SUCCEEDED(CALL(s_rs_rb[0], Map, 0, &rg, (void**)&p))) {
+        fprintf(f, "Pf\n%u %u\n-1.0\n", w, h);   /* one channel, little-endian, the bottom row first */
+        for (u32 y = h; y-- > 0;) fwrite(p + (size_t)y * s_rs_rb_pitch[0], 4, w, f);
+        D3D12_RANGE wr = {0, 0}; CALL(s_rs_rb[0], Unmap, 0, &wr);
+    }
+    if (f) fclose(f);
+    if (both) {
+        snprintf(path, sizeof path, "%s.window.ppm", pre);
+        f = fopen(path, "wb");
+        rg.End = (SIZE_T)s_rs_rb_pitch[1] * h;
+        u8* row = (u8*)malloc((size_t)w * 3);
+        if (f && row && SUCCEEDED(CALL(s_rs_rb[1], Map, 0, &rg, (void**)&p))) {
+            fprintf(f, "P6\n%u %u\n255\n", w, h);
+            for (u32 y = 0; y < h; y++) {
+                const u8* s = p + (size_t)y * s_rs_rb_pitch[1];
+                for (u32 x = 0; x < w; x++) { row[x * 3] = s[x * 4]; row[x * 3 + 1] = s[x * 4 + 1]; row[x * 3 + 2] = s[x * 4 + 2]; }
+                fwrite(row, 3, w, f);
+            }
+            D3D12_RANGE wr = {0, 0}; CALL(s_rs_rb[1], Unmap, 0, &wr);
+        }
+        if (f) fclose(f);
+        free(row);
+    }
+    RELEASE(s_rs_rb[0]); RELEASE(s_rs_rb[1]);
+    snprintf(path, sizeof path, "%s.req", pre);
+    remove(path);
+    fprintf(stderr, "[RSX d3d12] ReShade: present %u: the depth target (%ux%u) written to %s.depth.pfm%s\n",
+            s_present_no, w, h, pre, both ? ", the back buffer to .window.ppm" : "");
 }
 
 /* What the upscalers are given about a frame, by eng_temporal_inputs. */
@@ -5718,6 +6054,7 @@ static void eng_encode_draw(const EngRecord* r)
     const u32 qi = s_slot * ENG_QUERIES_PER_SLOT + s_q_used;
     if (query) { CALL(s_list, BeginQuery, s_qheap, D3D12_QUERY_TYPE_OCCLUSION, qi); s_gt_queries++; }
     s_gt_draws++;
+    if (s_reshade == 1) s_rs_verts += r->index_count ? r->index_count : r->vertex_count;
     if (r->index_count) CALL(s_list, DrawIndexedInstanced, r->index_count, 1, 0, 0, 0);
     else                CALL(s_list, DrawInstanced, r->vertex_count, 1, 0, 0);
     if (query) {
@@ -5747,6 +6084,7 @@ static void eng_encode_draw(const EngRecord* r)
             CALL(s_list, OMSetRenderTargets, 1, &ort, FALSE, &dsv);
             CALL(s_list, SetPipelineState, vp);
             CALL(s_list, SetGraphicsRootConstantBufferView, 6, eng_cb_va(r->vsp_off, r->vsp_bytes));
+            if (s_reshade == 1) s_rs_verts += r->index_count ? r->index_count : r->vertex_count;
             if (r->index_count) CALL(s_list, DrawIndexedInstanced, r->index_count, 1, 0, 0, 0);
             else                CALL(s_list, DrawInstanced, r->vertex_count, 1, 0, 0);
             /* the next draw sets its own pipeline and targets; the rest it left bound still is */
@@ -5948,6 +6286,7 @@ static int eng_encode_copy_draw(const EngRecord* r, u32 T, u32 S)
     eng_bind_table(3, &s_bound.t3, vt);
     eng_bind_table(2, &s_bound.t2, sm);
     eng_bind_table(5, &s_bound.t5, vsm);
+    if (s_reshade == 1) s_rs_verts += r->index_count ? r->index_count : r->vertex_count;
     if (r->index_count) CALL(s_list, DrawIndexedInstanced, r->index_count, 1, 0, 0, 0);
     else                CALL(s_list, DrawInstanced, r->vertex_count, 1, 0, 0);
     s_snap_copy_draws++;
@@ -6155,6 +6494,17 @@ static void eng_encode_records(u32 to)
             if (!f) break;
             /* the scene's depth, about to go: kept for the upscaler first */
             if ((f & D3D12_CLEAR_FLAG_DEPTH) && r->depth == s_scene_depth && s_zdraws) {
+                if (s_reshade == 1) {   /* once: which way the title's depth runs */
+                    static int said;
+                    if (!said++ && s_zpipe && s_zpipe <= s_pipe_count) {
+                        const D3D12_COMPARISON_FUNC fn = s_pipe[s_zpipe - 1].desc.DepthStencilState.DepthFunc;
+                        const int near0 = fn == D3D12_COMPARISON_FUNC_LESS || fn == D3D12_COMPARISON_FUNC_LESS_EQUAL;
+                        fprintf(stderr, "[RSX d3d12] ReShade: the scene's depth is cleared to %.3f between its groups and drawn with "
+                                        "depth test %d (%s): %s\n", (double)r->clear_depth, (int)fn,
+                                near0 ? "less" : fn == D3D12_COMPARISON_FUNC_GREATER || fn == D3D12_COMPARISON_FUNC_GREATER_EQUAL ? "greater" : "other",
+                                near0 && r->clear_depth > 0.5f ? "0 near, 1 far" : !near0 && r->clear_depth < 0.5f ? "reversed, 1 near, 0 far" : "unclear");
+                    }
+                }
                 eng_scene_depth_keep();
                 s_zdraws = 0;
                 z = eng_owner(r->depth);
@@ -6287,6 +6637,8 @@ static ID3D12GraphicsCommandList* eng_copy_list(void)
     return SUCCEEDED(CALL0(s_clist, Close)) ? s_clist : NULL;
 }
 
+static void eng_present_order(void);   /* below: the present handed to its thread first, for ReShade */
+
 /* Close and execute the open list; signal the batch's fence (0: the list
  * goes on in another, and it is a value between). Rings and queries of the
  * list are the caller's to account for. */
@@ -6313,6 +6665,7 @@ static u64 eng_submit_list(u64 batch_fence)
                 (long)hr, (long)CALL0(s_dev, GetDeviceRemovedReason));
         s_ready = 0;
     } else {
+        eng_present_order();
         ID3D12CommandList* lists[2] = { (ID3D12CommandList*)eng_copy_list(), (ID3D12CommandList*)s_list };
         copies = lists[0] != NULL;
         if (s_tsheap) QueryPerformanceCounter(&s_ts_slot[s_slot].cpu_exec);
@@ -6460,7 +6813,8 @@ static int eng_enc_wanted(void)
         const char* e = getenv("RSX_ENCODE_THREAD");
         g_rsx_encode_thread = e && *e && *e != '0';
     }
-    return g_rsx_encode_thread && s_ready && !s_split && s_up_mode < RSX_UPSCALE_TAA && !s_fg_on;
+    /* (nor for ReShade: the scene's depth is kept as the records are encoded) */
+    return g_rsx_encode_thread && s_ready && !s_split && s_up_mode < RSX_UPSCALE_TAA && !s_fg_on && !eng_reshade_on();
 }
 /* The records so far, to the encoder. */
 static void eng_enc_publish(void)
@@ -6606,6 +6960,7 @@ static void eng_dump_frame(u32 surface);
 static HANDLE s_pres_thread, s_pres_go, s_pres_done;
 static volatile LONG s_pres_quit;
 static UINT s_pres_interval, s_pres_flags;
+static volatile LONG s_pres_pending;   /* handed over, not yet presented */
 
 static DWORD WINAPI eng_present_thread(LPVOID arg)
 {
@@ -6620,9 +6975,28 @@ static DWORD WINAPI eng_present_thread(LPVOID arg)
             if (n < 8 && ++n) fprintf(stderr, "[rsx engine/d3d12] Present failed: 0x%08lX (removed 0x%08lX)\n",
                                  (long)hr, (long)CALL0(s_dev, GetDeviceRemovedReason));
         }
+        InterlockedExchange(&s_pres_pending, 0);
         SetEvent(s_pres_done);
     }
     return 0;
+}
+
+/* Before a list goes to the queue: a present still held on its thread comes
+ * first while ReShade is on, which does its work in Present and must find
+ * the frame there and nothing of the next (see "ReShade"). It is waited for,
+ * not hurried, so the pacing keeps its turn. Off, nothing is waited for;
+ * RSX_PRESENT_ORDER_LOG=1 counts what went to the queue before its present. */
+static volatile LONG s_pres_waited, s_pres_overtaken;
+static int s_pres_order_log = -1;
+static void eng_present_order(void)
+{
+    if (!ReadAcquire(&s_pres_pending)) return;
+    if (s_reshade == 1) {
+        InterlockedIncrement(&s_pres_waited);
+        WaitForSingleObject(s_pres_done, INFINITE);
+    } else if (s_pres_order_log > 0) {
+        InterlockedIncrement(&s_pres_overtaken);
+    }
 }
 
 /* The present handed over last has been made. If it is still being held for
@@ -6649,6 +7023,7 @@ static int eng_present_async(UINT interval, UINT flags)
     }
     s_pres_interval = interval; s_pres_flags = flags;
     ResetEvent(s_pres_done);
+    InterlockedExchange(&s_pres_pending, 1);
     SetEvent(s_pres_go);
     return 1;
 }
@@ -7213,6 +7588,11 @@ static void eng_submit(u32 present_surface, int wait)
             if (src == &out_img) disp_obj->out_state = out_img.state;
             (void)shown;
             if (windowed) eng_overlay_draw(rtv);
+            if (windowed && s_reshade == 1 && g_rsx_reshade_depth) {   /* the depth ReShade is to find at Present */
+                eng_reshade_depth(lvp, lrect);
+                eng_reshade_dump_copy(dst, &st, s_hdr_on ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_R8G8B8A8_UNORM);
+            }
+            s_rs_verts = 0;
             if (windowed && s_fg_on) eng_framegen_frame(lrect, s_hdr_on ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_R8G8B8A8_UNORM);
             if (windowed) res_transition(dst, &st, D3D12_RESOURCE_STATE_PRESENT);
             else s_offscreen_state = st;
@@ -7265,6 +7645,13 @@ static void eng_submit(u32 present_surface, int wait)
             }
         }
         if (hl > 0.0) QueryPerformanceCounter(&pq1);
+        if (s_pres_order_log < 0) { const char* e = getenv("RSX_PRESENT_ORDER_LOG"); s_pres_order_log = e && *e && *e != '0'; }
+        if (s_pres_order_log && s_present_no % 600u == 0u) {
+            fprintf(stderr, "[RSX d3d12] presents %u-%u: %ld submit(s) waited for the present before them, %ld went to the queue "
+                            "before it (presents on a thread of their own: %s)\n",
+                    s_present_no - 599u, s_present_no, (long)InterlockedExchange(&s_pres_waited, 0),
+                    (long)InterlockedExchange(&s_pres_overtaken, 0), s_pres_thread ? "yes" : "no");
+        }
         /* Pace: at most ENG_INFLIGHT presents queued -- counted in presents.
          * A frame submits more than once (the query fence, RSX_SUBMIT_EVERY),
          * and f - ENG_INFLIGHT, which was the last frame's present at two
@@ -7283,6 +7670,7 @@ static void eng_submit(u32 present_surface, int wait)
         }
     }
     if (wait || (present_surface && s_headless)) fence_wait(f);
+    if (present_surface) eng_reshade_dump_write(f);
     if (present_surface && tr_on()) tr_present();
     eng_submit_done();
 }
@@ -7357,6 +7745,7 @@ static void eng_readback_at(u32 surface, u32 x, u32 y, u32 w, u32 h, void* out, 
     if (o == &out_img) real->out_state = out_img.state;
     CALL0(s_list, Close);
     ID3D12CommandList* lists[1] = { (ID3D12CommandList*)s_list };
+    eng_present_order();
     CALL(s_queue, ExecuteCommandLists, 1, lists);
     fence_wait(fence_signal());
     u8* p = NULL; D3D12_RANGE rg = { 0, need };
@@ -7530,6 +7919,7 @@ static void eng_release_device(void)
     RELEASE(s_easu_pso); RELEASE(s_rcas_pso);
     RELEASE(s_motion_pso); RELEASE(s_taa_pso); RELEASE(s_taa_out_pso); RELEASE(s_up_in_pso);
     RELEASE(s_fg_cover_pso); RELEASE(s_fg_take_pso);
+    RELEASE(s_rs_pso); s_rs_pso_tried = 0; RELEASE(s_rs_rb[0]); RELEASE(s_rs_rb[1]); s_rs_dump_due = 0;
     RELEASE(s_up_in_hdr_pso); RELEASE(s_up_out_hdr_pso);
     rsx_up_close();
     RELEASE(s_plane); RELEASE(s_plane_rtv); RELEASE(s_plane_srv); s_plane_w = s_plane_h = s_plane_surface = 0;

@@ -324,8 +324,30 @@ Things a port can turn on that the console never had. All three backends
   presented. It is given the frame's depth, motion and view before each
   present, so a temporal upscaler runs while it is on (FSR at the frame's
   own size when none is chosen). Not in exclusive full screen, nor headless.
+- **ReShade** (`RSX_RESHADE=auto|1|0`; D3D12, `rsx_d3d12_engine.c`
+  "ReShade"): auto, the default, is on when a loaded module exports
+  `ReShadeRegisterAddon` (ReShade as `dxgi.dll` beside the executable). While
+  on, a frame's work never reaches the queue while the present before it is
+  still held by the pacing thread (ReShade works in Present); frame
+  generation and the encoder thread are off; and the scene's depth (the
+  target the title's view draws write, kept before the title clears it, as
+  for the temporal upscalers) is drawn just before the present into a
+  host-only `D32_FLOAT` target the size of the back buffer, placed where
+  `rsx_present_layout` puts the picture and far in the bars, reversed (1
+  near, 0 far: ReShade.fxh's default), by a strip of four vertices and two
+  draws of instanced points that bring its vertex count above everything
+  else the frame drew, so that ReShade's Generic Depth add-on, which takes
+  the depth target with the most vertices among those near the back
+  buffer's size and shape (by draw count for one drawn fewer than three
+  times), picks it.
+  `RSX_RESHADE_DEPTH_REVERSED=0` writes the title's direction instead,
+  `RSX_RESHADE_DEPTH_WEIGHT=0` draws the strip once, `RSX_RESHADE_DUMP=<prefix>`
+  writes the target and the back buffer once while `<prefix>.req` exists,
+  and `RSX_PRESENT_ORDER_LOG=1` counts the submits that waited for a present
+  (or, off, went to the queue before it). Needs `rsx_view_constants_set`,
+  as the temporal upscalers do; off, nothing of it runs.
 - **An encoder thread** (D3D12: `RSX_ENCODE_THREAD=1`, off by default and not
-  used while an upscaler or frame generation is on; Vulkan: on by default
+  used while an upscaler, frame generation or ReShade is on; Vulkan: on by default
   except with MSAA or HDR, `RSX_VK_ENCODER=0` turns it off): the records the
   FIFO walker makes are
   turned into command lists and submitted on a thread of their own while
