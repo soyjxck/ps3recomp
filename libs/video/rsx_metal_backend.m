@@ -4823,6 +4823,21 @@ static int eng_list_parse(const char* line, EngListEntry* e)
  * pipelines themselves are not kept -- the engine's own create finds the
  * functions in the table and the pipeline state in the archive, both
  * instant -- so the table is untouched by the warm-up. */
+/* The warm-up's answers for a port's "preparing shaders" bar (rsx_warmup.h):
+ * the list's entries, how many are ready or given up, whether it runs; skip
+ * leaves the entries not begun to be built when first drawn. */
+#include "rsx_warmup.h"
+static u32 s_wu_total, s_wu_done, s_wu_failed;
+static int s_wu_running, s_wu_skip;
+static int eng_wu_progress(rsx_warmup_state* out)
+{
+    out->total = __atomic_load_n(&s_wu_total, __ATOMIC_ACQUIRE);
+    out->built = __atomic_load_n(&s_wu_done, __ATOMIC_ACQUIRE);
+    out->failed = __atomic_load_n(&s_wu_failed, __ATOMIC_ACQUIRE);
+    out->running = __atomic_load_n(&s_wu_running, __ATOMIC_ACQUIRE);
+    return 1;
+}
+static void eng_wu_skip(void) { __atomic_store_n(&s_wu_skip, 1, __ATOMIC_RELEASE); }
 static void eng_warmup_run(void)
 {
     char path[1200];
@@ -4848,21 +4863,30 @@ static void eng_warmup_run(void)
     timespec_get(&t0, TIME_UTC);
     const u32 funcs0 = s_eng_func_count, hits0 = s_eng_arch_hits, added0 = s_eng_arch_added;
     __block u32 built = 0, no_msl = 0, failed = 0;
+    __atomic_store_n(&s_wu_total, n, __ATOMIC_RELEASE);
+    __atomic_store_n(&s_wu_running, 1, __ATOMIC_RELEASE);
+    rsx_warmup_register(eng_wu_progress, eng_wu_skip);
     dispatch_apply(n, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^(size_t k) {
+        if (__atomic_load_n(&s_wu_skip, __ATOMIC_ACQUIRE)) return;   /* built when first drawn */
         @autoreleasepool {
             const EngListEntry* e = &list[k];
             id<MTLFunction> vs = eng_function_from_cache(e->vs, RSX_SHADER_STAGE_VERTEX, "vp");
             id<MTLFunction> fs = eng_function_from_cache(e->ps, RSX_SHADER_STAGE_FRAGMENT, "fp");
-            if (!vs || !fs) { __atomic_add_fetch(&no_msl, 1, __ATOMIC_RELAXED); return; }
+            if (!vs || !fs) {
+                __atomic_add_fetch(&no_msl, 1, __ATOMIC_RELAXED);
+                __atomic_add_fetch(&s_wu_failed, 1, __ATOMIC_RELEASE);
+                return;
+            }
             MTLRenderPipelineDescriptor* pd = eng_pipeline_descriptor(vs, fs, e->lcount, e->stride, (rsx_be_format)e->rt_fmt,
                                                                       e->rt_count ? e->rt_count : 1, &e->rs);
             NSError* err = nil;
             id<MTLRenderPipelineState> pso = eng_pipeline_state(pd, &err);
-            if (pso) __atomic_add_fetch(&built, 1, __ATOMIC_RELAXED);
-            else __atomic_add_fetch(&failed, 1, __ATOMIC_RELAXED);
+            if (pso) { __atomic_add_fetch(&built, 1, __ATOMIC_RELAXED); __atomic_add_fetch(&s_wu_done, 1, __ATOMIC_RELEASE); }
+            else { __atomic_add_fetch(&failed, 1, __ATOMIC_RELAXED); __atomic_add_fetch(&s_wu_failed, 1, __ATOMIC_RELEASE); }
         }
     });
     timespec_get(&t1, TIME_UTC);
+    __atomic_store_n(&s_wu_running, 0, __ATOMIC_RELEASE);
     eng_archive_save();
     if (s_eng_arch_fold) {
         pthread_mutex_lock(&s_eng_arch_mu);
