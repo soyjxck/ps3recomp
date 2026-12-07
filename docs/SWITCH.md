@@ -58,7 +58,12 @@ shared layer); `runtime/platform/switch/` is the Switch behind it.
 - **Display.** `VK_NN_vi_surface` on the default window, 1280x720 unless
   `PS3_CONSOLE_MODE=<w>x<h>` says otherwise.
 - **Pad and sound.** libnx's `pad` (B is Cross, A Circle, Y Square, X
-  Triangle) and `audout` (`switch_io.c`).
+  Triangle) and `audout` (`switch_io.c`). For a run with no hand on the pad
+  (an emulator without a controller), `PS3_CONSOLE_PAD_FILE=<path>` presses
+  buttons the way the hosttest host takes them: a line `<mask> [reads]` of
+  `PS3_CONSOLE_PAD_*` bits, emptied when it is taken. That is the pad a
+  title's own pages read (a launcher); cellPad's `PAD_FILE` presses the
+  guest's pad.
 - **The process.** It runs from `sdmc:/switch/<name>/`, logs to `<name>.log`
   there and to the kernel's debug output, and reads `<name>.env` (a
   `KEY=VALUE` a line) as its environment, since a title is started with none.
@@ -154,6 +159,20 @@ Each keeps its files in `sdmc:/switch/<name>/` and ends its log with
     an instruction (a byte permute) it does not implement. Reading back a
     whole image the GPU wrote returns a quarter of each row; as four stripes
     it is right, which `RSX_VK_READBACK_STRIPES=4` asks of the engine.
+- On this tree (the console layer of the PlayStation 5 builds, December
+  2026), in Ryujinx 1.4.4 with explicit commits and a game's guest ranges
+  committed up front (`PS3_SWITCH_PRECOMMIT`): the self-test passes every
+  test; a game built on it shows its launcher, boots, reaches its title
+  screen and menus at the emulator's 60 frames a second, and with its music
+  decoder held to silence starts a new game and plays its first fight (at
+  about 10 frames a second there, which says nothing of a console). The
+  emulator ends the moment that game's own MP3 decoder has written two
+  frames' state back into the SPU's local store, the third frame being
+  decoded; the decoder alone, given the same frames and state, decodes the
+  whole stream in the same emulator, so where it goes wrong is not known
+  yet. A build whose SPU helpers are NEON (no `DOD3_SWITCH_EMULATOR`) ends
+  earlier, in lifted SPU code, as with 1.3.351. The emulator also needs a
+  lot of memory: about 13 GB of the host's commit for that game.
 - So the first things to run on a console are the self-test without
   `SELFTEST_NO_FAULTS` and with `PS3_SWITCH_FAULTS=1` (are faults handed
   back?), and the probe (which of those checks fail on the real GPU with
