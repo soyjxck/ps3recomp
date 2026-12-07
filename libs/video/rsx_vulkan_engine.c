@@ -2290,7 +2290,7 @@ static void eng_warmup_skip(void);
 static void* eng_warmup_thread(void* arg)
 {
     (void)arg;
-#ifdef __linux__
+#if defined(__linux__) && !defined(PS3RECOMP_VULKAN_ENGINE_CONSOLE)   /* a console's branch above has no sys/resource.h */
     pthread_setname_np(pthread_self(), "vk warm-up");
     /* under the game's own threads: the boot goes on at its pace */
     (void)setpriority(PRIO_PROCESS, (id_t)syscall(SYS_gettid), 10);
