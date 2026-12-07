@@ -57,6 +57,11 @@ int  rsx_metal_backend_window_focused(void);
  * which this backend implements for its window): 0 left, 1 right, 2 middle,
  * then the others in the device's order. */
 int  rsx_metal_backend_mouse_button_down(unsigned button);
+/* While the cursor is free (not held): where it is over the window's picture,
+ * 0..1 from its top left, and the buttons down (bit n: button n, as above),
+ * for a port's own panel. 0 when the window is not in front or the cursor is
+ * not over it. */
+int  rsx_metal_backend_cursor(float* x, float* y, unsigned* buttons);
 
 /* Present one frame: clear the drawable to the colour last received through the
  * RSX clear method, then hand it to the compositor. */

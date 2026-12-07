@@ -110,6 +110,11 @@ static volatile int        s_mouse_want;      /* the port asked for the cursor *
 static volatile int        s_mouse_held;      /* and has it: the window is in front */
 static int                 s_mouse_dx, s_mouse_dy, s_mouse_wheel;   /* since last taken (atomic) */
 static volatile unsigned   s_mouse_buttons;   /* bit n: button n is down, while held */
+/* While it is free (not held): where the cursor is over the window's picture,
+ * 0..1 from its top left (-1: outside, or not known yet), and its buttons --
+ * a port's own panel (rsx_metal_backend_cursor). */
+static volatile float      s_cursor_x = -1.0f, s_cursor_y = -1.0f;
+static volatile unsigned   s_cursor_buttons;
 static double              s_mouse_fx, s_mouse_fy, s_mouse_fwheel;  /* main thread: fractions carried over */
 static int                 s_headless;
 static int                 s_closed;
@@ -924,6 +929,59 @@ static void host_mouse_apply(void)
     }
 }
 
+/* Main thread: a scroll event into s_mouse_wheel, in notches -- as the
+ * device turned, whatever "natural scrolling" makes of it. A wheel sends an
+ * event a notch; a trackpad sends points, and the glide after the fingers
+ * lift is not the player's. */
+static void host_mouse_wheel(NSEvent* ev)
+{
+    double dy = ev.scrollingDeltaY;
+    if (ev.directionInvertedFromDevice) dy = -dy;
+    int notches = 0;
+    if (!ev.hasPreciseScrollingDeltas) {
+        notches = dy > 0 ? 1 : dy < 0 ? -1 : 0;
+    } else if (ev.momentumPhase == NSEventPhaseNone) {
+        s_mouse_fwheel += dy;
+        notches = (int)(s_mouse_fwheel / 40.0);
+        s_mouse_fwheel -= notches * 40.0;
+    }
+    if (notches) __atomic_add_fetch(&s_mouse_wheel, notches, __ATOMIC_RELAXED);
+}
+
+/* Main thread: one of the mouse's events while the cursor is free -- where it
+ * is over the window's picture, its buttons and the wheel, for a port's own
+ * panel; AppKit has the event as well. */
+static void host_cursor_event(NSEvent* ev)
+{
+    if (!s_window || ev.window != s_window) return;
+    NSView* v = [s_window contentView];
+    const NSPoint p = [v convertPoint:ev.locationInWindow fromView:nil];
+    const NSRect b = [v bounds];
+    if (b.size.width > 0 && b.size.height > 0) {
+        const double x = p.x / b.size.width, y = [v isFlipped] ? p.y / b.size.height : 1.0 - p.y / b.size.height;
+        const int in = x >= 0.0 && x <= 1.0 && y >= 0.0 && y <= 1.0;
+        s_cursor_x = in ? (float)x : -1.0f;
+        s_cursor_y = in ? (float)y : -1.0f;
+    }
+    switch (ev.type) {
+    case NSEventTypeScrollWheel:
+        host_mouse_wheel(ev);
+        break;
+    case NSEventTypeLeftMouseDown:
+    case NSEventTypeRightMouseDown:
+    case NSEventTypeOtherMouseDown:
+        if (ev.buttonNumber >= 0 && ev.buttonNumber < 32) s_cursor_buttons |= 1u << ev.buttonNumber;
+        break;
+    case NSEventTypeLeftMouseUp:
+    case NSEventTypeRightMouseUp:
+    case NSEventTypeOtherMouseUp:
+        if (ev.buttonNumber >= 0 && ev.buttonNumber < 32) s_cursor_buttons &= ~(1u << ev.buttonNumber);
+        break;
+    default:
+        break;
+    }
+}
+
 /* Main thread: one of the mouse's events while the cursor is held. */
 static void host_mouse_event(NSEvent* ev)
 {
@@ -943,23 +1001,9 @@ static void host_mouse_event(NSEvent* ev)
         if (iy) __atomic_add_fetch(&s_mouse_dy, iy, __ATOMIC_RELAXED);
         break;
     }
-    case NSEventTypeScrollWheel: {
-        /* As the device turned, whatever "natural scrolling" makes of it. A
-         * wheel sends an event a notch; a trackpad sends points, and the
-         * glide after the fingers lift is not the player's. */
-        double dy = ev.scrollingDeltaY;
-        if (ev.directionInvertedFromDevice) dy = -dy;
-        int notches = 0;
-        if (!ev.hasPreciseScrollingDeltas) {
-            notches = dy > 0 ? 1 : dy < 0 ? -1 : 0;
-        } else if (ev.momentumPhase == NSEventPhaseNone) {
-            s_mouse_fwheel += dy;
-            notches = (int)(s_mouse_fwheel / 40.0);
-            s_mouse_fwheel -= notches * 40.0;
-        }
-        if (notches) __atomic_add_fetch(&s_mouse_wheel, notches, __ATOMIC_RELAXED);
+    case NSEventTypeScrollWheel:
+        host_mouse_wheel(ev);
         break;
-    }
     case NSEventTypeLeftMouseDown:
     case NSEventTypeRightMouseDown:
     case NSEventTypeOtherMouseDown:
@@ -1104,7 +1148,7 @@ static int create_window_impl(const char* title)
             return ev;
         }
         if (ev.type != NSEventTypeKeyDown && ev.type != NSEventTypeKeyUp) {
-            if (!s_mouse_held) return ev;
+            if (!s_mouse_held) { host_cursor_event(ev); return ev; }
             host_mouse_event(ev);
             return nil;
         }
@@ -1117,7 +1161,7 @@ static int create_window_impl(const char* title)
     void (^focus)(NSNotification*) = ^(NSNotification* n) {
         (void)n;
         int f = [NSApp isActive] && [s_window isKeyWindow];
-        if (!f) memset((void*)s_keys, 0, sizeof s_keys);
+        if (!f) { memset((void*)s_keys, 0, sizeof s_keys); s_cursor_buttons = 0; }
         s_key_focus = f;
         host_mouse_apply();
     };
@@ -8545,6 +8589,20 @@ int rsx_metal_backend_window_focused(void)
 int rsx_metal_backend_mouse_button_down(unsigned button)
 {
     return button < 32u ? (int)((s_mouse_buttons >> button) & 1u) : 0;
+}
+
+int rsx_metal_backend_cursor(float* x, float* y, unsigned* buttons)
+{
+#if !TARGET_OS_IPHONE
+    if (s_window == nil || !s_key_focus || s_mouse_held || s_cursor_x < 0.0f) return 0;
+    *x = s_cursor_x;
+    *y = s_cursor_y;
+    *buttons = s_cursor_buttons;
+    return 1;
+#else
+    (void)x; (void)y; (void)buttons;
+    return 0;
+#endif
 }
 
 /* rsx_host_mouse.h, for this backend's window (rsx_host_mouse.c leaves these
