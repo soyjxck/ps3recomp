@@ -35,7 +35,9 @@ target_link_options(ps3recomp_runtime INTERFACE
     "LINKER:--wrap=pthread_detach"
     "LINKER:--wrap=pthread_attr_setstacksize"
     # a program that breaks says where from first (switch_host.c)
-    "LINKER:--wrap=svcBreak")
+    "LINKER:--wrap=svcBreak"
+    # newlib's answers nothing (switch_posix.c)
+    "LINKER:--wrap=pathconf")
 
 message(STATUS "  Switch:       libnx behind the console layer (runtime/platform/switch)")
 

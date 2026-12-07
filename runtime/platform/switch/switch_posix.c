@@ -292,6 +292,20 @@ SW_FILL time_t timegm(struct tm* tm)
     return (time_t)(days * 86400 + (int64_t)tm->tm_hour * 3600 + (int64_t)tm->tm_min * 60 + tm->tm_sec);
 }
 
+/* pathconf: newlib's says -1 (not implemented) to everything, which a caller
+ * sizing a buffer by it cannot use. The longest path is libnx's (FS_MAX_PATH
+ * with its terminator) and the longest name FAT's; anything else stays
+ * unknown. Linked in with --wrap=pathconf (this folder's CMakeLists.txt). */
+long __wrap_pathconf(const char* path, int name)
+{
+    (void)path;
+    switch (name) {
+    case _PC_PATH_MAX: return FS_MAX_PATH - 1;
+    case _PC_NAME_MAX: return 255;
+    default: errno = EINVAL; return -1;
+    }
+}
+
 #else
 typedef int ps3_switch_posix_not_built_here;
 #endif /* __SWITCH__ */
