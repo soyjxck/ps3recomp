@@ -351,6 +351,12 @@ typedef struct rsx_draw_backend {
      * again with both sets. Called only for an opaque draw of the title's
      * view whose constants changed, after bind_vs_constants. */
     void (*bind_vs_constants_prev)(void* user, const void* data, u32 bytes);
+    /* Optional. The query fence without the wait (RSX_QUERY_ASYNC): hand the
+     * GPU what has been recorded, as submit_and_wait does, but return at
+     * once; once the GPU has finished it -- and every submit before it --
+     * deliver its occlusion reports (rsx_draw_engine_query_result), then call
+     * done(arg), from whatever thread the backend learns of it on. */
+    void (*submit_fenced)(void* user, void (*done)(void* arg), void* arg);
 } rsx_draw_backend;
 
 /* ---- the engine --------------------------------------------------------- */
@@ -571,6 +577,9 @@ void rsx_draw_engine_flush(void);
 /* Finish the GPU work behind any occlusion reports handed to the backend and
  * write their counts into the report area now (no-op when none are out). */
 void rsx_draw_engine_sync_queries(void);
+/* RSX_QUERY_ASYNC (rsx_query_fence.h): 1 holds a query fence's label back
+ * until the GPU is past the queries; DOD3_AB=queryasync switches it. */
+extern int g_rsx_query_async;
 
 /* Present whatever the frame has recorded, for a host that drives the flip
  * itself rather than through the FIFO's 0xE944. */

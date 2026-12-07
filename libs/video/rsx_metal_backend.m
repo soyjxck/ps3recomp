@@ -3787,6 +3787,23 @@ static void eng_submit_and_wait(void* user, u32 reason)
     s_ft_flush_reason = reason;
     eng_encode_and_commit(nil);
 }
+/* rsx_draw_backend.submit_fenced (RSX_QUERY_ASYNC): the query fence's commit,
+ * not waited for; its completion delivers the reports, then done(arg). */
+static void (*s_fence_done)(void*);
+static void* s_fence_arg;
+static void eng_submit_fenced(void* user, void (*done)(void* arg), void* arg)
+{
+    (void)user;
+    s_ft_flush_reason = RSX_BE_FLUSH_QUERY_FENCE;
+    s_fence_done = done;
+    s_fence_arg = arg;
+    eng_encode_and_commit(nil);
+    if (s_fence_done) {           /* nothing was committed: land it now */
+        void (*d)(void*) = s_fence_done; void* a = s_fence_arg;
+        s_fence_done = NULL; s_fence_arg = NULL;
+        d(a);
+    }
+}
 
 /* ---- resources ----------------------------------------------------------- */
 
@@ -6754,7 +6771,10 @@ static void eng_encode_and_commit(id<MTLTexture> present_dst)
         const int windowed_present = (present_dst && !s_headless && !staging);
         /* Committed without a wait, its reports and its arena handled from
          * the completion: a windowed present, and one staged in a window. */
-        const int deferred = windowed_present || (staging && !s_headless);
+        /* ... and a query fence's commit (eng_submit_fenced). */
+        void (*fence_done)(void*) = present_dst ? NULL : s_fence_done;
+        void* fence_arg = s_fence_arg;
+        const int deferred = windowed_present || (staging && !s_headless) || fence_done;
         { const uint64_t w0 = PS3_FT_ON() ? ps3_ft_now() : 0;
           if (windowed_present) dispatch_semaphore_wait(s_inflight, DISPATCH_TIME_FOREVER);
           if (w0 && windowed_present) { const uint64_t w1 = ps3_ft_now();
@@ -6827,12 +6847,15 @@ static void eng_encode_and_commit(id<MTLTexture> present_dst)
          * delivers them on this thread after the wait, so the caller -- the
          * query fence in rsx_draw_engine_method -- sees them written. */
         EngVisReport* sync_reps = NULL; u32 sync_n = 0;
+        EngVisReport* fence_reps = NULL; u32 fence_n = 0;
         if (s_vis_npending && s_vis_buf) {
             const u32 n = s_vis_npending;
             EngVisReport* reps = (EngVisReport*)malloc(n * sizeof *reps);
             if (reps) {
                 memcpy(reps, s_vis_pending, n * sizeof *reps);
-                if (deferred) {
+                if (fence_done) {
+                    fence_reps = reps; fence_n = n;
+                } else if (deferred) {
                     id<MTLBuffer> vb = s_vis_buf;
                     [cb addCompletedHandler:^(id<MTLCommandBuffer> _unused) {
                         (void)_unused;
@@ -6864,7 +6887,25 @@ static void eng_encode_and_commit(id<MTLTexture> present_dst)
         }
         if (drawable) [cb presentDrawable:drawable];
         if (ft_e0) ps3_ft_span(PS3_FT_GPU_ENCODE, 0, present_dst ? 1u : 0u, ft_nrec, ft_e0, ps3_ft_now());
-        if (deferred) {
+        if (fence_done) {
+            /* The query fence: reports, then the label, once this and every
+             * commit before it are done. The engine's fence_drain waits for it. */
+            s_fence_done = NULL; s_fence_arg = NULL;
+            id<MTLBuffer> vb = s_vis_buf;
+            [cb addCompletedHandler:^(id<MTLCommandBuffer> _unused) {
+                (void)_unused;
+                if (prior) [prior waitUntilCompleted];
+                if (stage) eng_stage_release(stage);
+                if (fence_reps) {
+                    const u64* c = (const u64*)[vb contents];
+                    for (u32 k = 0; k < fence_n; k++)
+                        rsx_draw_engine_query_result(fence_reps[k].index, eng_vis_total(fence_reps[k].slot, c));
+                    free(fence_reps);
+                }
+                fence_done(fence_arg);
+            }];
+            [cb commit];
+        } else if (deferred) {
             /* A staged present took no in-flight slot: the show does. */
             dispatch_semaphore_t sem = windowed_present ? s_inflight : nil;
             [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
@@ -7401,6 +7442,7 @@ static const rsx_draw_backend s_engine_backend = {
     .init                 = eng_init,
     .shutdown             = eng_shutdown,
     .submit_and_wait      = eng_submit_and_wait,
+    .submit_fenced        = eng_submit_fenced,
     .texture_create       = eng_texture_create,
     .texture_upload       = eng_texture_upload,
     .texture_release      = eng_obj_release,

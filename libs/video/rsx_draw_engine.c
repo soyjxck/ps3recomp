@@ -11,6 +11,7 @@
  * probe, and every YZ_PERF_PROFILE block.
  */
 #include "rsx_draw_engine.h"
+#include "rsx_query_fence.h"
 #include "rsx_capture.h"
 
 #include "rsx_fp_decompiler.h"
@@ -3182,6 +3183,39 @@ static int  pj_timedwait(pj_cond_t* c, pj_mutex_t* m, const struct timespec* dl)
 static void pj_signal(pj_cond_t* c)    { pthread_cond_signal(c); }
 static void pj_broadcast(pj_cond_t* c) { pthread_cond_broadcast(c); }
 #endif
+
+/* ---- the query fence without the wait (RSX_QUERY_ASYNC, rsx_query_fence.h) --
+ * Chapter 5's "One" on an M1 Pro spent 16 of a 20 ms frame with the walker
+ * waiting at that fence while the GPU ran, the GPU then idle while the
+ * walker recorded the rest. The counts and the held label land from the
+ * backend (eng_fence_land); the walker's writes after it wait in
+ * eng_fence_drain. DOD3_AB=queryasync switches it in a run. */
+int g_rsx_query_async = -1;
+static pj_mutex_t s_fence_mu = PJ_MUTEX_INIT;
+static pj_cond_t  s_fence_cv = PJ_COND_INIT;
+typedef struct eng_fence { u32 ea, val; void* copies; } eng_fence;
+static void eng_fence_land(void* arg)
+{
+    eng_fence* f = (eng_fence*)arg;
+    g_rsx_qfence.land(f->ea, f->val, f->copies);     /* the title's copies, then the label */
+    free(f);
+    pj_lock(&s_fence_mu);
+    __atomic_sub_fetch(&g_rsx_qfence.pending, 1, __ATOMIC_ACQ_REL);
+    pj_broadcast(&s_fence_cv);
+    pj_unlock(&s_fence_mu);
+}
+static void eng_fence_drain(void)
+{
+    if (!__atomic_load_n(&g_rsx_qfence.pending, __ATOMIC_ACQUIRE)) return;
+    pj_lock(&s_fence_mu);
+    while (__atomic_load_n(&g_rsx_qfence.pending, __ATOMIC_ACQUIRE)) pj_wait(&s_fence_cv, &s_fence_mu);
+    pj_unlock(&s_fence_mu);
+}
+static int eng_query_async(void)
+{
+    if (g_rsx_query_async < 0) { const char* e = getenv("RSX_QUERY_ASYNC"); g_rsx_query_async = e && e[0] == '1'; }
+    return g_rsx_query_async;
+}
 typedef struct eng_pipe_job {
     char* vs; char* ps;
     rsx_be_render_state rs;
@@ -6850,7 +6884,29 @@ void rsx_draw_engine_method(u32 method, u32 arg)
          * flickered out for single frames. Finish the GPU work up to here and
          * deliver the counts before the fence lands. RSX_QUERY_NOSYNC=1 off. */
         if (g_rsx_query_nosync < 0) g_rsx_query_nosync = getenv("RSX_QUERY_NOSYNC") ? 1 : 0;
-        if (!g_rsx_query_nosync) g.be->submit_and_wait(g.be->user, RSX_BE_FLUSH_QUERY_FENCE);
+        if (!g_rsx_query_nosync) {
+            /* RSX_QUERY_ASYNC: the counts, the copies of them queued before
+             * this fence (gcm_report_copies_take) and then this label land
+             * from the backend once the GPU is past the queries; the walker
+             * goes on. The walker's target says no -- and the wait stays --
+             * for a main-memory semaphore or reports written by DMA into the
+             * title's own memory. */
+            eng_fence* f = NULL;
+            if (eng_query_async() && g.be->submit_fenced && g_rsx_qfence.target && g_rsx_qfence.land &&
+                (f = (eng_fence*)malloc(sizeof *f)) != NULL && g_rsx_qfence.target(arg, &f->ea, &f->val)) {
+                eng_fence_drain();                      /* one held at a time: in order */
+                f->copies = g_rsx_qfence.copies_take ? g_rsx_qfence.copies_take() : NULL;
+                g_rsx_qfence.drain = eng_fence_drain;
+                pj_lock(&s_fence_mu);
+                __atomic_add_fetch(&g_rsx_qfence.pending, 1, __ATOMIC_ACQ_REL);
+                pj_unlock(&s_fence_mu);
+                g_rsx_qfence.label_skip = 1;
+                g.be->submit_fenced(g.be->user, eng_fence_land, f);
+            } else {
+                free(f);
+                g.be->submit_and_wait(g.be->user, RSX_BE_FLUSH_QUERY_FENCE);
+            }
+        }
         g.q_unflushed = 0;
     }
     if ((m == 0x17C8u || m == 0x1800u || m == 0x1D84u) && s_dtrace_frame >= 0 &&
@@ -6962,6 +7018,7 @@ void rsx_draw_engine_set_display_buffer(u32 buffer_id, u32 location, u32 offset,
 
 void rsx_draw_engine_sync_queries(void)
 {
+    eng_fence_drain();      /* counts a held query fence is bringing */
     if (!g.ready || !g.q_unflushed || !g.be->submit_and_wait) return;
     g.be->submit_and_wait(g.be->user, RSX_BE_FLUSH_QUERY_FENCE);
     g.q_unflushed = 0;
@@ -6971,10 +7028,12 @@ void rsx_draw_engine_flush(void)
 {
     if (g.ready && g.be->submit_and_wait)
         g.be->submit_and_wait(g.be->user, RSX_BE_FLUSH_GUEST_REFERENCE);
+    eng_fence_drain();
 }
 
 void rsx_draw_engine_present(void)
 {
+    eng_fence_drain();
     /* A host that drives the flip itself gets whichever buffer the guest's
      * own last flip named, and display buffer 0 before there has been one:
      * a runner that both consumes 0xE944 and calls here would otherwise
@@ -6987,6 +7046,7 @@ void rsx_draw_engine_present(void)
 
 void rsx_draw_engine_present_buffer(u32 buffer_id)
 {
+    eng_fence_drain();      /* a held label before the flip, as in the FIFO */
     if (!eng_host_present_allowed()) return;
     g.last_flip_buffer = buffer_id & 7u;
     eng_present(g.last_flip_buffer);
@@ -6994,6 +7054,7 @@ void rsx_draw_engine_present_buffer(u32 buffer_id)
 
 int rsx_draw_engine_fifo_flip(u32 buffer_id)
 {
+    eng_fence_drain();      /* a held label before the flip, as in the FIFO */
     extern void (*g_gcm_trace_hook)(u32 type, u32 a, u32 b);
     if (g_gcm_trace_hook) g_gcm_trace_hook(8, buffer_id, g.frames);
     if (!g.ready) return 0;

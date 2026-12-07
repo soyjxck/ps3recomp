@@ -10,6 +10,7 @@
 
 #include "rsx_live_draw.h"
 #include "rsx_draw_engine.h"
+#include "rsx_query_fence.h"
 #include "rsx_tiling.h"
 #include "gcm_report_clock.h"
 #include "ps3emu/ps3_env_once.h"
@@ -472,6 +473,7 @@ void cellGcm_set_report_value(u32 index, u32 value)
  * guest memory at gcm_io2ea(offset), where the title reads it itself.
  * Killzone 3 sets 0xFEED0001 and keeps its reports in its own frame data. */
 static u32 s_report_dma = 0xFEED0000u;
+
 
 /* GET_REPORT timestamp in nanoseconds, strictly rising (gcm_report_clock.h).
  * PS3RECOMP_GCM_REPORT_BUSY_SCALE=<0..1>: the share of the walker's drain
@@ -1770,6 +1772,62 @@ static void gcm_report_copies_flush(void)
     }
     s_rcopy_n = 0;
 }
+/* RSX_QUERY_ASYNC: a query fence the draw engine holds back takes the copies
+ * queued before it (gcm_report_copies_take, on the walker) and runs them once
+ * the counts are in (gcm_report_copies_run, from the backend, before the
+ * label lands) -- the copies the title reads once it sees that label. */
+typedef struct { u32 n; gcm_report_copy c[]; } gcm_report_copy_set;
+static void* gcm_report_copies_take(void)
+{
+    if (!s_rcopy_n) return NULL;
+    gcm_report_copy_set* set = (gcm_report_copy_set*)malloc(sizeof *set + s_rcopy_n * sizeof set->c[0]);
+    if (!set) return NULL;
+    set->n = s_rcopy_n;
+    memcpy(set->c, s_rcopy, s_rcopy_n * sizeof set->c[0]);
+    s_rcopy_n = 0;
+    return set;
+}
+static void gcm_report_copies_run(void* p)
+{
+    gcm_report_copy_set* set = (gcm_report_copy_set*)p;
+    if (!set) return;
+    for (u32 k = 0; k < set->n; k++) {
+        const gcm_report_copy* c = &set->c[k];
+        for (u32 l = 0; l < c->lines; l++) {
+            const u32 s0 = c->src + l * c->in_pitch, d0 = c->dst + l * c->out_pitch;
+            for (u32 i = 0; i < c->len; i++) { u8 b; nv0039_report_bytes(s0 + i, &b); vm_write8(d0 + i, b); }
+        }
+    }
+    free(set);
+}
+
+/* rsx_query_fence.h: the walker's half. Where a held 0x1D70 lands, as
+ * rsx_process_method would write it -- the label window at the
+ * SET_SEMAPHORE_OFFSET the walker saw last (gcm_3d_method) -- or 0 to keep
+ * the wait: a main-memory semaphore, or reports that GET_REPORT writes into
+ * the title's own memory. */
+static u32 s_qf_sem_ctx, s_qf_sem_off;
+static int gcm_qfence_target(u32 data, u32* ea, u32* val)
+{
+    if (s_qf_sem_ctx == 0xFEED0001u || s_report_dma != 0xFEED0000u) return 0;
+    *ea = GCM_LABEL_GUEST_BASE + (s_qf_sem_off & 0x00FFFFFFu);
+    *val = (data & 0xff00ff00u) | ((data >> 16) & 0xffu) | ((data & 0xffu) << 16);  /* the RSX's byte swap */
+    return 1;
+}
+/* From the backend's completion: the copies of the counts, then the label. */
+static void gcm_qfence_land(u32 ea, u32 val, void* copies)
+{
+    gcm_report_copies_run(copies);
+    atomic_thread_fence(memory_order_seq_cst);
+    vm_write32(ea, val);
+    if (g_gcm_label_write_hook) g_gcm_label_write_hook();
+}
+static void gcm_qfence_install(void)
+{
+    g_rsx_qfence.copies_take = gcm_report_copies_take;
+    g_rsx_qfence.land = gcm_qfence_land;
+    g_rsx_qfence.target = gcm_qfence_target;
+}
 
 static void nv0039_copy(void)
 {
@@ -2700,7 +2758,16 @@ static int gcm_word_diag(void)
 static void gcm_3d_method(rsx_state* st, u32 m, u32 v, int legacy_state_live, u32 end_off)
 {
     extern u32 g_rsx_last_reference;
-    if (m == 0x1D70u || m == 0x1D74u) gcm_report_copies_flush();
+    /* RSX_QUERY_ASYNC: the 0x1D70 the draw engine has just held back lands
+     * from the backend (rsx_draw_engine.c, eng_fence_land) -- `get` is still
+     * published past it here -- and any other label or reference waits for a
+     * held one to land first, so the title sees them in FIFO order. */
+    if (m == 0x01A4u) s_qf_sem_ctx = v;
+    else if (m == 0x1D6Cu) { s_qf_sem_off = v; if (!g_rsx_qfence.target) gcm_qfence_install(); }
+    int held = 0;
+    if (m == 0x1D70u && rsx_qfence_take_label_skip()) held = 1;
+    else if (m == 0x1D70u || m == 0x1D74u || m == 0x50u) rsx_qfence_drain();
+    if ((m == 0x1D70u || m == 0x1D74u) && !held) gcm_report_copies_flush();
     /* NV4097 back-end write / texture-read semaphore release: the label lands
      * inside rsx_process_method, so publish `get` past the command first, as
      * for NV406E RELEASE. */
@@ -2716,9 +2783,13 @@ static void gcm_3d_method(rsx_state* st, u32 m, u32 v, int legacy_state_live, u3
      * backend, no draw engine, RSX_TRACE, the word-by-word walk). The gate
      * lives here rather than at the call sites because every 3D method comes
      * through this function (#554): the run fast path and the word loop. */
-    if (legacy_state_live || gcm_legacy_method_has_effect(m))
-        rsx_process_method(st, m, v);
-    if ((m == 0x1D70u || m == 0x1D74u) && g_gcm_label_write_hook) g_gcm_label_write_hook();
+    if (held) {
+        /* nothing written now: the backend writes it, and wakes the poll */
+    } else {
+        if (legacy_state_live || gcm_legacy_method_has_effect(m))
+            rsx_process_method(st, m, v);
+        if ((m == 0x1D70u || m == 0x1D74u) && g_gcm_label_write_hook) g_gcm_label_write_hook();
+    }
     /* NV406E_SET_REFERENCE: queue the fence value for PACED
      * publication (gcm_ref_publish below) instead of letting a
      * later fence in the same batch overwrite it. */
@@ -3482,6 +3553,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
                          * its own `put` equals it, which a snapshot from
                          * before the RELEASE never does. GCM_GET_EQ_PUT keeps
                          * publishing put at the end of the pass instead. */
+                        rsx_qfence_drain();   /* a held query fence lands first */
                         gcm_report_copies_flush();
                         if (!gcm_get_eq_put())
                             vm_write32(GCM_CONTROL_GUEST_ADDR + 4, s_fifo_getoff + 4 + count * 4);
