@@ -577,8 +577,9 @@ void rsx_draw_engine_flush(void);
 /* Finish the GPU work behind any occlusion reports handed to the backend and
  * write their counts into the report area now (no-op when none are out). */
 void rsx_draw_engine_sync_queries(void);
-/* RSX_QUERY_ASYNC (rsx_query_fence.h): 1 holds a query fence's label back
- * until the GPU is past the queries; DOD3_AB=queryasync switches it. */
+/* RSX_QUERY_ASYNC (rsx_query_fence.h), on unless 0: a query fence's label is
+ * held back until the GPU is past the queries, where the backend has
+ * submit_fenced; DOD3_AB=queryasync switches it. */
 extern int g_rsx_query_async;
 
 /* Present whatever the frame has recorded, for a host that drives the flip

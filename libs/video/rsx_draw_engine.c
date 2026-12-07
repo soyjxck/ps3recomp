@@ -3213,7 +3213,7 @@ static void eng_fence_drain(void)
 }
 static int eng_query_async(void)
 {
-    if (g_rsx_query_async < 0) { const char* e = getenv("RSX_QUERY_ASYNC"); g_rsx_query_async = e && e[0] == '1'; }
+    if (g_rsx_query_async < 0) { const char* e = getenv("RSX_QUERY_ASYNC"); g_rsx_query_async = !(e && e[0] == '0'); }
     return g_rsx_query_async;
 }
 typedef struct eng_pipe_job {
