@@ -4866,8 +4866,14 @@ static void eng_warmup_run(void)
     __atomic_store_n(&s_wu_total, n, __ATOMIC_RELEASE);
     __atomic_store_n(&s_wu_running, 1, __ATOMIC_RELEASE);
     rsx_warmup_register(eng_wu_progress, eng_wu_skip);
+    /* PS3RECOMP_METAL_WARMUP_DELAY_US=<n>: a test's -- n us more per entry, a
+     * slow first start (macOS's own Metal cache makes a warm one 0.3 s) for
+     * the port's "Preparing shaders" bar to show. */
+    const char* dly = getenv("PS3RECOMP_METAL_WARMUP_DELAY_US");
+    const useconds_t delay_us = dly ? (useconds_t)atoi(dly) : 0;
     dispatch_apply(n, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^(size_t k) {
         if (__atomic_load_n(&s_wu_skip, __ATOMIC_ACQUIRE)) return;   /* built when first drawn */
+        if (delay_us) usleep(delay_us);
         @autoreleasepool {
             const EngListEntry* e = &list[k];
             id<MTLFunction> vs = eng_function_from_cache(e->vs, RSX_SHADER_STAGE_VERTEX, "vp");
@@ -6902,10 +6908,32 @@ static void eng_encode_and_commit(id<MTLTexture> present_dst)
                                           (u32)[dst width], (u32)[dst height], lvp, lrect);
             eng_blit_to_display(cb, present_dst, dst, s_headless ? NULL : lvp, lrect, part);
             id<MTLTexture> grab = eng_window_grab_target(dst);
-            if (grab) {
-                eng_blit_to_display(cb, present_dst, grab, lvp, lrect, part);
-                [cb addCompletedHandler:^(id<MTLCommandBuffer> _unused) { (void)_unused; eng_window_grab_write(grab); }];
+            if (grab) eng_blit_to_display(cb, present_dst, grab, lvp, lrect, part);
+            /* The port's layer over the window's picture (rsx_overlay_set:
+             * a trophy pop-up, the game's dialogs, the shader bar), drawn
+             * into the window's texture after the frame; into the window
+             * grab's too, so a grab shows what the window shows. */
+            if (!s_headless) {
+                void* ouser = NULL;
+                rsx_overlay_fn ofn = rsx_overlay_get(&ouser);
+                if (ofn) {
+                    rsx_overlay_frame of;
+                    memset(&of, 0, sizeof of);
+                    of.api = RSX_OVERLAY_METAL;
+                    of.width = (u32)[dst width];
+                    of.height = (u32)[dst height];
+                    of.frames_in_flight = MTL_MAX_INFLIGHT;
+                    of.device = (__bridge void*)s_dev;
+                    of.queue = (__bridge void*)s_queue;
+                    of.list = (__bridge void*)cb;
+                    of.format = (u32)[dst pixelFormat];
+                    of.target = (u64)(uintptr_t)(__bridge void*)dst;
+                    of.image = grab ? (u64)(uintptr_t)(__bridge void*)grab : 0;
+                    ofn(&of, ouser);
+                }
             }
+            if (grab)
+                [cb addCompletedHandler:^(id<MTLCommandBuffer> _unused) { (void)_unused; eng_window_grab_write(grab); }];
             s_eng_plane_drawn = 0;
             if (staging) s_eng_present_staged = 1;
         }

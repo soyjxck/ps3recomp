@@ -427,7 +427,7 @@ float rsx_present_window_aspect(void);
  * with the window's target bound, and may change any of the list's state (it
  * is the frame's last work; the backend sets its own again). A headless
  * present has none. RSX_OVERLAY=0 leaves it out. Any thread sets it; NULL
- * removes it. Backends: Direct3D 12 and Vulkan.
+ * removes it. Backends: Direct3D 12, Vulkan and Metal.
  *
  * Vulkan: `list` is the frame's VkCommandBuffer, recording, outside any
  * rendering; `target` the window image's VkImageView and `image` its VkImage,
@@ -436,7 +436,14 @@ float rsx_present_window_aspect(void);
  * The rest is for ImGui's Vulkan backend: the instance, the physical device,
  * the queue and its family (the overlay may submit on that queue from this
  * thread, a one-time texture upload; the backend submits from no other), the
- * images' count and vkGetInstanceProcAddr (no prototypes are linked). */
+ * images' count and vkGetInstanceProcAddr (no prototypes are linked).
+ *
+ * Metal: `device` the id<MTLDevice>, `queue` the id<MTLCommandQueue>, `list`
+ * the frame's id<MTLCommandBuffer> (not yet committed, no encoder open),
+ * `target` the window's id<MTLTexture> (the overlay draws into it with a
+ * render pass that loads it), `format` its MTLPixelFormat, and `image`, when
+ * not 0, a second id<MTLTexture> of the same size to draw the same into (the
+ * window grab, PS3RECOMP_METAL_WINDOW_GRAB). */
 enum { RSX_OVERLAY_D3D12 = 1, RSX_OVERLAY_VULKAN = 2, RSX_OVERLAY_METAL = 3 };
 typedef struct rsx_overlay_frame {
     int  api;                /* RSX_OVERLAY_* */
