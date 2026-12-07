@@ -3045,7 +3045,13 @@ static void eng_post_options(void)
     if (s_eng_vibrance < -1.0f) s_eng_vibrance = eng_vibrance_from(getenv("PS3_VIBRANCE"));
     if (s_eng_contrast < 0.0f) s_eng_contrast = eng_contrast_from(getenv("PS3_CONTRAST"));
     if (s_eng_upscale < 0) {
+        /* PS3_UPSCALE, or the launcher's Upscaling setting (RSX_UPSCALE, the
+         * key the other renderers' upscalers share) set to metalfx */
         const char* e = getenv("PS3_UPSCALE");
+        if (!e || !*e) {
+            const char* r = getenv("RSX_UPSCALE");
+            if (r && !strcasecmp(r, "metalfx")) e = r;
+        }
         s_eng_upscale = (e && !strcasecmp(e, "metalfx"));
         if (e && *e && !s_eng_upscale && strcasecmp(e, "off") && strcmp(e, "0"))
             fprintf(stderr, "[RSX metal] PS3_UPSCALE=%s unknown (metalfx); off\n", e);
