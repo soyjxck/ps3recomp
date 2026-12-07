@@ -10,7 +10,18 @@
  */
 #include "host_console.h"
 
-#ifdef PS3RECOMP_HOST_CONSOLE
+#if defined(PS3RECOMP_HOST_CONSOLE) && defined(__SWITCH__)
+
+/* The Switch: libnx delivers no signal to another thread, so there is
+ * nothing to sample with; the runtime's calls do nothing. */
+#include "console_prof.h"
+
+void ps3_console_prof_thread_start(void* start) { (void)start; }
+void ps3_console_prof_thread_end(void) {}
+void ps3_console_prof_frame(void) {}
+__attribute__((weak)) void ps3_console_heap_budget(size_t* left, size_t* all) { *left = 0; *all = 0; }
+
+#elif defined(PS3RECOMP_HOST_CONSOLE)
 
 #include "console_prof.h"
 
