@@ -427,17 +427,33 @@ float rsx_present_window_aspect(void);
  * with the window's target bound, and may change any of the list's state (it
  * is the frame's last work; the backend sets its own again). A headless
  * present has none. RSX_OVERLAY=0 leaves it out. Any thread sets it; NULL
- * removes it. Backends: Direct3D 12 (more to come). */
+ * removes it. Backends: Direct3D 12 and Vulkan.
+ *
+ * Vulkan: `list` is the frame's VkCommandBuffer, recording, outside any
+ * rendering; `target` the window image's VkImageView and `image` its VkImage,
+ * in VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL (the overlay draws with dynamic
+ * rendering, which the device has; the backend makes it presentable after).
+ * The rest is for ImGui's Vulkan backend: the instance, the physical device,
+ * the queue and its family (the overlay may submit on that queue from this
+ * thread, a one-time texture upload; the backend submits from no other), the
+ * images' count and vkGetInstanceProcAddr (no prototypes are linked). */
 enum { RSX_OVERLAY_D3D12 = 1, RSX_OVERLAY_VULKAN = 2, RSX_OVERLAY_METAL = 3 };
 typedef struct rsx_overlay_frame {
     int  api;                /* RSX_OVERLAY_* */
     u32  width, height;      /* the target: the whole window, in pixels */
     u32  frames_in_flight;   /* frames the GPU may still be reading */
-    void* device;            /* D3D12: ID3D12Device* */
-    void* queue;             /* D3D12: ID3D12CommandQueue* */
-    void* list;              /* D3D12: ID3D12GraphicsCommandList*, recording */
-    u32  format;             /* D3D12: the target's DXGI_FORMAT */
-    u64  target;             /* D3D12: the target's RTV (D3D12_CPU_DESCRIPTOR_HANDLE.ptr) */
+    void* device;            /* D3D12: ID3D12Device*; Vulkan: VkDevice */
+    void* queue;             /* D3D12: ID3D12CommandQueue*; Vulkan: VkQueue */
+    void* list;              /* D3D12: ID3D12GraphicsCommandList*; Vulkan: VkCommandBuffer; recording */
+    u32  format;             /* D3D12: the target's DXGI_FORMAT; Vulkan: its VkFormat */
+    u64  target;             /* D3D12: the target's RTV (D3D12_CPU_DESCRIPTOR_HANDLE.ptr); Vulkan: VkImageView */
+    /* Vulkan only (above): */
+    void* instance;          /* VkInstance */
+    void* physical_device;   /* VkPhysicalDevice */
+    u32  queue_family;
+    u32  image_count;        /* the window's images */
+    void* get_instance_proc_addr;   /* PFN_vkGetInstanceProcAddr */
+    u64  image;              /* VkImage */
 } rsx_overlay_frame;
 typedef void (*rsx_overlay_fn)(const rsx_overlay_frame* f, void* user);
 void rsx_overlay_set(rsx_overlay_fn fn, void* user);

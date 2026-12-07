@@ -135,6 +135,7 @@
 #include "rsx_bc_decode.h"      /* BC textures on a GPU without them */
 #include "rsx_shader_spirv.h"
 #include "rsx_vulkan_engine.h"
+#include "rsx_warmup.h"
 #include "rsx_host_mouse.h"
 #include "rsx_present_pace.h"
 #include "rsx_present_passes.h"
@@ -406,6 +407,7 @@ static VkQueue s_queue; static u32 s_qfam;
 static VkSurfaceKHR s_surface;
 static VkSwapchainKHR s_swap;
 static VkImage s_swap_img[8]; static u32 s_swap_n;
+static VkImageView s_swap_view[8];   /* for the port's overlay (rsx_overlay_set) to draw into */
 static VkFormat s_swap_fmt; static VkExtent2D s_swap_ext;
 static VkImageLayout s_swap_layout[8];
 static VkSemaphore s_sem_acq[ENG_FRAMES], s_sem_done[8];
@@ -2276,10 +2278,15 @@ static u32 eng_pipeline_create(void* user, const char* vs_hlsl, const char* ps_h
 }
 
 #if !defined(_WIN32)
+#define ENG_WU_MAX_THREADS 16
 static char** s_wu_lines;
 static u32 s_wu_total, s_wu_next, s_wu_built, s_wu_failed, s_wu_threads_left;
-static int s_wu_running;
+static int s_wu_running, s_wu_quit;
 static struct timespec s_wu_t0;
+static pthread_t s_wu_threads[ENG_WU_MAX_THREADS];
+static int s_wu_nthreads;
+static int eng_warmup_progress(rsx_warmup_state* out);
+static void eng_warmup_skip(void);
 static void* eng_warmup_thread(void* arg)
 {
     (void)arg;
@@ -2289,6 +2296,7 @@ static void* eng_warmup_thread(void* arg)
     (void)setpriority(PRIO_PROCESS, (id_t)syscall(SYS_gettid), 10);
 #endif
     for (;;) {
+        if (__atomic_load_n(&s_wu_quit, __ATOMIC_ACQUIRE)) break;   /* skipped: the rest when first drawn */
         const u32 i = __atomic_fetch_add(&s_wu_next, 1u, __ATOMIC_ACQ_REL);
         if (i >= s_wu_total) break;
         char vsn[24], psn[24];
@@ -2312,11 +2320,14 @@ static void* eng_warmup_thread(void* arg)
     if (__atomic_sub_fetch(&s_wu_threads_left, 1u, __ATOMIC_ACQ_REL) == 0) {
         struct timespec t1;
         timespec_get(&t1, TIME_UTC);
-        fprintf(stderr, "[rsx engine/vulkan] warm-up: %u of %u listed pipelines built in %.2f s (%u not)\n",
+        fprintf(stderr, "[rsx engine/vulkan] warm-up: %u of %u listed pipelines built in %.2f s (%u not)%s\n",
                 __atomic_load_n(&s_wu_built, __ATOMIC_ACQUIRE), s_wu_total,
                 (double)(t1.tv_sec - s_wu_t0.tv_sec) + (double)(t1.tv_nsec - s_wu_t0.tv_nsec) / 1e9,
-                __atomic_load_n(&s_wu_failed, __ATOMIC_ACQUIRE));
-        free(s_wu_lines);   /* every thread is past its last use of it */
+                __atomic_load_n(&s_wu_failed, __ATOMIC_ACQUIRE),
+                __atomic_load_n(&s_wu_quit, __ATOMIC_ACQUIRE) ? ", skipped: the rest when first drawn" : "");
+        /* every thread is past its last use of the lines (a skip leaves some unread) */
+        for (u32 k = 0; k < s_wu_total; k++) free(s_wu_lines[k]);
+        free(s_wu_lines);
         s_wu_lines = NULL;
         __atomic_store_n(&s_wu_running, 0, __ATOMIC_RELEASE);
     }
@@ -2340,33 +2351,52 @@ static void eng_warmup_start(void)
     timespec_get(&s_wu_t0, TIME_UTC);
     __atomic_store_n(&s_wu_threads_left, (u32)threads, __ATOMIC_RELEASE);
     __atomic_store_n(&s_wu_running, 1, __ATOMIC_RELEASE);
-    long started = 0;
+    s_wu_nthreads = 0;
     for (long t = 0; t < threads; t++) {
-        pthread_t th;
-        if (pthread_create(&th, NULL, eng_warmup_thread, NULL) == 0) { pthread_detach(th); started++; }
-        else if (__atomic_sub_fetch(&s_wu_threads_left, 1u, __ATOMIC_ACQ_REL) == 0 && !started) {
-            __atomic_store_n(&s_wu_running, 0, __ATOMIC_RELEASE);   /* no thread: no warm-up */
-        }
+        if (pthread_create(&s_wu_threads[s_wu_nthreads], NULL, eng_warmup_thread, NULL) == 0) s_wu_nthreads++;
+        else __atomic_sub_fetch(&s_wu_threads_left, 1u, __ATOMIC_ACQ_REL);
     }
-    fprintf(stderr, "[rsx engine/vulkan] warm-up: %u listed pipelines, on %ld thread(s)\n", n, started);
+    if (!s_wu_nthreads) {   /* no thread: no warm-up, the list's pipelines built when first drawn */
+        for (u32 k = 0; k < n; k++) free(lines[k]);
+        free(lines);
+        s_wu_lines = NULL;
+        s_wu_total = 0;
+        __atomic_store_n(&s_wu_running, 0, __ATOMIC_RELEASE);
+        return;
+    }
+    rsx_warmup_register(eng_warmup_progress, eng_warmup_skip);
+    fprintf(stderr, "[rsx engine/vulkan] warm-up: %u listed pipelines, on %d thread(s)\n", n, s_wu_nthreads);
 }
-/* For the "Preparing shaders" bar: 0 when there is no warm-up this run. */
-static int eng_warmup_progress(u32* total, u32* built, u32* failed, int* running)
+/* rsx_warmup.h's answers: the "Preparing shaders" bar's. */
+static int eng_warmup_progress(rsx_warmup_state* out)
 {
-    if (!s_wu_total) return 0;
-    if (total) *total = s_wu_total;
-    if (built) *built = __atomic_load_n(&s_wu_built, __ATOMIC_ACQUIRE);
-    if (failed) *failed = __atomic_load_n(&s_wu_failed, __ATOMIC_ACQUIRE);
-    if (running) *running = __atomic_load_n(&s_wu_running, __ATOMIC_ACQUIRE);
+    if (!s_wu_total || !out) return 0;
+    out->total = s_wu_total;
+    out->built = __atomic_load_n(&s_wu_built, __ATOMIC_ACQUIRE);
+    out->failed = __atomic_load_n(&s_wu_failed, __ATOMIC_ACQUIRE);
+    out->running = __atomic_load_n(&s_wu_running, __ATOMIC_ACQUIRE);
     return 1;
+}
+static void eng_warmup_skip(void)
+{
+    if (!__atomic_load_n(&s_wu_running, __ATOMIC_ACQUIRE)) return;
+    if (__atomic_exchange_n(&s_wu_quit, 1, __ATOMIC_ACQ_REL)) return;
+    fprintf(stderr, "[rsx engine/vulkan] warm-up: skip asked at %u of %u\n",
+            __atomic_load_n(&s_wu_built, __ATOMIC_ACQUIRE) + __atomic_load_n(&s_wu_failed, __ATOMIC_ACQUIRE),
+            s_wu_total);
+}
+/* Before the device goes: the bar's answers taken back, and the builders
+ * stopped and waited for (each finishes the build it is in). */
+static void eng_warmup_stop(void)
+{
+    rsx_warmup_register(NULL, NULL);
+    __atomic_store_n(&s_wu_quit, 1, __ATOMIC_RELEASE);
+    for (int t = 0; t < s_wu_nthreads; t++) pthread_join(s_wu_threads[t], NULL);
+    s_wu_nthreads = 0;
 }
 #else
 static void eng_warmup_start(void) {}
-static int eng_warmup_progress(u32* total, u32* built, u32* failed, int* running)
-{
-    (void)total; (void)built; (void)failed; (void)running;
-    return 0;
-}
+static void eng_warmup_stop(void) {}
 #endif
 static void eng_pipeline_release(void* user, u32 pipeline)
 {

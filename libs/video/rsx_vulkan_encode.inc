@@ -1567,6 +1567,29 @@ static void eng_submit(u32 present_surface, int wait)
                 bl.dstOffsets[1].x = lrect[0] + lrect[2]; bl.dstOffsets[1].y = lrect[1] + lrect[3]; bl.dstOffsets[1].z = 1;
                 vkCmdBlitImage(s_cmd, src->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, s_swap_img[img_index],
                                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bl, VK_FILTER_LINEAR);
+                /* The port's overlay (rsx_overlay_set), over the frame in the
+                 * window's image: the image a colour attachment for it, its
+                 * last work before the present. Nothing when none is set. */
+                { void* ou = NULL;
+                  const rsx_overlay_fn of = rsx_overlay_get(&ou);
+                  if (of && img_index < 8 && s_swap_view[img_index]) {
+                      img_layout(s_swap_img[img_index], &sl, VK_IMAGE_ASPECT_COLOR_BIT,
+                                 VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+                      bar_flush();
+                      rsx_overlay_frame f;
+                      memset(&f, 0, sizeof f);
+                      f.api = RSX_OVERLAY_VULKAN;
+                      f.width = s_swap_ext.width; f.height = s_swap_ext.height;
+                      f.frames_in_flight = ENG_FRAMES;
+                      f.device = (void*)s_dev; f.queue = (void*)s_queue; f.list = (void*)s_cmd;
+                      f.format = (u32)s_swap_fmt;
+                      f.target = (u64)(uintptr_t)s_swap_view[img_index];
+                      f.instance = (void*)s_inst; f.physical_device = (void*)s_phys;
+                      f.queue_family = s_qfam; f.image_count = s_swap_n;
+                      f.get_instance_proc_addr = (void*)vkGetInstanceProcAddr;
+                      f.image = (u64)(uintptr_t)s_swap_img[img_index];
+                      of(&f, ou);
+                  } }
                 img_layout(s_swap_img[img_index], &sl, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
                 bar_flush();
             }
@@ -1976,6 +1999,8 @@ static int eng_swapchain_create(void)
     ci.oldSwapchain = s_swap;
     VkSwapchainKHR sw = VK_NULL_HANDLE;
     if (vkCreateSwapchainKHR(s_dev, &ci, NULL, &sw) != VK_SUCCESS) return -1;
+    for (u32 i = 0; i < 8; i++)
+        if (s_swap_view[i]) { vkDestroyImageView(s_dev, s_swap_view[i], NULL); s_swap_view[i] = VK_NULL_HANDLE; }
     if (s_swap) vkDestroySwapchainKHR(s_dev, s_swap, NULL);
     s_swap = sw;
     s_swap_fmt = sf.format; s_swap_ext = caps.currentExtent;
@@ -1983,6 +2008,14 @@ static int eng_swapchain_create(void)
     vkGetSwapchainImagesKHR(s_dev, s_swap, &s_swap_n, s_swap_img);
     for (u32 i = 0; i < s_swap_n; i++) {
         s_swap_layout[i] = VK_IMAGE_LAYOUT_UNDEFINED;
+        VkImageViewCreateInfo vi = { VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO };
+        vi.image = s_swap_img[i];
+        vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        vi.format = s_swap_fmt;
+        vi.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        vi.subresourceRange.levelCount = 1;
+        vi.subresourceRange.layerCount = 1;
+        if (vkCreateImageView(s_dev, &vi, NULL, &s_swap_view[i]) != VK_SUCCESS) s_swap_view[i] = VK_NULL_HANDLE;
         if (!s_sem_done[i]) {
             VkSemaphoreCreateInfo si = { VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
             vkCreateSemaphore(s_dev, &si, NULL, &s_sem_done[i]);
@@ -2433,6 +2466,8 @@ static void eng_release_device(void)
         for (int i = 0; i < 8; i++) if (s_sem_done[i]) vkDestroySemaphore(s_dev, s_sem_done[i], NULL);
         if (s_aux_pool) vkDestroyCommandPool(s_dev, s_aux_pool, NULL);
         if (s_timeline) vkDestroySemaphore(s_dev, s_timeline, NULL);
+        for (u32 i = 0; i < 8; i++)
+            if (s_swap_view[i]) { vkDestroyImageView(s_dev, s_swap_view[i], NULL); s_swap_view[i] = VK_NULL_HANDLE; }
         if (s_swap) vkDestroySwapchainKHR(s_dev, s_swap, NULL);
         for (u32 b = 0; b < s_nblk; b++) if (s_blk[b].mem) { vkFreeMemory(s_dev, s_blk[b].mem, NULL); free(s_blk[b].fr); }
         memset(s_blk, 0, sizeof s_blk); s_nblk = 0;
@@ -2525,6 +2560,7 @@ int rsx_vulkan_engine_init(u32 width, u32 height, const char* title)
 void rsx_vulkan_engine_shutdown(void)
 {
     if (!s_active) return;
+    eng_warmup_stop();   /* its builders use the device */
     rsx_draw_engine_shutdown();
     rsx_draw_engine_set_backend(NULL);
     eng_shutdown(NULL);
