@@ -775,10 +775,20 @@ static float hdr_nits(const char* name)
     return v >= 10.0 && v <= 10000.0 ? (float)(v / 100.0) : 0.0f;
 }
 
+/* MetalFX's temporal upscaler is on ("two sizes" below): the scene drawn
+ * smaller; the frame's own scale, RSX_SCALE. */
+static int   s_eng_split;
+static float s_eng_out_scale = 1.0f;
+
 static void read_hdr_options(void)
 {
     const char* e = getenv("RSX_HDR");
     s_hdr_want = e && (atoi(e) > 0 || !strcasecmp(e, "on") || !strcasecmp(e, "true"));
+    if (s_hdr_want && s_eng_split) {   /* its highlight plane is the composite's size, which is the scene's here */
+        static int said;
+        if (!said++) fprintf(stderr, "[RSX metal] HDR stays off while MetalFX's temporal upscaling is on (RSX_UPSCALE=metalfx)\n");
+        s_hdr_want = 0;
+    }
     s_hdr_white_set = hdr_nits("RSX_HDR_WHITE");
     s_hdr_peak_set  = hdr_nits("RSX_HDR_PEAK");
     e = getenv("RSX_HDR_GAMMA");
@@ -2768,6 +2778,72 @@ static u32 s_eng_obj_gw[ENG_MAX_OBJECTS], s_eng_obj_gh[ENG_MAX_OBJECTS];
  * RSX_SCALE change (eng_rescale) makes it again from -- and the guest
  * textures with a mip chain (the ones anisotropic filtering is for). */
 static u32 s_eng_tgt_gw[ENG_MAX_OBJECTS], s_eng_tgt_gh[ENG_MAX_OBJECTS];
+/* "two sizes, and MetalFX's temporal upscaler" below: its state. */
+static int   s_eng_split_want = -1;    /* RSX_UPSCALE=metalfx at the start: the upscaler is the start's */
+static u32 s_eng_out[ENG_MAX_OBJECTS];   /* a display buffer's frame-size image; 0 none */
+/* Per display buffer, as the D3D12 engine's EngObj: presented (so a display
+ * buffer); this frame's draws go to `out`; `out` holds the newest whole
+ * image; the scene-sized one was drawn or cleared since the last present;
+ * ... by a draw with every channel enabled. */
+static u8  s_eng_disp[ENG_MAX_OBJECTS], s_eng_out_draw[ENG_MAX_OBJECTS], s_eng_out_cur[ENG_MAX_OBJECTS];
+static u8  s_eng_res_fresh[ENG_MAX_OBJECTS], s_eng_res_full[ENG_MAX_OBJECTS];
+static u32 s_eng_view_surface[ENG_MAX_OBJECTS];   /* a view's surface (eng_surface_view); 0 for the rest */
+static u32 s_eng_view_out[ENG_MAX_OBJECTS];       /* the same view of the surface's `out`, once made */
+/* The scene's depth target: the one the draws of the title's view that write
+ * depth use, and how many did since it last changed or was cleared; how many
+ * had gone into the copy kept this frame (ENG_REC_DEPTH_KEEP). A title may
+ * clear it between its world and its foreground (Unreal Engine 3 does): the
+ * copy the most draws went into is the scene's. Record time. */
+static u32 s_eng_zscene, s_eng_zdraws, s_eng_zkept;
+static u32 s_eng_present_no;   /* presents so far */
+/* The offset of the frame being recorded, in scene pixels (x right, y down:
+ * the picture moved by that much); Halton(2, 3) as long as FSR would ask:
+ * 8 x (frame / scene)^2 phases. */
+static float s_eng_jit_px[2];
+static u32 s_eng_jit_index;
+/* The last upscaled frame's view, and its present number + 1 (0: none). */
+static double s_eng_view_last[16], s_eng_xf_last[8];
+static u32 s_eng_view_last_frame;
+/* An upscale's numbers, made at record time for its encode: the rows of the
+ * motion matrix (x, y, w), the offset in scene pixels and in UV, and whether
+ * there is no frame before it to go on from. */
+typedef struct { float k[12]; float jit[2]; float jit_uv[2]; u32 rw, rh; int reset; } EngUpInfo;
+#define ENG_UP_INFOS 16u
+static EngUpInfo s_eng_up_info[ENG_UP_INFOS];
+static u32 s_eng_up_next;
+/* Encode time: the kept depth (MTL_DEPTH_FORMAT, the depth target's size),
+ * the motion (RG16Float, the scene's size), the scaler and its passes. */
+static id<MTLTexture> s_eng_zkeep, s_eng_mv;
+/* MetalFX's output: private storage, as it requires; copied into the frame-size
+ * image after, which a readback (a grab, the guest's) can read. */
+static id<MTLTexture> s_eng_tfx_out;
+static id<MTLLibrary> s_eng_up_lib;
+static id<MTLRenderPipelineState> s_eng_motion_pso;
+static id<MTLRenderPipelineState> s_eng_up_copy_pso;
+static MTLPixelFormat s_eng_up_copy_fmt;
+#if ENG_HAVE_METALFX
+static id<MTLFXTemporalScaler> s_eng_tfx;
+#endif
+static int s_eng_tfx_failed;   /* MetalFX could not be had: the upscale is a filtered enlargement */
+static u32 out_dim(u32 v) { u32 r = (u32)((float)v * s_eng_out_scale + 0.5f); return v && !r ? 1u : r; }
+
+
+/* RSX_UPSCALE=metalfx asks for it (the key the launcher's Upscaling row sets). */
+static int eng_up_wanted(void)
+{
+    const char* e = getenv("RSX_UPSCALE");
+    return e && !strcasecmp(e, "metalfx");
+}
+/* The scene's fraction of the frame: RSX_UPSCALE_QUALITY as the D3D12
+ * engine reads it, quality when unset; never below a third (MetalFX). */
+static float eng_up_fraction(void)
+{
+    const char* e = getenv("RSX_UPSCALE_QUALITY");
+    float f = (e && *e) ? rsx_render_fraction() : 1.0f / 1.5f;
+    if (f < 1.0f / 3.0f) f = 1.0f / 3.0f;
+    return f;
+}
+
 static u8  s_eng_obj_mipped[ENG_MAX_OBJECTS];
 /* MSAA (RSX_AA=msaa2|msaa4|msaa8): a target drawn by a multisampled pass has
  * a memoryless multisampled twin (eng_ms_twin). s_eng_pass_samples is the
@@ -2806,6 +2882,27 @@ static void eng_read_scale(void)
     }
     const char* m = getenv("RSX_SCALE_MIN");
     if (m && *m) s_eng_scale_min = (u32)atoi(m);
+    /* MetalFX's temporal upscaler: RSX_SCALE is the frame's size, the scene
+     * is drawn at its fraction of it. Chosen at the start; not with HDR. */
+    s_eng_out_scale = s_eng_scale;
+    if (s_eng_split_want < 0) {
+        s_eng_split_want = eng_up_wanted();
+        const char* h = getenv("RSX_HDR");
+        if (s_eng_split_want && h && (atoi(h) > 0 || !strcasecmp(h, "on") || !strcasecmp(h, "true"))) {
+            fprintf(stderr, "[RSX metal] MetalFX's temporal upscaling is off with HDR (RSX_HDR)\n");
+            s_eng_split_want = 0;
+        }
+    }
+    s_eng_split = s_eng_split_want;
+    if (s_eng_split) {
+        s_eng_scale = s_eng_out_scale * eng_up_fraction();
+        static float said = -1.0f;
+        if (said != s_eng_scale) {
+            said = s_eng_scale;
+            fprintf(stderr, "[RSX metal] MetalFX temporal upscaling: the scene at %.3g x the guest's size, the frame at %.3g\n",
+                    (double)s_eng_scale, (double)s_eng_out_scale);
+        }
+    }
 }
 /* Is a target of this guest size drawn at the internal resolution? */
 static int eng_scales(u32 w, u32 h)
@@ -2836,6 +2933,9 @@ typedef struct {
     MTLRenderPipelineDescriptor* pd;
     id<MTLRenderPipelineState>   pso_ms[2][3];
     u8                           zwrite;   /* its draws can write depth or stencil */
+    /* For "two sizes": colour attachment 0 written in every channel, blended;
+     * depth or stencil tested. */
+    u8                           wall0, blend0, ztest;
     /* An HLSL that writes the HDR highlight plane (an override's
      * rsx_hdr_plane, SV_TARGET1): its build with that plane as colour
      * attachment 1 -- [scaled] -- on first use; plane_failed, a build that
@@ -2881,7 +2981,11 @@ typedef enum {
     ENG_REC_DRAW, ENG_REC_CLEAR_COLOR, ENG_REC_CLEAR_DS, ENG_REC_DEPTH_RESOLVE, ENG_REC_COLOR_COPY,
     ENG_REC_CLEAR_DS_RECT,      /* a depth/stencil clear limited to clear_rect */
     ENG_REC_CLEAR_COLOR_RECT,   /* a colour clear limited to clear_rect */
-    ENG_REC_DEPTH_COLOR         /* depth_as_color: a depth target as colour texels */
+    ENG_REC_DEPTH_COLOR,        /* depth_as_color: a depth target as colour texels */
+    /* MetalFX's temporal upscaler ("two sizes" below) */
+    ENG_REC_DEPTH_KEEP,         /* the scene's depth (depth) copied, as it stands */
+    ENG_REC_RES_TO_OUT,         /* a display buffer (rt[0]) enlarged into its frame-size image (resolve_dst) */
+    ENG_REC_UPSCALE             /* the same by MetalFX, from this frame's scene, depth and motion */
 } EngRecKind;
 
 typedef struct {
@@ -2917,6 +3021,7 @@ typedef struct {
     /* Polygon offset in Metal's terms (setDepthBias:slopeScale:clamp:),
      * dynamic encoder state like the stencil reference. */
     float depth_bias, depth_slope;
+    u8    view;                 /* ENG_REC_DRAW: a draw of the title's view (g_rsx_view_draw) */
 } EngRecord;
 
 static EngRecord s_eng_rec[ENG_MAX_RECORDS];
@@ -3045,13 +3150,9 @@ static void eng_post_options(void)
     if (s_eng_vibrance < -1.0f) s_eng_vibrance = eng_vibrance_from(getenv("PS3_VIBRANCE"));
     if (s_eng_contrast < 0.0f) s_eng_contrast = eng_contrast_from(getenv("PS3_CONTRAST"));
     if (s_eng_upscale < 0) {
-        /* PS3_UPSCALE, or the launcher's Upscaling setting (RSX_UPSCALE, the
-         * key the other renderers' upscalers share) set to metalfx */
+        /* (RSX_UPSCALE=metalfx, the launcher's Upscaling, is MetalFX's
+         * temporal upscaler: "two sizes") */
         const char* e = getenv("PS3_UPSCALE");
-        if (!e || !*e) {
-            const char* r = getenv("RSX_UPSCALE");
-            if (r && !strcasecmp(r, "metalfx")) e = r;
-        }
         s_eng_upscale = (e && !strcasecmp(e, "metalfx"));
         if (e && *e && !s_eng_upscale && strcasecmp(e, "off") && strcmp(e, "0"))
             fprintf(stderr, "[RSX metal] PS3_UPSCALE=%s unknown (metalfx); off\n", e);
@@ -3450,12 +3551,14 @@ static void eng_buffer_release(void* user, u32 h)
     eng_collect_retired_buffers();
 }
 
+static void eng_split_release(u32 handle);   /* "two sizes" */
 static void eng_obj_release(void* user, u32 handle)
 {
     (void)user;
     if (!handle || handle > s_eng_obj_count || !s_eng_obj[handle - 1] ||
         s_eng_obj_retired[handle - 1]) return;
     s_eng_obj_retired[handle - 1] = 1;
+    eng_split_release(handle);   /* its frame-size image ("two sizes") */
     /* Any view cut from this object stops being valid with it. */
     for (u32 i = 0; i < s_eng_view_count; i++)
         if (s_eng_view[i].surface == handle) {
@@ -3974,6 +4077,7 @@ static u32 eng_surface_view(void* user, u32 surface, u32 remap, u32 rsx_format)
     const u32 handle = eng_obj_add(eng_make_view(t, remap, rsx_format));
     if (!handle) return 0;
     eng_obj_set_guest(handle, s_eng_obj_gw[surface - 1], s_eng_obj_gh[surface - 1]);
+    if (handle <= ENG_MAX_OBJECTS) { s_eng_view_surface[handle - 1] = surface; s_eng_view_out[handle - 1] = 0; }
     s_eng_view[s_eng_view_count].surface = surface;
     s_eng_view[s_eng_view_count].remap   = remap;
     s_eng_view[s_eng_view_count].format  = rsx_format;
@@ -5039,6 +5143,9 @@ static u32 eng_pipeline_create_locked(void* user, const char* vs_hlsl, const cha
     np.hdr_plane = strstr(ps_hlsl, "rsx_hdr_plane") != NULL;
     np.zwrite = (rs->depth_test && rs->depth_write) ||
                 (rs->stencil_enable && (rs->s_write_mask & 0xFFu));
+    np.wall0  = pd.colorAttachments[0].writeMask == MTLColorWriteMaskAll;
+    np.blend0 = pd.colorAttachments[0].blendingEnabled ? 1 : 0;
+    np.ztest  = rs->depth_test || rs->stencil_enable;
     /* CULL_FACE FRONT=0x0404 BACK=0x0405 FRONT_AND_BACK=0x0408 (front here,
      * as in the D3D12 engine); FRONT_FACE CW=0x0900 CCW=0x0901. */
     np.cull = MTLCullModeNone;
@@ -5259,6 +5366,676 @@ static void eng_set_depth_bias(void* user, float slope, float units, u32 depth_b
     s_eng_pending.depth_bias  = depth_bits == 16u ? units * 256.0f : units;
 }
 
+/* ---- two sizes, and MetalFX's temporal upscaler (RSX_UPSCALE=metalfx) --------
+ *
+ * As rsx_d3d12_engine.c's "two sizes" and "temporal". With the upscaler on,
+ * RSX_SCALE stays the frame's size (s_eng_out_scale) and every target is made
+ * at s_eng_scale = RSX_SCALE x the scene's fraction (RSX_UPSCALE_QUALITY;
+ * unset: quality, 1/1.5; at most 3 times smaller, MetalFX's limit). A display
+ * buffer -- a surface that has been presented -- then has a second image,
+ * `out`, at the frame's size: an object of its own whose guest size is the
+ * buffer's, so eng_obj_fx gives its draws the frame's scale. The buffer's
+ * first draw of a frame with every colour channel enabled that tests no depth
+ * or stencil moves its draws to `out` until its present. When that draw is
+ * the composite -- unblended, reading another target of the buffer's size --
+ * it is drawn at the scene's size as before, and MetalFX makes `out` from it:
+ * from the scene drawn with a sub-pixel offset that changes every frame
+ * (g_rsx_jitter, which the draw engine adds to the draws of the title's
+ * view), its depth, and each pixel's motion -- the camera's, from the depth
+ * and the view of this frame and the last (rsx_view_frame). The title's
+ * interface is then drawn into `out` at the frame's size. Otherwise (a menu,
+ * a movie) the frame moves to `out` with the scene-sized image enlarged into
+ * it if a draw had covered it, and the composite enlarges by its own reads.
+ *
+ * All of this is decided as the records are made: a draw's target and the
+ * textures it reads are rewritten there, and the records of their own -- the
+ * depth kept (ENG_REC_DEPTH_KEEP), the scene carried into `out`
+ * (ENG_REC_RES_TO_OUT), the upscale (ENG_REC_UPSCALE) -- go into the stream
+ * where they happen, so the pass encoder needs no change but to run them.
+ * Not with HDR (RSX_HDR: its highlight plane is the composite's own size) nor
+ * MSAA. A surface's own motion (the D3D12 engine's "object motion") is not
+ * drawn here yet: a character moving against the camera has the motion of
+ * what is behind it, which MetalFX's own checks mostly cover.
+ *
+ * MetalFX writes into a private texture of its own (it requires one), copied
+ * into `out` after, which a readback -- a grab, the guest's -- can read.
+ *
+ * Measured on an M1 Pro, Chapter 1 from the 100% save, still camera, against
+ * a 4x supersampled frame: RSX_SCALE=2 with the scene at 1/1.5 is 32-34 dB to
+ * the plain 2x frame's 37 and a Lanczos enlargement of the same scene's
+ * 30-31, at 47-56 fps where 2x ran 31-50. With the offset's sign turned
+ * (RSX_UP_JITTER_SIGN=-1,-1) it fell to 27-29: the D3D12 engine's sign is
+ * MetalFX's too.
+ *
+ * RSX_TEMPORAL_LOG=<present>: 40 frames' numbers from that one.
+ * RSX_TEMPORAL_SHOW=motion|depth: that in the frame instead of MetalFX's
+ * result (motion 0.5 grey at none, depth white near).
+ * RSX_UP_JITTER_SIGN=<x>,<y> (1 or -1): the offset's sign as MetalFX is given
+ * it, for a test, as in rsx_upscalers_d3d12.cpp. */
+static float eng_halton(u32 i, u32 base)
+{
+    float f = 1.0f, r = 0.0f;
+    while (i) { f /= (float)base; r += f * (float)(i % base); i /= base; }
+    return r;
+}
+/* The next frame's offset: after each present. */
+static void eng_jitter_next(void)
+{
+    if (!s_eng_split) {
+        s_eng_jit_px[0] = s_eng_jit_px[1] = 0.0f; g_rsx_jitter[0] = g_rsx_jitter[1] = 0.0f;
+        return;
+    }
+    const float ratio = s_eng_out_scale / s_eng_scale;
+    u32 phases = (u32)(8.0f * ratio * ratio + 0.5f);
+    if (phases < 8) phases = 8;
+    s_eng_jit_index = (s_eng_jit_index + 1u) % phases;
+    s_eng_jit_px[0] = eng_halton(s_eng_jit_index + 1u, 2) - 0.5f;
+    s_eng_jit_px[1] = eng_halton(s_eng_jit_index + 1u, 3) - 0.5f;
+    static int off = -1;   /* RSX_JITTER=0: the offsets left out (to tell their part in a fault) */
+    if (off < 0) { const char* e = getenv("RSX_JITTER"); off = e && e[0] == '0'; }
+    if (off) s_eng_jit_px[0] = s_eng_jit_px[1] = 0.0f;
+    const float rw = (float)sc_dim(s_width), rh = (float)sc_dim(s_height);
+    g_rsx_jitter[0] = 2.0f * s_eng_jit_px[0] / rw;
+    g_rsx_jitter[1] = -2.0f * s_eng_jit_px[1] / rh;
+}
+
+/* 4x4, row-major, column vectors (r = m * v). */
+static void eng_m4_mul(const double a[16], const double b[16], double out[16])
+{
+    double r[16];
+    for (int i = 0; i < 4; i++)
+        for (int j = 0; j < 4; j++) {
+            double v = 0.0;
+            for (int k = 0; k < 4; k++) v += a[i * 4 + k] * b[k * 4 + j];
+            r[i * 4 + j] = v;
+        }
+    memcpy(out, r, sizeof r);
+}
+static int eng_m4_inverse(const double m[16], double out[16])
+{
+    double a[4][8];
+    for (int i = 0; i < 4; i++)
+        for (int j = 0; j < 4; j++) { a[i][j] = m[i * 4 + j]; a[i][4 + j] = i == j ? 1.0 : 0.0; }
+    for (int c = 0; c < 4; c++) {
+        int piv = c;
+        for (int r = c + 1; r < 4; r++) if (fabs(a[r][c]) > fabs(a[piv][c])) piv = r;
+        if (fabs(a[piv][c]) < 1e-300) return 0;
+        if (piv != c) for (int j = 0; j < 8; j++) { const double t = a[c][j]; a[c][j] = a[piv][j]; a[piv][j] = t; }
+        const double d = 1.0 / a[c][c];
+        for (int j = 0; j < 8; j++) a[c][j] *= d;
+        for (int r = 0; r < 4; r++) {
+            if (r == c) continue;
+            const double f = a[r][c];
+            if (f != 0.0) for (int j = 0; j < 8; j++) a[r][j] -= f * a[c][j];
+        }
+    }
+    for (int i = 0; i < 4; i++) for (int j = 0; j < 4; j++) out[i * 4 + j] = a[i][4 + j];
+    return 1;
+}
+
+/* This frame's upscale numbers (EngUpInfo), from the view recorded so far:
+ * the matrix that takes (u, v, depth, 1) of this frame -- its offset taken
+ * out -- to the title's clip space, the world, the last frame's clip space
+ * and its host clip position, as eng_temporal_inputs makes it. -1 when the
+ * frame has no view: there is nothing to accumulate with. */
+static int eng_up_info_make(u32 rw, u32 rh)
+{
+    float vpf[16], pre[3], xff[8];
+    if (!rsx_view_frame(vpf, pre, xff)) return -1;
+    double m[16], xf[8];
+    /* The title's matrix is clip = x*c0 + y*c1 + z*c2 + w*c3: its transpose
+     * as a column-vector matrix, of a position moved by `pre` first. */
+    for (int i = 0; i < 4; i++) for (int j = 0; j < 4; j++) m[i * 4 + j] = (double)vpf[j * 4 + i];
+    for (int i = 0; i < 4; i++)
+        m[i * 4 + 3] += m[i * 4] * (double)pre[0] + m[i * 4 + 1] * (double)pre[1] + m[i * 4 + 2] * (double)pre[2];
+    for (int i = 0; i < 8; i++) xf[i] = (double)xff[i];
+    if (xf[0] == 0.0 || xf[1] == 0.0 || xf[2] == 0.0) return -1;
+    const int have_last = s_eng_view_last_frame && s_eng_view_last_frame == s_eng_present_no;
+    const double* ml = have_last ? s_eng_view_last : m;
+    const double* xl = have_last ? s_eng_xf_last : xf;
+    const double jx = (double)g_rsx_jitter[0], jy = (double)g_rsx_jitter[1];
+    const double uvd[16] = { 2.0, 0.0, 0.0, -1.0 - jx,
+                             0.0, -2.0, 0.0, 1.0 - jy,
+                             0.0, 0.0, 1.0, 0.0,
+                             0.0, 0.0, 0.0, 1.0 };
+    const double unxf[16] = { 1.0 / xf[0], 0.0, 0.0, -xf[4] / xf[0],
+                              0.0, 1.0 / xf[1], 0.0, -xf[5] / xf[1],
+                              0.0, 0.0, 1.0 / xf[2], -xf[6] / xf[2],
+                              0.0, 0.0, 0.0, 1.0 };
+    const double rexf[16] = { xl[0], 0.0, 0.0, xl[4],
+                              0.0, xl[1], 0.0, xl[5],
+                              0.0, 0.0, xl[2], xl[6],
+                              0.0, 0.0, 0.0, 1.0 };
+    double inv[16], a[16];
+    if (!eng_m4_inverse(m, inv)) return -1;
+    eng_m4_mul(unxf, uvd, a);
+    eng_m4_mul(inv, a, a);
+    eng_m4_mul(ml, a, a);
+    eng_m4_mul(rexf, a, a);
+    const u32 id = s_eng_up_next++ % ENG_UP_INFOS;
+    EngUpInfo* u = &s_eng_up_info[id];
+    for (int j = 0; j < 4; j++) { u->k[j] = (float)a[j]; u->k[4 + j] = (float)a[4 + j]; u->k[8 + j] = (float)a[12 + j]; }
+    u->jit[0] = s_eng_jit_px[0]; u->jit[1] = s_eng_jit_px[1];
+    u->jit_uv[0] = s_eng_jit_px[0] / (float)rw; u->jit_uv[1] = s_eng_jit_px[1] / (float)rh;
+    u->rw = rw; u->rh = rh;
+    u->reset = !have_last;
+    memcpy(s_eng_view_last, m, sizeof s_eng_view_last);
+    memcpy(s_eng_xf_last, xf, sizeof s_eng_xf_last);
+    s_eng_view_last_frame = s_eng_present_no + 1u;
+    { static int lg = -1; static u32 from;
+      if (lg < 0) { const char* e = getenv("RSX_TEMPORAL_LOG"); lg = e ? 40 : 0; from = e ? (u32)atoi(e) : 0; }
+      if (lg > 0 && s_eng_present_no >= from && lg--)
+          fprintf(stderr, "[temporal] present %u: scene %ux%u, offset %.3f %.3f, reset %d, motion rows x (%.4g %.4g %.4g %.4g) "
+                          "y (%.4g %.4g %.4g %.4g) w (%.4g %.4g %.4g %.4g)\n",
+                  s_eng_present_no, rw, rh, (double)u->jit[0], (double)u->jit[1], u->reset,
+                  a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[12], a[13], a[14], a[15]); }
+    return (int)id;
+}
+
+/* A display buffer's frame-size image (see the top): made at its first use,
+ * at the frame's size, with the buffer's format; a clear of it goes into the
+ * stream ahead of the record just made, so what no draw covers is black. */
+static u32 eng_out_ready(u32 dh)
+{
+    if (s_eng_out[dh - 1]) return s_eng_out[dh - 1];
+    id<MTLTexture> t = eng_obj(dh);
+    const u32 gw = s_eng_tgt_gw[dh - 1], gh = s_eng_tgt_gh[dh - 1];
+    if (!t || !gw || !gh || s_eng_rec_count >= ENG_MAX_RECORDS) return 0;
+    const u32 w = out_dim(gw), h = out_dim(gh);
+    MTLTextureDescriptor* td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:[t pixelFormat]
+                                                                                   width:w height:h mipmapped:NO];
+    td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite |
+               MTLTextureUsagePixelFormatView;
+    td.storageMode = [t storageMode];   /* as the buffer's: a readback (a grab, the guest's) reads it with getBytes */
+    const u32 oh = eng_obj_add([s_dev newTextureWithDescriptor:td]);
+    if (!oh) return 0;
+    eng_obj_set_guest(oh, gw, gh);
+    s_eng_out[dh - 1] = oh;
+    s_eng_out_cur[dh - 1] = 0;
+    /* its clear, before the record just made */
+    s_eng_rec[s_eng_rec_count] = s_eng_rec[s_eng_rec_count - 1];
+    EngRecord* c = &s_eng_rec[s_eng_rec_count - 1];
+    s_eng_rec_count++;
+    memset(c, 0, sizeof *c);
+    c->kind = ENG_REC_CLEAR_COLOR;
+    c->rt[0] = oh;
+    c->nrt = 1;
+    fprintf(stderr, "[rsx engine/metal] display buffer %ux%u: the frame at %ux%u, the scene at %lux%lu\n",
+            gw, gh, w, h, (unsigned long)[t width], (unsigned long)[t height]);
+    return oh;
+}
+
+/* Whether a read of this display buffer means its frame-size image now: after
+ * this frame's draws moved to it, or while nothing has touched the scene-sized
+ * one since the last present. */
+static int eng_reads_out(u32 dh)
+{
+    const u32 k = dh - 1;
+    return s_eng_out[k] && (s_eng_out_draw[k] || (s_eng_out_cur[k] && !s_eng_res_fresh[k]));
+}
+/* A texture a draw reads: a display buffer, or a view of one, whose frame is
+ * in its frame-size image reads that image (the same view of it). */
+static u32 eng_read_handle(u32 h)
+{
+    if (!h || h > ENG_MAX_OBJECTS) return h;
+    if (s_eng_disp[h - 1]) return eng_reads_out(h) ? s_eng_out[h - 1] : h;
+    const u32 sf = s_eng_view_surface[h - 1];
+    if (!sf || !s_eng_disp[sf - 1] || !eng_reads_out(sf)) return h;
+    if (s_eng_view_out[h - 1]) return s_eng_view_out[h - 1];
+    for (u32 i = 0; i < s_eng_view_count; i++)
+        if (s_eng_view[i].view == h) {
+            id<MTLTexture> o = eng_obj(s_eng_out[sf - 1]);
+            const u32 v = o ? eng_obj_add(eng_make_view(o, s_eng_view[i].remap, s_eng_view[i].format)) : 0;
+            if (!v) return h;
+            eng_obj_set_guest(v, s_eng_tgt_gw[sf - 1], s_eng_tgt_gh[sf - 1]);
+            s_eng_view_out[h - 1] = v;
+            return v;
+        }
+    return h;
+}
+/* The surface a texture handle shows: itself, or a view's. */
+static u32 eng_surface_of(u32 h)
+{
+    if (!h || h > ENG_MAX_OBJECTS) return 0;
+    return s_eng_view_surface[h - 1] ? s_eng_view_surface[h - 1] : h;
+}
+
+/* A record of its own, just before the last one; NULL with no room. */
+static EngRecord* eng_rec_before_last(void)
+{
+    if (!s_eng_rec_count || s_eng_rec_count >= ENG_MAX_RECORDS) return NULL;
+    s_eng_rec[s_eng_rec_count] = s_eng_rec[s_eng_rec_count - 1];
+    EngRecord* r = &s_eng_rec[s_eng_rec_count - 1];
+    s_eng_rec_count++;
+    memset(r, 0, sizeof *r);
+    return r;
+}
+/* The scene's depth kept, as it stands, if more of the view went into it than
+ * into the copy so far: a record ahead of the last one. */
+static void eng_depth_keep_before_last(void)
+{
+    if (!s_eng_zscene || s_eng_zdraws <= s_eng_zkept) return;
+    EngRecord* k = eng_rec_before_last();
+    if (!k) return;
+    k->kind = ENG_REC_DEPTH_KEEP;
+    k->depth = s_eng_zscene;
+    s_eng_zkept = s_eng_zdraws;
+}
+
+/* The draw just recorded (the last record), as the top says. */
+static void eng_split_draw(void)
+{
+    EngRecord* r = &s_eng_rec[s_eng_rec_count - 1];
+    r->view = (u8)g_rsx_view_draw;
+    if (!s_eng_split) return;
+    for (u32 u = 0; u < RSX_BE_MAX_TEXTURES; u++) r->tex[u] = eng_read_handle(r->tex[u]);
+    for (u32 u = 0; u < RSX_BE_MAX_VERTEX_TEXTURES; u++) r->vtex[u] = eng_read_handle(r->vtex[u]);
+    const EngPipeline* p = (r->pipeline && r->pipeline <= s_eng_pipe_count) ? &s_eng_pipe[r->pipeline - 1] : NULL;
+    const u32 dh = (r->nrt == 1 && r->rt[0] <= ENG_MAX_OBJECTS) ? r->rt[0] : 0;
+    const int disp = dh && s_eng_disp[dh - 1];
+    if (r->view && r->depth && r->nrt && p && p->zwrite && !(disp && s_eng_out_draw[dh - 1])) {
+        if (r->depth != s_eng_zscene) s_eng_zdraws = 0;
+        s_eng_zscene = r->depth;
+        s_eng_zdraws++;
+    }
+    if (!disp || !p) return;
+    const u32 k = dh - 1;
+    if (!s_eng_out_draw[k]) {
+        /* tested against a depth target: a pass of the scene, whatever it writes */
+        if (!p->wall0 || (r->depth && p->ztest)) {
+            s_eng_res_fresh[k] = 1;
+            if (p->wall0) s_eng_res_full[k] = 1;
+            return;
+        }
+        if (!eng_out_ready(dh)) return;
+        r = &s_eng_rec[s_eng_rec_count - 1];   /* (a clear of `out` went in before it) */
+        /* the composite: unblended, reading another colour target of the buffer's size */
+        int composite = 0;
+        if (!p->blend0)
+            for (u32 u = 0; u < RSX_BE_MAX_TEXTURES && !composite; u++) {
+                const u32 sf = eng_surface_of(r->tex[u]);
+                composite = sf && sf != dh && sf != s_eng_out[k] && s_eng_tgt_gw[sf - 1] == s_eng_tgt_gw[k] &&
+                            s_eng_tgt_gh[sf - 1] == s_eng_tgt_gh[k];
+            }
+        if (composite && s_eng_rec_count + 2 <= ENG_MAX_RECORDS) {
+            id<MTLTexture> res = eng_obj(dh);
+            const int id = res ? eng_up_info_make((u32)[res width], (u32)[res height]) : -1;
+            if (id >= 0) {
+                eng_depth_keep_before_last();
+                EngRecord* u = &s_eng_rec[s_eng_rec_count++];
+                memset(u, 0, sizeof *u);
+                u->kind = ENG_REC_UPSCALE;
+                u->rt[0] = dh;
+                u->resolve_dst = s_eng_out[k];
+                u->clear_flags = (u32)id;
+                s_eng_out_draw[k] = s_eng_out_cur[k] = 1;
+                return;   /* the composite itself stays at the scene's size */
+            }
+        }
+        if (s_eng_res_full[k] && !composite) {   /* (a composite covers it all) */
+            EngRecord* c = eng_rec_before_last();
+            if (c) { c->kind = ENG_REC_RES_TO_OUT; c->rt[0] = dh; c->resolve_dst = s_eng_out[k]; }
+            r = &s_eng_rec[s_eng_rec_count - 1];
+        }
+        s_eng_out_draw[k] = s_eng_out_cur[k] = 1;
+    }
+    r->rt[0] = s_eng_out[k];
+    r->depth = 0;
+}
+
+/* The clear just recorded (the last record). */
+static void eng_split_clear(void)
+{
+    if (!s_eng_split) return;
+    EngRecord* r = &s_eng_rec[s_eng_rec_count - 1];
+    if (r->kind == ENG_REC_CLEAR_COLOR || r->kind == ENG_REC_CLEAR_COLOR_RECT) {
+        const u32 dh = r->rt[0];
+        if (!dh || dh > ENG_MAX_OBJECTS || !s_eng_disp[dh - 1]) return;
+        if (s_eng_out_draw[dh - 1]) r->rt[0] = s_eng_out[dh - 1];
+        else s_eng_res_fresh[dh - 1] = 1;
+    } else if ((r->kind == ENG_REC_CLEAR_DS || r->kind == ENG_REC_CLEAR_DS_RECT) &&
+               r->depth == s_eng_zscene && (r->clear_flags & RSX_BE_CLEAR_DEPTH)) {
+        eng_depth_keep_before_last();
+        s_eng_zdraws = 0;
+    }
+}
+
+/* The surface a present or a readback takes: its frame-size image while that
+ * holds the frame. */
+static u32 eng_frame_handle(u32 surface)
+{
+    if (!s_eng_split || !surface || surface > ENG_MAX_OBJECTS) return surface;
+    return (s_eng_out[surface - 1] && s_eng_out_cur[surface - 1]) ? s_eng_out[surface - 1] : surface;
+}
+
+/* A present of `surface` (record time, after the frame's records): it is a
+ * display buffer from now on, and the next frame starts afresh. */
+static void eng_split_presented(u32 surface)
+{
+    s_eng_present_no++;
+    s_eng_zdraws = s_eng_zkept = 0;
+    eng_jitter_next();
+    if (!surface || surface > ENG_MAX_OBJECTS) return;
+    const u32 k = surface - 1;
+    s_eng_disp[k] = 1;
+    s_eng_out_draw[k] = s_eng_res_fresh[k] = s_eng_res_full[k] = 0;
+}
+
+/* Before the present: a frame drawn whole into the scene-sized image, which
+ * never moved to `out`, is that image. */
+static void eng_split_presenting(u32 surface)
+{
+    if (!s_eng_split || !surface || surface > ENG_MAX_OBJECTS) return;
+    const u32 k = surface - 1;
+    if (s_eng_res_full[k] && !s_eng_out_draw[k]) s_eng_out_cur[k] = 0;
+}
+
+/* An object let go: its frame-size image and that image's views go with it. */
+static void eng_split_release(u32 handle)
+{
+    if (!handle || handle > ENG_MAX_OBJECTS) return;
+    const u32 k = handle - 1, o = s_eng_out[k], vo = s_eng_view_out[k];
+    s_eng_out[k] = 0; s_eng_view_out[k] = 0; s_eng_view_surface[k] = 0;
+    s_eng_disp[k] = s_eng_out_draw[k] = s_eng_out_cur[k] = s_eng_res_fresh[k] = s_eng_res_full[k] = 0;
+    if (o) eng_obj_release(NULL, o);
+    if (vo) eng_obj_release(NULL, vo);
+}
+
+/* Every frame-size image let go (a live RSX_SCALE change: eng_rescale), made
+ * again at the new size on use; the scaler is made again for it too. */
+static void eng_split_drop(void)
+{
+    for (u32 k = 0; k < s_eng_obj_count && k < ENG_MAX_OBJECTS; k++) {
+        const u32 o = s_eng_out[k], vo = s_eng_view_out[k];
+        s_eng_out[k] = 0; s_eng_view_out[k] = 0;
+        s_eng_out_draw[k] = s_eng_out_cur[k] = 0;
+        if (o) eng_obj_release(NULL, o);
+        if (vo) eng_obj_release(NULL, vo);
+    }
+    s_eng_zkeep = nil; s_eng_mv = nil; s_eng_tfx_out = nil;
+#if ENG_HAVE_METALFX
+    s_eng_tfx = nil;
+#endif
+}
+
+/* The passes: the camera's motion from the kept depth (eng_motion_fs, as
+ * rsx_temporal_passes.h's ps_motion: k0, k1, k2 the rows for x, y, w; k3.xy
+ * the offset in UV; k4.xy the scene's size, k4.zw its inverse), and a
+ * filtered enlargement. */
+static const char* kEngUpMSL =
+"#include <metal_stdlib>\n"
+"using namespace metal;\n"
+"struct UOut { float4 pos [[position]]; float2 uv; };\n"
+"vertex UOut eng_up_vs(uint vid [[vertex_id]]) {\n"
+"    float2 p = float2((vid << 1) & 2, vid & 2);\n"
+"    UOut o; o.pos = float4(p * 2.0 - 1.0, 0.0, 1.0); o.uv = float2(p.x, 1.0 - p.y); return o;\n"
+"}\n"
+"struct MotionK { float4 k0, k1, k2, k3, k4; };\n"
+"fragment float4 eng_motion_fs(UOut i [[stage_in]], depth2d<float> z [[texture(0)]],\n"
+"                              constant MotionK& k [[buffer(0)]]) {\n"
+"    const uint2 p = uint2(i.pos.xy);\n"
+"    const float d = z.read(p);\n"
+"    const float2 uv = (float2(p) + 0.5) * k.k4.zw;\n"
+"    const float4 h = float4(uv, d, 1.0);\n"
+"    const float w = dot(k.k2, h);\n"
+"    if (w <= 1e-6) return float4(0.0);\n"
+"    const float2 prev = float2(dot(k.k0, h), dot(k.k1, h)) / w * float2(0.5, -0.5) + 0.5;\n"
+"    return float4(prev - (uv - k.k3.xy), 0.0, 0.0);\n"
+"}\n"
+"/* RSX_TEMPORAL_SHOW: the motion, 0.5 grey at none and 1/16 per scene pixel; the depth, 0 white */\n"
+"fragment float4 eng_motion_show_fs(UOut i [[stage_in]], texture2d<float> mv [[texture(0)]],\n"
+"                                   constant float4& k [[buffer(0)]]) {\n"
+"    const float2 m = mv.read(uint2(i.uv * k.xy)).xy * k.xy;\n"
+"    return float4(0.5 + m.x / 16.0, 0.5 + m.y / 16.0, 0.5, 1.0);\n"
+"}\n"
+"fragment float4 eng_depth_show_fs(UOut i [[stage_in]], depth2d<float> z [[texture(0)]],\n"
+"                                  constant float4& k [[buffer(0)]]) {\n"
+"    const float d = z.read(uint2(i.uv * k.xy));\n"
+"    const float v = pow(saturate(1.0 - d) * 64.0, 0.5);\n"
+"    return float4(v, v, v, 1.0);\n"
+"}\n"
+"fragment float4 eng_up_copy_fs(UOut i [[stage_in]], texture2d<float> src [[texture(0)]],\n"
+"                               sampler s [[sampler(0)]]) {\n"
+"    return src.sample(s, i.uv);\n"
+"}\n";
+
+static int eng_up_lib_ready(void)
+{
+    if (s_eng_up_lib) return 1;
+    static int failed;
+    if (failed) return 0;
+    NSError* err = nil;
+    s_eng_up_lib = [s_dev newLibraryWithSource:@(kEngUpMSL) options:nil error:&err];
+    if (s_eng_up_lib) {
+        MTLRenderPipelineDescriptor* pd = [MTLRenderPipelineDescriptor new];
+        pd.vertexFunction   = [s_eng_up_lib newFunctionWithName:@"eng_up_vs"];
+        pd.fragmentFunction = [s_eng_up_lib newFunctionWithName:@"eng_motion_fs"];
+        pd.colorAttachments[0].pixelFormat = MTLPixelFormatRG16Float;
+        s_eng_motion_pso = [s_dev newRenderPipelineStateWithDescriptor:pd error:&err];
+    }
+    if (!s_eng_up_lib || !s_eng_motion_pso) {
+        failed = 1;
+        s_eng_up_lib = nil;
+        fprintf(stderr, "[rsx engine/metal] the upscaler's passes failed to build: %s\n",
+                err ? [[err localizedDescription] UTF8String] : "?");
+        return 0;
+    }
+    return 1;
+}
+static id<MTLRenderPipelineState> eng_up_copy_pso(MTLPixelFormat fmt)
+{
+    if (s_eng_up_copy_pso && s_eng_up_copy_fmt == fmt) return s_eng_up_copy_pso;
+    if (!eng_up_lib_ready()) return nil;
+    MTLRenderPipelineDescriptor* pd = [MTLRenderPipelineDescriptor new];
+    pd.vertexFunction   = [s_eng_up_lib newFunctionWithName:@"eng_up_vs"];
+    pd.fragmentFunction = [s_eng_up_lib newFunctionWithName:@"eng_up_copy_fs"];
+    pd.colorAttachments[0].pixelFormat = fmt;
+    NSError* err = nil;
+    s_eng_up_copy_pso = [s_dev newRenderPipelineStateWithDescriptor:pd error:&err];
+    s_eng_up_copy_fmt = fmt;
+    return s_eng_up_copy_pso;
+}
+static id<MTLTexture> eng_up_texture(id<MTLTexture> cur, MTLPixelFormat fmt, NSUInteger w, NSUInteger h,
+                                     MTLTextureUsage usage)
+{
+    if (cur && [cur width] == w && [cur height] == h && [cur pixelFormat] == fmt) return cur;
+    MTLTextureDescriptor* td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmt width:w height:h mipmapped:NO];
+    td.usage = usage;
+    td.storageMode = MTLStorageModePrivate;
+    return [s_dev newTextureWithDescriptor:td];
+}
+
+/* ENG_REC_DEPTH_KEEP: the scene's depth as it stands, copied. */
+static void eng_encode_depth_keep(id<MTLCommandBuffer> cb, const EngRecord* r)
+{
+    id<MTLTexture> z = eng_obj(r->depth);
+    if (!z || [z pixelFormat] != MTL_DEPTH_FORMAT) return;
+    s_eng_zkeep = eng_up_texture(s_eng_zkeep, MTL_DEPTH_FORMAT, [z width], [z height], MTLTextureUsageShaderRead);
+    id<MTLBlitCommandEncoder> b = s_eng_zkeep ? [cb blitCommandEncoder] : nil;
+    if (!b) return;
+    [b copyFromTexture:z toTexture:s_eng_zkeep];
+    [b endEncoding];
+}
+
+/* ENG_REC_RES_TO_OUT (and an upscale that cannot run): a display buffer's
+ * scene-sized image into its frame-size one, read filtered. */
+static void eng_encode_res_to_out(id<MTLCommandBuffer> cb, u32 src_h, u32 dst_h)
+{
+    id<MTLTexture> src = eng_obj(src_h), dst = eng_obj(dst_h);
+    id<MTLRenderPipelineState> pso = (src && dst) ? eng_up_copy_pso([dst pixelFormat]) : nil;
+    if (!pso) return;
+    MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
+    rp.colorAttachments[0].texture     = dst;
+    rp.colorAttachments[0].loadAction  = MTLLoadActionDontCare;
+    rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+    id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:rp];
+    if (!e) return;
+    [e setRenderPipelineState:pso];
+    [e setFragmentTexture:src atIndex:0];
+    [e setFragmentSamplerState:s_eng_linear_sampler atIndex:0];
+    [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [e endEncoding];
+}
+
+#if ENG_HAVE_METALFX
+/* MTLFXTemporalScalerDescriptor, from the system's MetalFX; Nil where there is none. */
+static Class eng_metalfx_temporal_class(void)
+{
+    static Class cls;
+    static int tried;
+    if (!tried) {
+        tried = 1;
+        if (dlopen("/System/Library/Frameworks/MetalFX.framework/MetalFX", RTLD_LAZY | RTLD_LOCAL))
+            cls = NSClassFromString(@"MTLFXTemporalScalerDescriptor");
+    }
+    return cls;
+}
+static void eng_tfx_off(const char* why)
+{
+    s_eng_tfx_failed = 1;
+    s_eng_tfx = nil;
+    fprintf(stderr, "[rsx engine/metal] MetalFX temporal upscaling unavailable (%s): the scene is enlarged plainly\n", why);
+}
+/* The scaler for these images, made (again) when a size or format changes;
+ *fresh: it was just made, so it has no history. */
+static id<MTLFXTemporalScaler> eng_tfx(id<MTLTexture> res, id<MTLTexture> out, int* fresh) API_AVAILABLE(macos(13.0))
+{
+    id<MTLFXTemporalScaler> sc = s_eng_tfx;
+    *fresh = 0;
+    if (sc && [sc inputWidth] == [res width] && [sc inputHeight] == [res height] && [sc outputWidth] == [out width] &&
+        [sc outputHeight] == [out height] && [sc colorTextureFormat] == [res pixelFormat] &&
+        [sc outputTextureFormat] == [out pixelFormat] && [sc depthTextureFormat] == [s_eng_zkeep pixelFormat])
+        return sc;
+    s_eng_tfx = nil;
+    Class c = eng_metalfx_temporal_class();
+    if (!c) { eng_tfx_off("MetalFX not found"); return nil; }
+    if (![c supportsDevice:s_dev]) { eng_tfx_off("not supported on this GPU"); return nil; }
+    MTLFXTemporalScalerDescriptor* d = [c new];
+    d.colorTextureFormat  = [res pixelFormat];
+    d.depthTextureFormat  = [s_eng_zkeep pixelFormat];
+    d.motionTextureFormat = MTLPixelFormatRG16Float;
+    d.outputTextureFormat = [out pixelFormat];
+    d.inputWidth   = [res width];
+    d.inputHeight  = [res height];
+    d.outputWidth  = [out width];
+    d.outputHeight = [out height];
+    d.autoExposureEnabled = NO;
+    sc = [d newTemporalScalerWithDevice:s_dev];
+    if (!sc) { eng_tfx_off("no temporal scaler for these sizes and formats"); return nil; }
+    if (([res usage] & [sc colorTextureUsage]) != [sc colorTextureUsage] ||
+        ([s_eng_zkeep usage] & [sc depthTextureUsage]) != [sc depthTextureUsage]) {
+        eng_tfx_off("an image it is given cannot be used by it");
+        return nil;
+    }
+    fprintf(stderr, "[RSX metal] MetalFX temporal upscaling %lux%lu -> %lux%lu\n", (unsigned long)[res width],
+            (unsigned long)[res height], (unsigned long)[out width], (unsigned long)[out height]);
+    s_eng_tfx = sc;
+    *fresh = 1;
+    return sc;
+}
+#endif
+
+/* ENG_REC_UPSCALE: the frame-size image (resolve_dst) made by MetalFX from the
+ * scene-sized one (rt[0]) the composite was just drawn into, its kept depth
+ * and its motion; enlarged plainly when that cannot be. */
+static void eng_encode_upscale(id<MTLCommandBuffer> cb, const EngRecord* r)
+{
+    id<MTLTexture> res = eng_obj(r->rt[0]), out = eng_obj(r->resolve_dst);
+    if (!res || !out) return;
+#if ENG_HAVE_METALFX
+    if (@available(macOS 13.0, *)) {
+        const EngUpInfo* u = &s_eng_up_info[r->clear_flags % ENG_UP_INFOS];
+        if (!s_eng_tfx_failed && s_eng_zkeep && [s_eng_zkeep width] >= u->rw && [s_eng_zkeep height] >= u->rh &&
+            [res width] == u->rw && [res height] == u->rh && eng_up_lib_ready()) {
+            s_eng_mv = eng_up_texture(s_eng_mv, MTLPixelFormatRG16Float, u->rw, u->rh,
+                                      MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
+            int fresh = 0;
+            id<MTLFXTemporalScaler> sc = s_eng_mv ? eng_tfx(res, out, &fresh) : nil;
+            if (sc) {
+                MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
+                rp.colorAttachments[0].texture     = s_eng_mv;
+                rp.colorAttachments[0].loadAction  = MTLLoadActionDontCare;
+                rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+                id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:rp];
+                if (e) {
+                    const float k[20] = { u->k[0], u->k[1], u->k[2], u->k[3],
+                                          u->k[4], u->k[5], u->k[6], u->k[7],
+                                          u->k[8], u->k[9], u->k[10], u->k[11],
+                                          u->jit_uv[0], u->jit_uv[1], 0.0f, 0.0f,
+                                          (float)u->rw, (float)u->rh, 1.0f / (float)u->rw, 1.0f / (float)u->rh };
+                    [e setRenderPipelineState:s_eng_motion_pso];
+                    [e setFragmentTexture:s_eng_zkeep atIndex:0];
+                    [e setFragmentBytes:k length:sizeof k atIndex:0];
+                    [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+                    [e endEncoding];
+                    /* RSX_TEMPORAL_SHOW=motion|depth: that, in the frame, instead of MetalFX's result */
+                    static int show = -1;
+                    if (show < 0) { const char* v = getenv("RSX_TEMPORAL_SHOW"); show = !v ? 0 : !strcmp(v, "motion") ? 1 : !strcmp(v, "depth") ? 2 : 0; }
+                    if (show) {
+                        static id<MTLRenderPipelineState> sp[3];
+                        if (!sp[show]) {
+                            MTLRenderPipelineDescriptor* pd = [MTLRenderPipelineDescriptor new];
+                            pd.vertexFunction   = [s_eng_up_lib newFunctionWithName:@"eng_up_vs"];
+                            pd.fragmentFunction = [s_eng_up_lib newFunctionWithName:show == 1 ? @"eng_motion_show_fs" : @"eng_depth_show_fs"];
+                            pd.colorAttachments[0].pixelFormat = [out pixelFormat];
+                            sp[show] = [s_dev newRenderPipelineStateWithDescriptor:pd error:nil];
+                        }
+                        MTLRenderPassDescriptor* sr = [MTLRenderPassDescriptor renderPassDescriptor];
+                        sr.colorAttachments[0].texture = out;
+                        sr.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+                        sr.colorAttachments[0].storeAction = MTLStoreActionStore;
+                        id<MTLRenderCommandEncoder> se = sp[show] ? [cb renderCommandEncoderWithDescriptor:sr] : nil;
+                        if (se) {
+                            const float sk[4] = { (float)u->rw, (float)u->rh, 0.0f, 0.0f };
+                            [se setRenderPipelineState:sp[show]];
+                            [se setFragmentTexture:(show == 1 ? s_eng_mv : s_eng_zkeep) atIndex:0];
+                            [se setFragmentBytes:sk length:sizeof sk atIndex:0];
+                            [se drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+                            [se endEncoding];
+                            return;
+                        }
+                    }
+                    static int sx = 0, sy = 0;   /* RSX_UP_JITTER_SIGN=<x>,<y> */
+                    if (!sx) {
+                        sx = sy = 1;
+                        const char* js = getenv("RSX_UP_JITTER_SIGN");
+                        if (js && *js) {
+                            sx = atoi(js) < 0 ? -1 : 1;
+                            const char* c = strchr(js, ',');
+                            sy = c && atoi(c + 1) < 0 ? -1 : 1;
+                        }
+                    }
+                    s_eng_tfx_out = eng_up_texture(s_eng_tfx_out, [out pixelFormat], [out width], [out height],
+                                                   [sc outputTextureUsage] | MTLTextureUsageShaderRead);
+                    if (!s_eng_tfx_out) goto plain;
+                    sc.colorTexture        = res;
+                    sc.depthTexture        = s_eng_zkeep;
+                    sc.motionTexture       = s_eng_mv;
+                    sc.outputTexture       = s_eng_tfx_out;
+                    sc.inputContentWidth   = u->rw;
+                    sc.inputContentHeight  = u->rh;
+                    sc.jitterOffsetX       = u->jit[0] * (float)sx;
+                    sc.jitterOffsetY       = u->jit[1] * (float)sy;
+                    sc.motionVectorScaleX  = (float)u->rw;   /* the motion is in UV */
+                    sc.motionVectorScaleY  = (float)u->rh;
+                    sc.depthReversed       = NO;
+                    sc.reset               = u->reset || fresh;
+                    [sc encodeToCommandBuffer:cb];
+                    id<MTLBlitCommandEncoder> b = [cb blitCommandEncoder];
+                    if (b) {
+                        [b copyFromTexture:s_eng_tfx_out toTexture:out];
+                        [b endEncoding];
+                    }
+                    return;
+                }
+            }
+        }
+    }
+plain:
+#endif
+    eng_encode_res_to_out(cb, r->rt[0], r->resolve_dst);
+}
+
 static void eng_draw(void* user, rsx_topology topology, const void* vertices,
                      u32 vertex_count, u32 stride, const u32* indices,
                      u32 index_count)
@@ -5289,6 +6066,7 @@ static void eng_draw(void* user, rsx_topology topology, const void* vertices,
     r->ib_off       = ib_off;
     r->index_count  = indices ? index_count : 0;
     r->vis          = s_vis_cur;
+    eng_split_draw();
 }
 
 static void eng_draw_buffer(void* user, rsx_topology topology, u32 buffer,
@@ -5309,6 +6087,7 @@ static void eng_draw_buffer(void* user, rsx_topology topology, u32 buffer,
     r->ib_off       = ib_off;
     r->index_count  = index_count;
     r->vis          = s_vis_cur;
+    eng_split_draw();
 }
 
 static void eng_clear_color(void* user, u32 surface, const float rgba[4])
@@ -5327,6 +6106,7 @@ static void eng_clear_color(void* user, u32 surface, const float rgba[4])
     r->rt[0] = surface;
     r->nrt   = 1;
     memcpy(r->clear_rgba, rgba, sizeof r->clear_rgba);
+    eng_split_clear();
 }
 
 static void eng_clear_depth_stencil(void* user, u32 depth, u32 flags,
@@ -5341,6 +6121,7 @@ static void eng_clear_depth_stencil(void* user, u32 depth, u32 flags,
     r->clear_flags = flags;
     r->clear_depth = depth_value;
     r->clear_stencil = stencil;
+    eng_split_clear();
 }
 
 /* A colour clear limited to a rectangle in guest pixels (the scissor): a
@@ -5373,6 +6154,7 @@ static void eng_clear_depth_stencil_rect(void* user, u32 depth, u32 flags,
     r->clear_depth = depth_value;
     r->clear_stencil = stencil;
     r->clear_rect[0] = x; r->clear_rect[1] = y; r->clear_rect[2] = w; r->clear_rect[3] = h;
+    eng_split_clear();
 }
 
 /* A depth/stencil clear of a rectangle: a pass over the target alone that
@@ -5432,6 +6214,7 @@ static NSString* const kEngMsReloadMSL = @
 
 static u32 eng_ms_samples(void)
 {
+    if (s_eng_split) return 1;   /* MetalFX's temporal upscaling: no MSAA, as the D3D12 engine's upscalers */
     const int m = rsx_aa_mode();
     u32 n = (m == 2 || m == 4 || m == 8) ? (u32)m : 1;
     if (n > 1 && !s_eng_ms_lib_tried) {
@@ -5934,6 +6717,20 @@ static void eng_encode_records(id<MTLCommandBuffer> cb, id<MTLBuffer> stage)
             eng_encode_clear_color_rect(cb, &s_eng_rec[i++]);
             continue;
         }
+        /* MetalFX's temporal upscaler's ("two sizes") */
+        if (s_eng_rec[i].kind == ENG_REC_DEPTH_KEEP) {
+            eng_encode_depth_keep(cb, &s_eng_rec[i++]);
+            continue;
+        }
+        if (s_eng_rec[i].kind == ENG_REC_RES_TO_OUT) {
+            const EngRecord* r = &s_eng_rec[i++];
+            eng_encode_res_to_out(cb, r->rt[0], r->resolve_dst);
+            continue;
+        }
+        if (s_eng_rec[i].kind == ENG_REC_UPSCALE) {
+            eng_encode_upscale(cb, &s_eng_rec[i++]);
+            continue;
+        }
         if (s_eng_rec[i].kind == ENG_REC_COLOR_COPY) {
             const EngRecord* r = &s_eng_rec[i++];
             id<MTLTexture> src = eng_obj(r->depth);
@@ -6010,6 +6807,9 @@ static void eng_encode_records(id<MTLCommandBuffer> cb, id<MTLBuffer> stage)
                s_eng_rec[i].kind != ENG_REC_DEPTH_RESOLVE &&
                s_eng_rec[i].kind != ENG_REC_COLOR_COPY &&
                s_eng_rec[i].kind != ENG_REC_DEPTH_COLOR &&
+               s_eng_rec[i].kind != ENG_REC_DEPTH_KEEP &&
+               s_eng_rec[i].kind != ENG_REC_RES_TO_OUT &&
+               s_eng_rec[i].kind != ENG_REC_UPSCALE &&
                s_eng_rec[i].kind != ENG_REC_CLEAR_DS_RECT &&
                s_eng_rec[i].kind != ENG_REC_CLEAR_COLOR_RECT) {
             const EngRecord* r = &s_eng_rec[i];
@@ -6967,6 +7767,13 @@ static void eng_encode_and_commit(id<MTLTexture> present_dst)
             /* A staged present took no in-flight slot: the show does. */
             dispatch_semaphore_t sem = windowed_present ? s_inflight : nil;
             [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
+                /* A GPU fault or timeout: said (the first 20), as nothing else would */
+                if ([done status] == MTLCommandBufferStatusError) {
+                    static int n;
+                    if (n++ < 20)
+                        fprintf(stderr, "[rsx engine/metal] a frame's GPU work failed: %s\n",
+                                [[[done error] description] UTF8String]);
+                }
                 if (stage) eng_stage_release(stage);
                 if (host_slot >= 0)
                     host_frame_done(host_slot, host_gen,
@@ -7109,6 +7916,7 @@ static void eng_dump_frame(id<MTLTexture> src, u32 surface)
  * the title draws nearly every target each frame. */
 static void eng_rescale(void)
 {
+    if (s_eng_split) eng_split_drop();   /* the frame-size images: made again at the new size on use */
     @autoreleasepool {
         u32 nt = 0, nv = 0, np = 0;
         id<MTLCommandBuffer> cb = [s_queue commandBuffer];
@@ -7406,7 +8214,10 @@ static void eng_present(void* user, u32 surface)
     /* The draw engine presents once per guest flip: count it for the
      * launcher's title (host-surface mode). */
     rsx_metal_backend_note_guest_frame();
-    id<MTLTexture> src = eng_obj(surface);
+    /* "two sizes": the frame may be the buffer's frame-size image */
+    eng_split_presenting(surface);
+    const u32 frame = eng_frame_handle(surface);
+    id<MTLTexture> src = eng_obj(frame);
     if (!src) eng_encode_and_commit(nil);
     else {
         /* With the present thread the frame is staged (eng_pt_stage) and
@@ -7415,13 +8226,14 @@ static void eng_present(void* user, u32 surface)
          * staged is not shown, but what it recorded still goes to the GPU
          * now, as every flip's does. */
         if (s_pt) {
-            if (!rsx_present_thread_submit(s_pt, surface)) eng_encode_and_commit(nil);
+            if (!rsx_present_thread_submit(s_pt, frame)) eng_encode_and_commit(nil);
         } else {
             eng_encode_and_commit(src);
         }
         /* Grabs and dumps see what the window got: FXAA's output when on. */
         eng_dump_frame((rsx_aa_mode() == 1 && s_eng_fxaa_tex && !s_headless) ? s_eng_fxaa_tex : src, surface);
     }
+    eng_split_presented(surface);
     /* MSAA turned off or to another count: the twins go (made again on use). */
     { static u32 s_ms_last = 1; const u32 n = eng_ms_samples();
       if (n != s_ms_last) {
@@ -7441,6 +8253,7 @@ static void eng_readback(void* user, u32 surface, u32 x, u32 y, u32 w, u32 h,
                          void* out, u32 out_pitch)
 {
     (void)user;
+    surface = eng_frame_handle(surface);   /* "two sizes": a display buffer's frame may be its frame-size image */
     id<MTLTexture> t = eng_obj(surface);
     if (!t || !out || !out_pitch || !w || !h) return;
     /* The caller's rectangle is in guest pixels; a scaled target is larger.
