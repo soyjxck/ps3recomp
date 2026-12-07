@@ -17,6 +17,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <ucontext.h>
 #include <unistd.h>
@@ -290,6 +291,35 @@ SW_FILL time_t timegm(struct tm* tm)
     if (mon < 0) { mon += 12; year--; }
     const int64_t days = days_from_civil(year, (unsigned)mon + 1u, 1u) + (tm->tm_mday - 1);
     return (time_t)(days * 86400 + (int64_t)tm->tm_hour * 3600 + (int64_t)tm->tm_min * 60 + tm->tm_sec);
+}
+
+/* chmod and fchmod: libnx's file systems keep no POSIX modes and answer
+ * ENOSYS, and the C++ library's std::filesystem::copy_file gives the copy the
+ * original's mode with fchmod, so every copy failed (a title's first
+ * settings file, made from its default, among them). There is no mode to
+ * set: done. A path that is not there still fails as it should. Linked in
+ * with --wrap=chmod and --wrap=fchmod (this folder's CMakeLists.txt). */
+int __real_chmod(const char* path, mode_t mode);
+int __real_fchmod(int fd, mode_t mode);
+int __wrap_chmod(const char* path, mode_t mode)
+{
+    const int r = __real_chmod(path, mode);
+    if (r != 0 && errno == ENOSYS) {
+        struct stat st;
+        if (stat(path, &st) != 0) return -1;
+        errno = 0;
+        return 0;
+    }
+    return r;
+}
+int __wrap_fchmod(int fd, mode_t mode)
+{
+    const int r = __real_fchmod(fd, mode);
+    if (r != 0 && errno == ENOSYS) {
+        errno = 0;
+        return 0;
+    }
+    return r;
 }
 
 /* pathconf: newlib's says -1 (not implemented) to everything, which a caller
