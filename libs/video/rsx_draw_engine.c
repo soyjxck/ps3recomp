@@ -3134,8 +3134,12 @@ static const char* const kEngFixedPS =
  * a slow one is skipped until it is ready: the effect appears a few frames
  * late, the first time, instead of the game stopping. RSX_ASYNC_SHADERS=0 builds on the walker as
  * before. Metal, D3D12 and Vulkan: their pipeline_create are thread-safe. On
- * where one of them is what a port runs on: macOS, Windows and the consoles. */
-#if defined(__APPLE__) || defined(_WIN32) || defined(PS3RECOMP_HOST_CONSOLE)
+ * where one of them is what a port runs on: macOS, Windows, the consoles and
+ * Linux. Linux had been left out, and there every new pipeline stopped the
+ * walker: on a Steam Deck with no caches, Drakengard 3's start and first
+ * battle built 204 pipelines in 10.1 s (glslang about 30 ms each, RADV about
+ * 20), 22 frames of 100 ms or more; built here, 8, all of them loads. */
+#if defined(__APPLE__) || defined(_WIN32) || defined(PS3RECOMP_HOST_CONSOLE) || defined(__linux__)
 #define ENG_ASYNC_BUILDS 1
 #if defined(_WIN32)
 /* The pthread names the worker was written with, over Win32: an SRW lock,
