@@ -23,6 +23,7 @@
 #include <malloc.h>
 #include <pthread.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include <switch.h>
@@ -41,6 +42,47 @@ static uint8_t pad_axis(int32_t v, int invert)
     return (uint8_t)(a < 0 ? 0 : a > 255 ? 255 : a);
 }
 
+/* PS3_CONSOLE_PAD_FILE=<path>: presses for a test with no hand on the pad
+ * (an emulator run), as the hosttest host takes them: a line "<mask>
+ * [reads]" of PS3_CONSOLE_PAD_* bits presses them for that many reads (4
+ * unless given), the file is emptied when its line is taken, and the buttons
+ * are let go for two reads before the next line is looked for. They are
+ * added to the real pad's, and make port 0 a connected pad. -1: no file. */
+static int pad_file_buttons(void)
+{
+    static int s_on = -1, s_held, s_rest;
+    static char s_path[512];
+    static unsigned s_mask;
+    if (s_on < 0) {
+        const char* e = getenv("PS3_CONSOLE_PAD_FILE");
+        s_on = e && *e && strlen(e) < sizeof s_path;
+        if (s_on) strcpy(s_path, e);
+    }
+    if (!s_on) return -1;
+    if (s_held > 0) {
+        if (--s_held == 0) s_rest = 2;
+    } else if (s_rest > 0) {
+        s_rest--;
+        s_mask = 0;
+    } else {
+        s_mask = 0;
+        FILE* f = fopen(s_path, "r");
+        if (f) {
+            unsigned mask = 0;
+            int reads = 4;
+            const int n = fscanf(f, "%i %d", (int*)&mask, &reads);
+            fclose(f);
+            if (n >= 1 && mask) {
+                s_mask = mask & 0xFFFFu;
+                s_held = reads > 0 ? reads : 4;
+                f = fopen(s_path, "w");   /* taken */
+                if (f) fclose(f);
+            }
+        }
+    }
+    return (int)s_mask;
+}
+
 int ps3_console_pad_read(int port, ps3_console_pad* pad)
 {
     memset(pad, 0, sizeof *pad);
@@ -51,11 +93,18 @@ int ps3_console_pad_read(int port, ps3_console_pad* pad)
         padInitializeDefault(&s_pad);
         s_pad_ready = 1;
     }
+    const int from_file = pad_file_buttons();
     padUpdate(&s_pad);
-    if (!padIsConnected(&s_pad)) return 0;
+    if (!padIsConnected(&s_pad)) {
+        if (from_file < 0) return 0;
+        pad->connected = 1;
+        pad->kind = SW_PAD_HOST_KIND;
+        pad->buttons = (uint16_t)from_file;
+        return 1;
+    }
 
     const u64 k = padGetButtons(&s_pad);
-    uint16_t b = 0;
+    uint16_t b = from_file > 0 ? (uint16_t)from_file : 0;
     if (k & HidNpadButton_Minus)  b |= PS3_CONSOLE_PAD_SELECT;
     if (k & HidNpadButton_Plus)   b |= PS3_CONSOLE_PAD_START;
     if (k & HidNpadButton_StickL) b |= PS3_CONSOLE_PAD_L3;
