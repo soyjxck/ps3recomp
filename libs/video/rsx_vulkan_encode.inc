@@ -2517,6 +2517,8 @@ int rsx_vulkan_engine_init(u32 width, u32 height, const char* title)
     fprintf(stderr, "[RSX vulkan] %s (%ux%u), register-file draw engine, vsync %d, internal resolution x%.2f (%ux%u)\n",
             s_headless ? "headless" : s_display == DISP_BORDERLESS ? "borderless" : "windowed",
             s_win_w, s_win_h, s_vsync, s_scale, sc_dim(s_width), sc_dim(s_height));
+    /* the listed pipelines, built while the game boots (rsx_vulkan_engine.c) */
+    eng_warmup_start();
     return 0;
 }
 

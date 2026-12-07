@@ -62,6 +62,17 @@ void rsx_hlsl_to_spirv_cache_stats(RsxSpirvCacheStats* out);
  * PS3RECOMP_SPIRV_CACHE again on the next request. Disk files stay. */
 void rsx_hlsl_to_spirv_cache_reset(void);
 
+/* The disk cache's file name for a text ("0123456789abcdef.spv", the FNV-1a
+ * of the stage and the text), by which a pipeline list names its programs
+ * (rsx_vulkan_engine.c). 1 when written; 0 without PS3RECOMP_SPIRV_CACHE, or
+ * when the file is not there yet. */
+int rsx_hlsl_to_spirv_cache_name(const char* hlsl, int stage, char* out, u32 out_size);
+/* The HLSL text a cache file of that name holds (the key it was translated
+ * from), malloc'd for the caller to free, and its stage in *stage. NULL when
+ * the name is not one of the cache's, the file is missing, or it is another
+ * translator's or another glslang's. */
+char* rsx_hlsl_to_spirv_cache_text(const char* name, int* stage);
+
 #ifdef __cplusplus
 }
 #endif

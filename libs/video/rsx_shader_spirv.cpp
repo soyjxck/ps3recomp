@@ -260,6 +260,65 @@ extern "C" void rsx_hlsl_to_spirv_cache_reset(void)
     c.stats = {};
 }
 
+namespace {
+std::string cache_dir_now()
+{
+    Cache& c = cache();
+    std::lock_guard<std::mutex> guard(c.lock);
+    return cache_dir(c);
+}
+
+/* A name cache_path writes: 16 lower-case hex digits and ".spv", nothing that
+ * leaves the directory. */
+bool cache_name_ok(const char* name)
+{
+    if (!name || strlen(name) != 20 || strcmp(name + 16, ".spv") != 0) return false;
+    for (int i = 0; i < 16; i++)
+        if (!((name[i] >= '0' && name[i] <= '9') || (name[i] >= 'a' && name[i] <= 'f'))) return false;
+    return true;
+}
+}  // namespace
+
+extern "C" int rsx_hlsl_to_spirv_cache_name(const char* hlsl, int stage, char* out, u32 out_size)
+{
+    if (!hlsl || !out || out_size < 21) return 0;
+    const std::string dir = cache_dir_now();
+    if (dir.empty()) return 0;
+    const std::string path = cache_path(dir, cache_key(hlsl, stage));
+    FILE* f = fopen(path.c_str(), "rb");
+    if (!f) return 0;
+    fclose(f);
+    snprintf(out, out_size, "%s", path.c_str() + dir.size() + 1);
+    return 1;
+}
+
+extern "C" char* rsx_hlsl_to_spirv_cache_text(const char* name, int* stage)
+{
+    if (!cache_name_ok(name)) return nullptr;
+    const std::string dir = cache_dir_now();
+    if (dir.empty()) return nullptr;
+    const std::string path = dir + "/" + name;
+    FILE* f = fopen(path.c_str(), "rb");
+    if (!f) return nullptr;
+    u32 want[kHeaderWords], hdr[kHeaderWords];
+    cache_header(want, std::string(), 0);
+    std::string key;
+    /* the same translator and glslang (words 0..10), a key of a sane size */
+    bool ok = fread(hdr, sizeof hdr, 1, f) == 1 && memcmp(hdr, want, 11 * sizeof(u32)) == 0 &&
+              hdr[11] >= 2 && hdr[11] <= (8u << 20);
+    if (ok) {
+        key.resize(hdr[11]);
+        ok = fread(&key[0], 1, key.size(), f) == key.size() && (key[0] == '0' || key[0] == '1');
+    }
+    fclose(f);
+    /* and the file is the one its name says (cache_path of its own key) */
+    if (!ok || cache_path(dir, key) != path) return nullptr;
+    if (stage) *stage = key[0] - '0';
+    char* text = (char*)malloc(key.size());
+    if (text) memcpy(text, key.c_str() + 1, key.size());   /* the text and its end 0 */
+    return text;
+}
+
 #else   /* no glslang */
 
 extern "C" int rsx_hlsl_to_spirv_available(void) { return 0; }
@@ -277,5 +336,9 @@ extern "C" void rsx_hlsl_to_spirv_cache_stats(RsxSpirvCacheStats* out)
 }
 
 extern "C" void rsx_hlsl_to_spirv_cache_reset(void) {}
+
+extern "C" int rsx_hlsl_to_spirv_cache_name(const char*, int, char*, u32) { return 0; }
+
+extern "C" char* rsx_hlsl_to_spirv_cache_text(const char*, int*) { return nullptr; }
 
 #endif

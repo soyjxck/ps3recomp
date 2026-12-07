@@ -112,7 +112,10 @@
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_vulkan.h>
 #include <dlfcn.h>
+#include <pthread.h>
 #include <strings.h>
+#include <sys/resource.h>   /* the warm-up's threads under the game's (setpriority) */
+#include <sys/syscall.h>
 #include <unistd.h>
 #define _stricmp strcasecmp
 #define _access access
@@ -2097,6 +2100,165 @@ static u32 eng_pipeline_entry(const char* vs_hlsl, const char* ps_hlsl, const rs
     return h;
 }
 
+/* ---- the pipeline list and the warm-up ---------------------------------------------
+ *
+ * Every pipeline built is listed in <PS3RECOMP_SPIRV_CACHE>/pipelines.list,
+ * a line each: its two programs by the names of their translations in the
+ * cache (rsx_hlsl_to_spirv_cache_name), then what eng_pipeline_create is
+ * given besides them -- the vertex stride, the target format and count, the
+ * vertex layout and the render state. No program text: the cache's files
+ * hold that, and the list only names them. A Linux release ships the list
+ * with its cache (tools/spirv_cache_linux.sh writes both from the
+ * maintainers' guest list), and a player's sessions add what it lacks. A
+ * program whose translation is not in the cache as given (a fragment
+ * program rewritten for a raised RSX_SCALE) leaves its pipeline out.
+ *
+ * At start (rsx_vulkan_engine_init, once the draw engine is up) the listed
+ * pipelines are built on low-priority threads while the game boots, through
+ * eng_pipeline_create as a draw's would be, so they meet in
+ * eng_pipeline_entry's table and the driver's cache. On a Steam Deck the
+ * 1,897 of Drakengard 3's sweep took 8.2 s with an empty driver cache and
+ * 0.5 s with a warm one, and after them the start and the first battle
+ * built nothing in play (with an empty driver cache and no warm-up, 137
+ * builds of 20 ms or more). eng_warmup_progress feeds the "Preparing
+ * shaders" bar. RSX_VK_PIPELINE_LIST=0 neither lists nor warms up,
+ * RSX_VK_WARMUP=0 lists without warming up, RSX_VK_WARMUP_THREADS=<n> (two
+ * thirds of the processors). Not on Windows' opt-in Vulkan engine. */
+#define ENG_PL_VERSION 1
+#define ENG_PL_SET     32768u   /* the listed lines' hashes; a power of two */
+#define ENG_PL_LINE    1200
+static SRWLOCK s_pl_lock = SRWLOCK_INIT;
+static int s_pl_state;          /* 0: not opened yet, 1: listing, -1: off */
+static FILE* s_pl_out;
+static u64* s_pl_set;
+static u32 s_pl_n;
+
+static int eng_pl_path(char* buf, size_t n)
+{
+    const char* off = getenv("RSX_VK_PIPELINE_LIST");
+    const char* d = getenv("PS3RECOMP_SPIRV_CACHE");
+    if ((off && off[0] == '0') || !d || !*d) return 0;
+    snprintf(buf, n, "%s/pipelines.list", d);
+    return 1;
+}
+/* The first line: a list of another layout is not read, and is started again. */
+static void eng_pl_header(char* buf, size_t n)
+{
+    snprintf(buf, n, "# ps3recomp Vulkan pipeline list %d: %u render-state words, %u vertex attributes",
+             ENG_PL_VERSION, (unsigned)(sizeof(rsx_be_render_state) / 4u), (unsigned)RSX_DSP_NUM_VERTEX_ATTR);
+}
+/* 1 when the hash was not in the set and now is. Under s_pl_lock. */
+static int eng_pl_set_add(u64 h)
+{
+    if (!h) h = 1;
+    if (!s_pl_set || s_pl_n + 1u >= ENG_PL_SET / 2u) return 0;   /* full enough: list no more */
+    for (u32 i = (u32)(h ^ (h >> 31)) & (ENG_PL_SET - 1u);; i = (i + 1u) & (ENG_PL_SET - 1u)) {
+        if (s_pl_set[i] == h) return 0;
+        if (!s_pl_set[i]) { s_pl_set[i] = h; s_pl_n++; return 1; }
+    }
+}
+static int eng_pl_line(char* buf, size_t n, const char* vs, const char* ps, const rsx_be_render_state* rs,
+                       const rsx_vertex_layout_plan* l, u32 stride, rsx_be_format rt_fmt, u32 rt_count)
+{
+    int k = snprintf(buf, n, "%s %s %u %u %u %x %u %u ", vs, ps, stride, (unsigned)rt_fmt, rt_count,
+                     l->mask, l->stride, (unsigned)l->count);
+    for (u32 i = 0; i < RSX_DSP_NUM_VERTEX_ATTR; i++)
+        k += snprintf(buf + k, n - (size_t)k, "%02x", l->attrs[i]);
+    k += snprintf(buf + k, n - (size_t)k, " ");
+    for (u32 i = 0; i < RSX_DSP_NUM_VERTEX_ATTR; i++)
+        k += snprintf(buf + k, n - (size_t)k, "%02x", (u8)l->slot_by_attr[i]);
+    const u32* w = (const u32*)rs;
+    for (u32 i = 0; i < sizeof *rs / 4u; i++) k += snprintf(buf + k, n - (size_t)k, " %x", w[i]);
+    return k > 0 && (size_t)k < n - 1;
+}
+static int eng_pl_parse(const char* line, char vs[24], char ps[24], rsx_be_render_state* rs,
+                        rsx_vertex_layout_plan* l, u32* stride, u32* rt_fmt, u32* rt_count)
+{
+    unsigned mask, lstride, count;
+    int pos = 0;
+    if (sscanf(line, "%20s %20s %u %u %u %x %u %u %n", vs, ps, stride, rt_fmt, rt_count, &mask, &lstride,
+               &count, &pos) != 8 || !pos || count > RSX_DSP_NUM_VERTEX_ATTR)
+        return 0;
+    memset(l, 0, sizeof *l);
+    memset(rs, 0, sizeof *rs);
+    l->mask = mask; l->stride = lstride; l->count = (u8)count;
+    const char* p = line + pos;
+    for (u32 i = 0; i < RSX_DSP_NUM_VERTEX_ATTR; i++, p += 2) {
+        unsigned b;
+        if (sscanf(p, "%2x", &b) != 1) return 0;
+        l->attrs[i] = (u8)b;
+    }
+    if (*p++ != ' ') return 0;
+    for (u32 i = 0; i < RSX_DSP_NUM_VERTEX_ATTR; i++, p += 2) {
+        unsigned b;
+        if (sscanf(p, "%2x", &b) != 1) return 0;
+        l->slot_by_attr[i] = (s8)(u8)b;
+    }
+    u32* w = (u32*)rs;
+    for (u32 i = 0; i < sizeof *rs / 4u; i++) {
+        unsigned v;
+        int m = 0;
+        if (sscanf(p, " %x%n", &v, &m) != 1 || !m) return 0;
+        w[i] = v; p += m;
+    }
+    return 1;
+}
+/* Reads the list: into the set, and into *lines (malloc'd strings) when
+ * asked. 1 when it is of this layout. */
+static int eng_pl_read(const char* path, const char* head, char*** lines, u32* nlines)
+{
+    FILE* f = fopen(path, "r");
+    if (!f) return 0;
+    char line[ENG_PL_LINE];
+    int keep = 0;
+    if (fgets(line, sizeof line, f)) { line[strcspn(line, "\r\n")] = 0; keep = !strcmp(line, head); }
+    u32 cap = 0;
+    while (keep && fgets(line, sizeof line, f)) {
+        line[strcspn(line, "\r\n")] = 0;
+        if (!line[0] || line[0] == '#') continue;
+        const int fresh = eng_pl_set_add(fnv1a64(line, strlen(line), 1469598103934665603ull));
+        if (!fresh || !lines) continue;
+        if (*nlines == cap) {
+            char** grown = (char**)realloc(*lines, (cap = cap ? cap * 2u : 1024u) * sizeof(char*));
+            if (!grown) break;
+            *lines = grown;
+        }
+        if (((*lines)[*nlines] = _strdup(line)) != NULL) (*nlines)++;
+    }
+    fclose(f);
+    return keep;
+}
+/* The list opened to add to, the first time (lines: what it holds, for the
+ * warm-up). Under s_pl_lock. */
+static void eng_pl_open_locked(char*** lines, u32* nlines)
+{
+    if (s_pl_state) return;
+    s_pl_state = -1;
+    char path[1100], head[160];
+    if (!eng_pl_path(path, sizeof path)) return;
+    if (!(s_pl_set = (u64*)calloc(ENG_PL_SET, sizeof(u64)))) return;
+    eng_pl_header(head, sizeof head);
+    const int keep = eng_pl_read(path, head, lines, nlines);
+    if (!(s_pl_out = fopen(path, keep ? "a" : "w"))) return;
+    if (!keep) { fprintf(s_pl_out, "%s\n", head); fflush(s_pl_out); }
+    s_pl_state = 1;
+}
+static void eng_pl_record(const char* vs_hlsl, const char* ps_hlsl, const rsx_be_render_state* rs,
+                          const rsx_vertex_layout_plan* layout, u32 stride, rsx_be_format rt_fmt, u32 rt_count)
+{
+    if (__atomic_load_n(&s_pl_state, __ATOMIC_ACQUIRE) < 0) return;
+    char vs[24], ps[24], line[ENG_PL_LINE];
+    if (!rsx_hlsl_to_spirv_cache_name(vs_hlsl, RSX_SPV_STAGE_VERTEX, vs, sizeof vs) ||
+        !rsx_hlsl_to_spirv_cache_name(ps_hlsl, RSX_SPV_STAGE_FRAGMENT, ps, sizeof ps) ||
+        !eng_pl_line(line, sizeof line, vs, ps, rs, layout, stride, rt_fmt, rt_count))
+        return;
+    const u64 h = fnv1a64(line, strlen(line), 1469598103934665603ull);
+    AcquireSRWLockExclusive(&s_pl_lock);
+    eng_pl_open_locked(NULL, NULL);
+    if (s_pl_state > 0 && eng_pl_set_add(h)) { fprintf(s_pl_out, "%s\n", line); fflush(s_pl_out); }
+    ReleaseSRWLockExclusive(&s_pl_lock);
+}
+
 static VkPipeline eng_pso_for(u32 pipeline, int cls, int unscaled);
 static u32 eng_pipeline_create(void* user, const char* vs_hlsl, const char* ps_hlsl,
                                const rsx_be_render_state* rs, const rsx_vertex_layout_plan* layout,
@@ -2109,8 +2271,103 @@ static u32 eng_pipeline_create(void* user, const char* vs_hlsl, const char* ps_h
     { static int warm = -1;
       if (warm < 0) { const char* e = getenv("RSX_PSO_PREWARM"); warm = !(e && e[0] == '0'); }
       if (h && warm) eng_pso_for(h, 2, 0); }
+    if (h) eng_pl_record(vs_hlsl, ps_hlsl, rs, layout, vertex_stride, rt_fmt, rt_count);
     return h;
 }
+
+#if !defined(_WIN32)
+static char** s_wu_lines;
+static u32 s_wu_total, s_wu_next, s_wu_built, s_wu_failed, s_wu_threads_left;
+static int s_wu_running;
+static struct timespec s_wu_t0;
+static void* eng_warmup_thread(void* arg)
+{
+    (void)arg;
+#ifdef __linux__
+    pthread_setname_np(pthread_self(), "vk warm-up");
+    /* under the game's own threads: the boot goes on at its pace */
+    (void)setpriority(PRIO_PROCESS, (id_t)syscall(SYS_gettid), 10);
+#endif
+    for (;;) {
+        const u32 i = __atomic_fetch_add(&s_wu_next, 1u, __ATOMIC_ACQ_REL);
+        if (i >= s_wu_total) break;
+        char vsn[24], psn[24];
+        rsx_be_render_state rs;
+        rsx_vertex_layout_plan l;
+        u32 stride, fmt, cnt;
+        int ok = 0;
+        if (eng_pl_parse(s_wu_lines[i], vsn, psn, &rs, &l, &stride, &fmt, &cnt)) {
+            int st_v = -1, st_f = -1;
+            char* vs = rsx_hlsl_to_spirv_cache_text(vsn, &st_v);
+            char* ps = rsx_hlsl_to_spirv_cache_text(psn, &st_f);
+            if (vs && ps && st_v == RSX_SPV_STAGE_VERTEX && st_f == RSX_SPV_STAGE_FRAGMENT)
+                ok = eng_pipeline_create(NULL, vs, ps, &rs, &l, stride, (rsx_be_format)fmt, cnt) != 0;
+            free(vs);
+            free(ps);
+        }
+        __atomic_add_fetch(ok ? &s_wu_built : &s_wu_failed, 1u, __ATOMIC_ACQ_REL);
+        free(s_wu_lines[i]);
+        s_wu_lines[i] = NULL;
+    }
+    if (__atomic_sub_fetch(&s_wu_threads_left, 1u, __ATOMIC_ACQ_REL) == 0) {
+        struct timespec t1;
+        timespec_get(&t1, TIME_UTC);
+        fprintf(stderr, "[rsx engine/vulkan] warm-up: %u of %u listed pipelines built in %.2f s (%u not)\n",
+                __atomic_load_n(&s_wu_built, __ATOMIC_ACQUIRE), s_wu_total,
+                (double)(t1.tv_sec - s_wu_t0.tv_sec) + (double)(t1.tv_nsec - s_wu_t0.tv_nsec) / 1e9,
+                __atomic_load_n(&s_wu_failed, __ATOMIC_ACQUIRE));
+        free(s_wu_lines);   /* every thread is past its last use of it */
+        s_wu_lines = NULL;
+        __atomic_store_n(&s_wu_running, 0, __ATOMIC_RELEASE);
+    }
+    return NULL;
+}
+static void eng_warmup_start(void)
+{
+    const char* off = getenv("RSX_VK_WARMUP");
+    char** lines = NULL;
+    u32 n = 0;
+    AcquireSRWLockExclusive(&s_pl_lock);
+    eng_pl_open_locked(off && off[0] == '0' ? NULL : &lines, &n);
+    ReleaseSRWLockExclusive(&s_pl_lock);
+    if (!n) { free(lines); return; }
+    long threads = sysconf(_SC_NPROCESSORS_ONLN) * 2 / 3;
+    { const char* e = getenv("RSX_VK_WARMUP_THREADS"); if (e && *e) threads = atol(e); }
+    if (threads < 1) threads = 1;
+    if (threads > 16) threads = 16;
+    s_wu_lines = lines;
+    s_wu_total = n;
+    timespec_get(&s_wu_t0, TIME_UTC);
+    __atomic_store_n(&s_wu_threads_left, (u32)threads, __ATOMIC_RELEASE);
+    __atomic_store_n(&s_wu_running, 1, __ATOMIC_RELEASE);
+    long started = 0;
+    for (long t = 0; t < threads; t++) {
+        pthread_t th;
+        if (pthread_create(&th, NULL, eng_warmup_thread, NULL) == 0) { pthread_detach(th); started++; }
+        else if (__atomic_sub_fetch(&s_wu_threads_left, 1u, __ATOMIC_ACQ_REL) == 0 && !started) {
+            __atomic_store_n(&s_wu_running, 0, __ATOMIC_RELEASE);   /* no thread: no warm-up */
+        }
+    }
+    fprintf(stderr, "[rsx engine/vulkan] warm-up: %u listed pipelines, on %ld thread(s)\n", n, started);
+}
+/* For the "Preparing shaders" bar: 0 when there is no warm-up this run. */
+static int eng_warmup_progress(u32* total, u32* built, u32* failed, int* running)
+{
+    if (!s_wu_total) return 0;
+    if (total) *total = s_wu_total;
+    if (built) *built = __atomic_load_n(&s_wu_built, __ATOMIC_ACQUIRE);
+    if (failed) *failed = __atomic_load_n(&s_wu_failed, __ATOMIC_ACQUIRE);
+    if (running) *running = __atomic_load_n(&s_wu_running, __ATOMIC_ACQUIRE);
+    return 1;
+}
+#else
+static void eng_warmup_start(void) {}
+static int eng_warmup_progress(u32* total, u32* built, u32* failed, int* running)
+{
+    (void)total; (void)built; (void)failed; (void)running;
+    return 0;
+}
+#endif
 static void eng_pipeline_release(void* user, u32 pipeline)
 {
     (void)user;
