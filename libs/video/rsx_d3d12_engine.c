@@ -134,14 +134,19 @@ typedef struct {
      * "two sizes" below): `out` is the frame at its full size, `res` the
      * scene-sized image the passes before the composite use. disp: it has
      * been presented, so it is a display buffer. out_draw: this frame's
-     * draws go to `out` (from its first draw with every channel enabled to
-     * its present). out_cur: `out` holds the newest whole image, and is what
+     * draws go to `out` (from its first draw with every channel enabled and
+     * no depth or stencil test to its present). out_cur: `out` holds the
+     * newest whole image, and is what
      * a present and a readback take. res_fresh: `res` was drawn or cleared
-     * since the last present, so a texture read before out_draw means it. */
+     * since the last present, so a texture read before out_draw means it.
+     * res_full: a draw with every channel enabled went into `res` this frame
+     * (one tested against a depth target), so `res` holds part of the
+     * picture: it is carried into `out` when the frame moves there other
+     * than at the composite, and it is the frame if the frame never does. */
     ID3D12Resource* out;
     D3D12_RESOURCE_STATES out_state;
     u32 out_w, out_h;
-    u8 disp, out_draw, out_cur, res_fresh;
+    u8 disp, out_draw, out_cur, res_fresh, res_full;
 } EngObj;
 
 /* ---- internal resolution --------------------------------------------------
@@ -185,12 +190,16 @@ static u32 s_scale_min = 64;
  * depth pre-pass's colour attachment, and the shadow mask in its red
  * channel). `out` (EngObj.out), at the frame's size, is the frame: the first
  * draw of a frame into a display buffer with every colour channel enabled
- * moves the buffer's draws to `out` until its present. When that draw is the
- * composite -- unblended, without depth, reading a target of the scene's size
- * -- it is drawn into `res` as before and the upscaler makes `out` from it;
- * otherwise (a menu, a movie) it is drawn into `out` directly, like every
- * draw after it: the title's interface is drawn at the frame's size whatever
- * the scene's. s_split: any of this is in effect. */
+ * that tests no depth or stencil moves the buffer's draws to `out` until its
+ * present. (A draw tested against a depth target is a pass of the scene and
+ * stays in `res`: in Drakengard 3's foggy stages each character's shadow is
+ * projected into the buffer through a stencil-tested volume with every
+ * channel enabled.) When that draw is the composite -- unblended, without
+ * depth, reading a target of the scene's size -- it is drawn into `res` as
+ * before and the upscaler makes `out` from it; otherwise (a menu, a movie) it
+ * is drawn into `out` directly, like every draw after it: the title's
+ * interface is drawn at the frame's size whatever the scene's. s_split: any
+ * of this is in effect. */
 static float s_out_scale = 1.0f;
 static int s_split;
 static int s_up_mode;                            /* rsx_upscale_mode() as last applied */
@@ -5788,6 +5797,19 @@ static int eng_upscale_ready(const EngObj* d0)
     return 0;
 }
 
+/* A display buffer's scene-sized image enlarged into its full-size one by the
+ * filtered blit. */
+static void eng_res_to_out(u32 dh)
+{
+    EngObj* d = eng_obj(dh);
+    if (!d || !d->out || !s_present_pso || d->fmt != DXGI_FORMAT_R8G8B8A8_UNORM) return;
+    if (d->ms && d->ms_dirty) eng_ms_resolve(dh);
+    res_transition(d->res, &d->state, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+    res_transition(d->out, &d->out_state, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    bar_flush();
+    eng_fullscreen_pass(s_present_pso, obj_rtv_out(dh), d->out_w, d->out_h, obj_srv(dh));
+}
+
 /* The frame (the display buffer's full-size image) from its scene-sized
  * image, which the composite has just been drawn into. */
 static void eng_upscale(u32 dh)
@@ -5845,11 +5867,7 @@ static void eng_upscale(u32 dh)
         }
     }
     /* nothing better: the filtered blit */
-    if (!s_present_pso) return;
-    res_transition(d->res, &d->state, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-    res_transition(d->out, &d->out_state, D3D12_RESOURCE_STATE_RENDER_TARGET);
-    bar_flush();
-    eng_fullscreen_pass(s_present_pso, obj_rtv_out(dh), uw, uh, obj_srv(dh));
+    eng_res_to_out(dh);
 }
 
 /* The filtered blit into a target of this format (RGBA8: the present's). */
@@ -5882,10 +5900,21 @@ static void eng_encode_draw(const EngRecord* r)
         dh = (u32)(d0 - s_obj) + 1;
         if (!d0->out_draw) {
             const D3D12_GRAPHICS_PIPELINE_STATE_DESC* pd = &s_pipe[r->pipeline - 1].desc;
-            if (pd->BlendState.RenderTarget[0].RenderTargetWriteMask != D3D12_COLOR_WRITE_ENABLE_ALL) d0->res_fresh = 1;
-            else if (eng_out_ready(dh)) {
-                if (eng_is_composite(r, d0, pd) && eng_upscale_ready(d0)) up_after = 1;
-                else { d0->out_draw = 1; d0->out_cur = 1; }
+            const int all = pd->BlendState.RenderTarget[0].RenderTargetWriteMask == D3D12_COLOR_WRITE_ENABLE_ALL;
+            /* tested against a depth target: a pass of the scene, whatever it writes */
+            const EngObj* zt = eng_owner(r->depth);
+            const int tested = zt && zt->has_dsv && (pd->DepthStencilState.DepthEnable || pd->DepthStencilState.StencilEnable);
+            if (!all || tested) {
+                d0->res_fresh = 1;
+                if (all) d0->res_full = 1;
+            } else if (eng_out_ready(dh)) {
+                const int composite = eng_is_composite(r, d0, pd);
+                if (composite && eng_upscale_ready(d0)) up_after = 1;
+                else {
+                    if (d0->res_full && !composite) eng_res_to_out(dh);   /* (a composite covers it all) */
+                    d0 = eng_obj(dh);
+                    d0->out_draw = 1; d0->out_cur = 1;
+                }
             }
         }
         to_out = d0->out_draw;
@@ -7462,6 +7491,8 @@ static void eng_submit(u32 present_surface, int wait)
         static EngObj out_img;
         EngObj* const disp_obj = src;
         D3D12_CPU_DESCRIPTOR_HANDLE src_srv = obj_srv(present_surface);
+        /* a frame drawn into the scene-sized image to the end: that image is the frame */
+        if (src && src->res_full && !src->out_draw) src->out_cur = 0;
         if (src && src->out && src->out_cur) {
             memset(&out_img, 0, sizeof out_img);
             out_img.res = src->out; out_img.state = src->out_state; out_img.kind = OBJ_COLOR; out_img.fmt = src->fmt;
@@ -7600,7 +7631,7 @@ static void eng_submit(u32 present_surface, int wait)
         }
         /* Presented: a display buffer, and its next frame starts with the
          * scene-sized image again. */
-        if (disp_obj) { disp_obj->disp = 1; disp_obj->out_draw = 0; disp_obj->res_fresh = 0; }
+        if (disp_obj) { disp_obj->disp = 1; disp_obj->out_draw = 0; disp_obj->res_fresh = 0; disp_obj->res_full = 0; }
         s_present_no++;
         s_zdraws = s_zkept = 0;
         eng_jitter_next();
