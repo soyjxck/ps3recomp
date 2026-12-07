@@ -364,6 +364,18 @@ Things a port can turn on that the console never had. All three backends
   port's pop-ups or menu). D3D12 so far; with an HDR back buffer the
   callback draws into an RGBA8 target that `kOverlayHdrHLSL` lays over the
   frame at the paper white. `RSX_OVERLAY=0` leaves it out.
+- **A warm-up's progress** (`rsx_warmup.h`): a backend that builds ahead at
+  start-up registers how far it has got and a way to stop it, and a port
+  reads them for a "preparing shaders" bar (`rsx_warmup_progress`,
+  `rsx_warmup_skip`); with nothing registered there is no warm-up. The
+  D3D12 engine's is its pipeline list (`pipelines.bin`, built on
+  low-priority threads): the entries, those done and those given up,
+  running until the last is done; a skip stops the builders where they
+  are, and the rest are built when first drawn, as without a list. The
+  builders also find the cache's programs, reading the files' headers
+  among them, not on the thread that starts the engine: a first start's
+  opens are slow (an antivirus reads each new file), and the shipped
+  1,717 read one by one there had held the first frame back 6 to 8 s.
 
 ## Utility Headers
 
