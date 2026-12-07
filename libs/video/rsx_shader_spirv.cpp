@@ -82,10 +82,19 @@ bool translate(const char* hlsl, int stage, std::vector<unsigned int>& spirv, ch
 
 const u32 kCacheFormat = 1;
 const u32 kCacheMagic = 0x56505352u;   /* "RSPV" */
-/* This file's compile time stands for translate()'s options and the binding
- * plan in rsx_shader_spirv.h: when either changes, this file is rebuilt, and
- * the files an older build wrote become misses. */
+/* What stands for translate()'s options and the binding plan in
+ * rsx_shader_spirv.h: a hash of this file and that one (CMakeLists.txt,
+ * RSX_SPIRV_TRANSLATOR_ID), so when either changes the files an older build
+ * wrote become misses, and a build that changed neither keeps them -- a
+ * player's cache outlives an update, and a release can ship one. Without the
+ * hash (another build system), this file's compile time, as before: every
+ * rebuild starts cold. */
+#ifdef RSX_SPIRV_TRANSLATOR_ID
+static_assert(sizeof(RSX_SPIRV_TRANSLATOR_ID) <= 24, "the header has six words for it");
+const char kTranslatorBuild[24] = RSX_SPIRV_TRANSLATOR_ID;
+#else
 const char kTranslatorBuild[24] = __DATE__ " " __TIME__;
+#endif
 
 struct Cache {
     std::mutex lock;
