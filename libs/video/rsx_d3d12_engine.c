@@ -3845,7 +3845,12 @@ static void eng_set_stencil_ref(void* user, u32 ref) { (void)user; s_pending.ste
 static void eng_draw(void* user, rsx_topology topology, const void* vertices, u32 vertex_count,
                      u32 stride, const u32* indices, u32 index_count)
 {
+    /* The last frame's constants bound for this draw (eng_bind_vs_constants_prev) are
+     * this draw's alone: taken off s_pending before any way out, so that a draw left
+     * out here does not hand its last-frame transform to the next one. */
+    const u32 vsp_bytes = s_pending.vsp_bytes;
     (void)user;
+    s_pending.vsp_bytes = 0;
     if (!vertex_count || !stride) return;
     if (s_rec_count >= ENG_MAX_RECORDS) { s_dropped++; return; }
     u32 vb_off = 0, ib_off = 0;
@@ -3853,27 +3858,29 @@ static void eng_draw(void* user, rsx_topology topology, const void* vertices, u3
     if (indices && index_count && !eng_stage_copy(indices, index_count * (u32)sizeof(u32), &ib_off)) return;
     EngRecord* r = eng_rec_new();
     *r = s_pending;
+    r->vsp_bytes = vsp_bytes;
     r->kind = ENG_REC_DRAW; r->topology = topology; r->vbuf = 0;
     r->vb_off = vb_off; r->stride = stride; r->vertex_count = vertex_count;
     r->ib_off = ib_off; r->index_count = indices ? index_count : 0;
     r->vis = s_vis_cur;
     r->view = (u8)g_rsx_view_draw;
-    s_pending.vsp_bytes = 0;   /* (they were this draw's) */
 }
 static void eng_draw_buffer(void* user, rsx_topology topology, u32 buffer, u32 vb_off,
                             u32 vertex_count, u32 stride, u32 ib_off, u32 index_count)
 {
+    const u32 vsp_bytes = s_pending.vsp_bytes;   /* this draw's alone (eng_draw) */
     (void)user;
+    s_pending.vsp_bytes = 0;
     if (!vertex_count || !stride || !buffer || buffer > s_buf_count || !s_buf[buffer - 1]) return;
     if (s_rec_count >= ENG_MAX_RECORDS) { s_dropped++; return; }
     EngRecord* r = eng_rec_new();
     *r = s_pending;
+    r->vsp_bytes = vsp_bytes;
     r->kind = ENG_REC_DRAW; r->topology = topology; r->vbuf = buffer;
     r->vb_off = vb_off; r->stride = stride; r->vertex_count = vertex_count;
     r->ib_off = ib_off; r->index_count = index_count;
     r->vis = s_vis_cur;
     r->view = (u8)g_rsx_view_draw;
-    s_pending.vsp_bytes = 0;   /* (they were this draw's) */
 }
 
 static void eng_clear_color(void* user, u32 surface, const float rgba[4])
