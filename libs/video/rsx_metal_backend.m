@@ -2855,13 +2855,17 @@ static u32 s_eng_view_last_frame;
 /* An upscale's numbers, made at record time for its encode: the rows of the
  * motion matrix (x, y, w), the offset in scene pixels and in UV, and whether
  * there is no frame before it to go on from. */
-typedef struct { float k[12]; float jit[2]; float jit_uv[2]; u32 rw, rh; int reset; } EngUpInfo;
+typedef struct { float k[12]; float jit[2]; float jit_uv[2]; u32 rw, rh; int reset; u32 frame; } EngUpInfo;
 #define ENG_UP_INFOS 16u
 static EngUpInfo s_eng_up_info[ENG_UP_INFOS];
 static u32 s_eng_up_next;
 /* Encode time: the kept depth (MTL_DEPTH_FORMAT, the depth target's size),
  * the motion (RG16Float, the scene's size), the scaler and its passes. */
 static id<MTLTexture> s_eng_zkeep, s_eng_mv;
+/* Each surface's own motion (eng_encode_velocity): RGBA32Float at the scene
+ * depth's size, and the present number + 1 of the frame it was cleared for. */
+static id<MTLTexture> s_eng_om;
+static u32 s_eng_om_frame;
 /* MetalFX's output: private storage, as it requires; copied into the frame-size
  * image after, which a readback (a grab, the guest's) can read. */
 static id<MTLTexture> s_eng_tfx_out;
@@ -2942,6 +2946,7 @@ static void eng_read_scale(void)
         }
     }
     s_eng_split = s_eng_split_want;
+    g_rsx_motion_on = s_eng_split;   /* each surface's own motion (eng_encode_velocity) */
     if (s_eng_split) {
         s_eng_scale = s_eng_out_scale * eng_up_fraction();
         static float said = -1.0f;
@@ -2990,6 +2995,13 @@ typedef struct {
      * could not be made. */
     u8                           hdr_plane, plane_failed;
     id<MTLRenderPipelineState>   pso_plane[2];
+    /* Object motion ("two sizes"): its draws write depth (dwrite); the
+     * vertex program's HLSL, kept while g_rsx_motion_on, and the build that
+     * draws it again into the motion target (eng_vel_pso): asked for once,
+     * made on a queue of its own, or failed. */
+    u8                           dwrite, vel_asked, vel_failed;
+    char*                        vs_text;
+    id<MTLRenderPipelineState>   vel_pso;
 } EngPipeline;
 static EngPipeline s_eng_pipe[ENG_MAX_PIPES];
 static u32 s_eng_pipe_count;
@@ -3070,6 +3082,10 @@ typedef struct {
      * dynamic encoder state like the stencil reference. */
     float depth_bias, depth_slope;
     u8    view;                 /* ENG_REC_DRAW: a draw of the title's view (g_rsx_view_draw) */
+    /* ENG_REC_DRAW, MetalFX's temporal upscaler: the vertex constants the
+     * same draw had in the last frame (bind_vs_constants_prev), staged;
+     * vsp_bytes 0: none. vsp_frame: the present number it was recorded in. */
+    u32   vsp_off, vsp_bytes, vsp_frame;
 } EngRecord;
 
 static EngRecord s_eng_rec[ENG_MAX_RECORDS];
@@ -3781,18 +3797,23 @@ static void eng_flush_recorded(void)
                         (u64)p->vs_cb_off + p->vs_cb_bytes <= s_eng_stage_used;
     const int keep_ps = p->ps_cb_bytes && s_eng_stage &&
                         (u64)p->ps_cb_off + p->ps_cb_bytes <= s_eng_stage_used;
+    const int keep_vsp = p->vsp_bytes && s_eng_stage &&
+                         (u64)p->vsp_off + p->vsp_bytes <= s_eng_stage_used;
     const u32 vs_bytes = keep_vs ? p->vs_cb_bytes : 0;
     const u32 ps_bytes = keep_ps ? p->ps_cb_bytes : 0;
-    u8* keep = (vs_bytes || ps_bytes) ? malloc((size_t)vs_bytes + ps_bytes) : NULL;
+    const u32 vsp_bytes = keep_vsp ? p->vsp_bytes : 0;
+    u8* keep = (vs_bytes || ps_bytes || vsp_bytes) ? malloc((size_t)vs_bytes + ps_bytes + vsp_bytes) : NULL;
     if (keep) {
         memcpy(keep, s_eng_stage + p->vs_cb_off, vs_bytes);
         memcpy(keep + vs_bytes, s_eng_stage + p->ps_cb_off, ps_bytes);
+        memcpy(keep + vs_bytes + ps_bytes, s_eng_stage + p->vsp_off, vsp_bytes);
     }
     eng_encode_and_commit(nil);
     /* Unrestorable constants are unbound rather than left pointing into
      * the next arena. */
     if (!keep || !eng_stage_copy(keep, vs_bytes, &p->vs_cb_off)) p->vs_cb_bytes = 0;
     if (!keep || !eng_stage_copy(keep + vs_bytes, ps_bytes, &p->ps_cb_off)) p->ps_cb_bytes = 0;
+    if (!keep || !eng_stage_copy(keep + vs_bytes + ps_bytes, vsp_bytes, &p->vsp_off)) p->vsp_bytes = 0;
     free(keep);
 }
 
@@ -5242,6 +5263,8 @@ static u32 eng_pipeline_create_locked(void* user, const char* vs_hlsl, const cha
     np.pd = pd;
     for (int a = 0; a < 2; a++) for (int b = 0; b < 3; b++) np.pso_ms[a][b] = nil;
     np.hdr_plane = strstr(ps_hlsl, "rsx_hdr_plane") != NULL;
+    np.dwrite = rs->depth_test && rs->depth_write;
+    np.vs_text = (g_rsx_motion_on && np.dwrite) ? strdup(vs_hlsl) : NULL;
     np.zwrite = (rs->depth_test && rs->depth_write) ||
                 (rs->stencil_enable && (rs->s_write_mask & 0xFFu));
     np.wall0  = pd.colorAttachments[0].writeMask == MTLColorWriteMaskAll;
@@ -5262,7 +5285,9 @@ static u32 eng_pipeline_create_locked(void* user, const char* vs_hlsl, const cha
     /* Into the table under the lock, the count last: anything walking the
      * table (eng_rescale, the MSAA twins) sees whole entries. */
     pthread_mutex_lock(&s_eng_pipe_mu);
-    if (s_eng_pipe_count >= ENG_MAX_PIPES) { pthread_mutex_unlock(&s_eng_pipe_mu); free(np.ps_wpos); return 0; }
+    if (s_eng_pipe_count >= ENG_MAX_PIPES) {
+        pthread_mutex_unlock(&s_eng_pipe_mu); free(np.ps_wpos); free(np.vs_text); return 0;
+    }
     const u32 slot = s_eng_pipe_count;
     s_eng_pipe[slot] = np;
     __atomic_store_n(&s_eng_pipe_count, slot + 1, __ATOMIC_RELEASE);
@@ -5284,6 +5309,9 @@ static void eng_pipeline_release(void* user, u32 pipeline)
         s_eng_pipe[pipeline - 1].pd = nil;
         for (int a = 0; a < 2; a++) for (int b = 0; b < 3; b++) s_eng_pipe[pipeline - 1].pso_ms[a][b] = nil;
         s_eng_pipe[pipeline - 1].pso_plane[0] = s_eng_pipe[pipeline - 1].pso_plane[1] = nil;
+        free(s_eng_pipe[pipeline - 1].vs_text);
+        s_eng_pipe[pipeline - 1].vs_text = NULL;
+        s_eng_pipe[pipeline - 1].vel_pso = nil;
     }
     pthread_mutex_unlock(&s_eng_pipe_mu);
 }
@@ -5399,6 +5427,16 @@ static void eng_bind_vs_constants(void* user, const void* data, u32 bytes)
     s_eng_vs_cb_seq = s_eng_submit_seq;
     s_eng_vs_cb_off = s_eng_pending.vs_cb_off;
     s_eng_vs_cb_bytes = bytes;
+}
+
+/* The vertex constants the next draw had in the last frame (object motion,
+ * while g_rsx_motion_on). */
+static void eng_bind_vs_constants_prev(void* user, const void* data, u32 bytes)
+{
+    (void)user;
+    if (!eng_stage_copy(data, bytes, &s_eng_pending.vsp_off)) bytes = 0;
+    s_eng_pending.vsp_bytes = bytes;
+    s_eng_pending.vsp_frame = s_eng_present_no;
 }
 
 static int eng_reuse_vs_constants(void* user)
@@ -5620,6 +5658,7 @@ static int eng_up_info_make(u32 rw, u32 rh)
     u->jit_uv[0] = s_eng_jit_px[0] / (float)rw; u->jit_uv[1] = s_eng_jit_px[1] / (float)rh;
     u->rw = rw; u->rh = rh;
     u->reset = !have_last;
+    u->frame = s_eng_present_no;
     memcpy(s_eng_view_last, m, sizeof s_eng_view_last);
     memcpy(s_eng_xf_last, xf, sizeof s_eng_xf_last);
     s_eng_view_last_frame = s_eng_present_no + 1u;
@@ -5853,7 +5892,7 @@ static void eng_split_drop(void)
         if (o) eng_obj_release(NULL, o);
         if (vo) eng_obj_release(NULL, vo);
     }
-    s_eng_zkeep = nil; s_eng_mv = nil; s_eng_tfx_out = nil;
+    s_eng_zkeep = nil; s_eng_mv = nil; s_eng_tfx_out = nil; s_eng_om = nil; s_eng_om_frame = 0;
 #if ENG_HAVE_METALFX
     s_eng_tfx = nil;
 #endif
@@ -5861,8 +5900,9 @@ static void eng_split_drop(void)
 
 /* The passes: the camera's motion from the kept depth (eng_motion_fs, as
  * rsx_temporal_passes.h's ps_motion: k0, k1, k2 the rows for x, y, w; k3.xy
- * the offset in UV; k4.xy the scene's size, k4.zw its inverse), and a
- * filtered enlargement. */
+ * the offset in UV; k4.xy the scene's size, k4.zw its inverse) -- or, with
+ * k3.z set, a surface's own (texture 1, eng_encode_velocity) where its depth
+ * is still this pixel's, within k3.w -- and a filtered enlargement. */
 static const char* kEngUpMSL =
 "#include <metal_stdlib>\n"
 "using namespace metal;\n"
@@ -5873,9 +5913,14 @@ static const char* kEngUpMSL =
 "}\n"
 "struct MotionK { float4 k0, k1, k2, k3, k4; };\n"
 "fragment float4 eng_motion_fs(UOut i [[stage_in]], depth2d<float> z [[texture(0)]],\n"
+"                              texture2d<float> own [[texture(1)]],\n"
 "                              constant MotionK& k [[buffer(0)]]) {\n"
 "    const uint2 p = uint2(i.pos.xy);\n"
 "    const float d = z.read(p);\n"
+"    if (k.k3.z > 0.5) {\n"
+"        const float4 o = own.read(p);\n"
+"        if (o.a > 0.5 && abs(o.z - d) <= k.k3.w) return float4(o.xy, 0.0, 0.0);\n"
+"    }\n"
 "    const float2 uv = (float2(p) + 0.5) * k.k4.zw;\n"
 "    const float4 h = float4(uv, d, 1.0);\n"
 "    const float w = dot(k.k2, h);\n"
@@ -5883,11 +5928,12 @@ static const char* kEngUpMSL =
 "    const float2 prev = float2(dot(k.k0, h), dot(k.k1, h)) / w * float2(0.5, -0.5) + 0.5;\n"
 "    return float4(prev - (uv - k.k3.xy), 0.0, 0.0);\n"
 "}\n"
-"/* RSX_TEMPORAL_SHOW: the motion, 0.5 grey at none and 1/16 per scene pixel; the depth, 0 white */\n"
+"/* RSX_TEMPORAL_SHOW: the motion, 0.5 grey at none and 1/(2 k.z) per scene pixel\n"
+" * (RSX_TEMPORAL_SHOW_PX, 8: full colour at 8 pixels); the depth, 0 white */\n"
 "fragment float4 eng_motion_show_fs(UOut i [[stage_in]], texture2d<float> mv [[texture(0)]],\n"
 "                                   constant float4& k [[buffer(0)]]) {\n"
 "    const float2 m = mv.read(uint2(i.uv * k.xy)).xy * k.xy;\n"
-"    return float4(0.5 + m.x / 16.0, 0.5 + m.y / 16.0, 0.5, 1.0);\n"
+"    return float4(0.5 + m.x / (2.0 * k.z), 0.5 + m.y / (2.0 * k.z), 0.5, 1.0);\n"
 "}\n"
 "fragment float4 eng_depth_show_fs(UOut i [[stage_in]], depth2d<float> z [[texture(0)]],\n"
 "                                  constant float4& k [[buffer(0)]]) {\n"
@@ -6059,13 +6105,18 @@ static void eng_encode_upscale(id<MTLCommandBuffer> cb, const EngRecord* r)
                 rp.colorAttachments[0].storeAction = MTLStoreActionStore;
                 id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:rp];
                 if (e) {
+                    /* each surface's own motion, where this frame drew any and
+                     * the last frame is the one before it */
+                    const int own = s_eng_om && s_eng_om_frame == u->frame + 1u && !u->reset &&
+                                    [s_eng_om width] >= u->rw && [s_eng_om height] >= u->rh;
                     const float k[20] = { u->k[0], u->k[1], u->k[2], u->k[3],
                                           u->k[4], u->k[5], u->k[6], u->k[7],
                                           u->k[8], u->k[9], u->k[10], u->k[11],
-                                          u->jit_uv[0], u->jit_uv[1], 0.0f, 0.0f,
+                                          u->jit_uv[0], u->jit_uv[1], own ? 1.0f : 0.0f, 4e-6f,
                                           (float)u->rw, (float)u->rh, 1.0f / (float)u->rw, 1.0f / (float)u->rh };
                     [e setRenderPipelineState:s_eng_motion_pso];
                     [e setFragmentTexture:s_eng_zkeep atIndex:0];
+                    [e setFragmentTexture:(own ? s_eng_om : s_null_tex) atIndex:1];
                     [e setFragmentBytes:k length:sizeof k atIndex:0];
                     [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
                     [e endEncoding];
@@ -6087,7 +6138,9 @@ static void eng_encode_upscale(id<MTLCommandBuffer> cb, const EngRecord* r)
                         sr.colorAttachments[0].storeAction = MTLStoreActionStore;
                         id<MTLRenderCommandEncoder> se = sp[show] ? [cb renderCommandEncoderWithDescriptor:sr] : nil;
                         if (se) {
-                            const float sk[4] = { (float)u->rw, (float)u->rh, 0.0f, 0.0f };
+                            static float spx = 0.0f;
+                            if (spx <= 0.0f) { const char* v = getenv("RSX_TEMPORAL_SHOW_PX"); spx = v ? (float)atof(v) : 0.0f; if (spx <= 0.0f) spx = 8.0f; }
+                            const float sk[4] = { (float)u->rw, (float)u->rh, spx, 0.0f };
                             [se setRenderPipelineState:sp[show]];
                             [se setFragmentTexture:(show == 1 ? s_eng_mv : s_eng_zkeep) atIndex:0];
                             [se setFragmentBytes:sk length:sizeof sk atIndex:0];
@@ -6168,6 +6221,7 @@ static void eng_draw(void* user, rsx_topology topology, const void* vertices,
     r->index_count  = indices ? index_count : 0;
     r->vis          = s_vis_cur;
     eng_split_draw();
+    s_eng_pending.vsp_bytes = 0;   /* (they were this draw's) */
 }
 
 static void eng_draw_buffer(void* user, rsx_topology topology, u32 buffer,
@@ -6189,6 +6243,7 @@ static void eng_draw_buffer(void* user, rsx_topology topology, u32 buffer,
     r->index_count  = index_count;
     r->vis          = s_vis_cur;
     eng_split_draw();
+    s_eng_pending.vsp_bytes = 0;   /* (they were this draw's) */
 }
 
 static void eng_clear_color(void* user, u32 surface, const float rgba[4])
@@ -6808,6 +6863,235 @@ static id<MTLTexture> eng_fallback_depth(id<MTLTexture> rt0)
 }
 
 static u32 s_ft_passes, s_ft_resolves, s_ft_copies;   /* PS3_FTRACE: per command buffer */
+/* ---- object motion ("two sizes") -----------------------------------------
+ *
+ * The motion made from the kept depth and the view (eng_motion_fs) is the
+ * camera's: a character running in front of it would be told it moved with
+ * the ground behind. So, as the D3D12 engine does, each opaque draw of the
+ * view whose vertex constants changed since the last frame (the draw engine
+ * hands those over: bind_vs_constants_prev) is drawn again into a target of
+ * its own (s_eng_om, RGBA32Float, the depth target's size) with the scene's
+ * depth bound for testing only, by a build of its pipeline whose vertex
+ * function is the title's vertex program twice -- once as it is, once with
+ * every constant read from the last frame's (buffer 2) -- and whose fragment
+ * function writes where the surface was minus where it is, in UV, with its
+ * depth (rsx_temporal_passes.h's kVelocityPS). Bones, a moving prop and the
+ * camera are all in the constants, so nothing about the title's programs
+ * needs to be known. Metal's attachments are the pass's, so the draws are not
+ * drawn again right after themselves: a pass of the scene that had any is
+ * followed by one pass of them all, tested against the depth as that pass
+ * left it. Each build is made once, on a queue of its own; until it is ready
+ * its draws have the camera's motion. Triangles only (a point's vertex
+ * function would have to write its size). RSX_OBJECT_MOTION=0 leaves it out
+ * (rsx_draw_engine.c). */
+static id<MTLDepthStencilState> s_eng_vel_ds;
+static dispatch_queue_t s_eng_vel_q;
+static const char kEngVelPS[] =
+    "struct VelIn { float4 pos : SV_Position; float4 cur : TEXCOORD0; float4 prev : TEXCOORD1; };\n"
+    "float4 main(VelIn i) : SV_Target {\n"
+    "    if (i.prev.w <= 1e-6 || i.cur.w <= 1e-6) return float4(0.0, 0.0, i.pos.z, 0.0);\n"
+    "    const float2 c = i.cur.xy / i.cur.w, p = i.prev.xy / i.prev.w;\n"
+    "    return float4((p - c) * float2(0.5, -0.5), i.pos.z, 1.0);\n"
+    "}\n";
+
+/* The vertex program's text with a second run of it on the last frame's
+ * constants (vp_p, buffer 2): rsx_cur and rsx_prev, and a main that passes on
+ * both positions (rsx_d3d12_engine.c's eng_vel_vs_text). NULL if the text is
+ * not of the decompiler's shape. */
+static char* eng_vel_vs_text(const char* vs)
+{
+    static const char kOff[] = "    float4 vp_posoffset;\n";
+    static const char kMain[] = "VSOutput main(VSInput input) {\n";
+    static const char kPrevCb[] = "};\ncbuffer VPPrev : register(b2) { float4 vp_p[512]; };\n";
+    static const char kCur[] = "VSOutput rsx_cur(VSInput input) {\n";
+    static const char kPrev[] = "#define vp_c vp_p\nVSOutput rsx_prev(VSInput input) {\n";
+    static const char kTail[] =
+        "#undef vp_c\n"
+        "struct VelOutput { float4 pos:SV_Position; float4 cur:TEXCOORD0; float4 prev:TEXCOORD1; };\n"
+        "VelOutput main(VSInput input) {\n"
+        "    VSOutput a = rsx_cur(input); VSOutput b = rsx_prev(input);\n"
+        "    VelOutput v; v.pos = a.pos; v.cur = a.pos; v.prev = b.pos; return v;\n"
+        "}\n";
+    const char* off = strstr(vs, kOff);
+    const char* cb_end = off ? strstr(off, "};\n") : NULL;
+    const char* mn = strstr(vs, kMain);
+    if (!cb_end || !mn || mn < cb_end || strstr(mn + 1, kMain)) return NULL;
+    const char* body = mn + sizeof kMain - 1;
+    const size_t body_len = strlen(body);
+    const size_t n = (size_t)(cb_end - vs) + sizeof kPrevCb + (size_t)(mn - (cb_end + 3)) + sizeof kCur + body_len +
+                     sizeof kPrev + body_len + sizeof kTail + 8;
+    char* out = (char*)malloc(n);
+    if (!out) return NULL;
+    char* w = out;
+    memcpy(w, vs, (size_t)(cb_end - vs)); w += cb_end - vs;
+    memcpy(w, kPrevCb, sizeof kPrevCb - 1); w += sizeof kPrevCb - 1;
+    memcpy(w, cb_end + 3, (size_t)(mn - (cb_end + 3))); w += mn - (cb_end + 3);
+    memcpy(w, kCur, sizeof kCur - 1); w += sizeof kCur - 1;
+    memcpy(w, body, body_len); w += body_len;
+    memcpy(w, kPrev, sizeof kPrev - 1); w += sizeof kPrev - 1;
+    memcpy(w, body, body_len); w += body_len;
+    memcpy(w, kTail, sizeof kTail); /* with its 0 */
+    return out;
+}
+
+/* The pipeline's object-motion build, or nil while it is being made (asked
+ * for here, once) or could not be. */
+static id<MTLRenderPipelineState> eng_vel_pso(u32 pipeline)
+{
+    if (!pipeline || pipeline > s_eng_pipe_count) return nil;
+    EngPipeline* p = &s_eng_pipe[pipeline - 1];
+    pthread_mutex_lock(&s_eng_pipe_mu);
+    id<MTLRenderPipelineState> ps = p->vel_pso;
+    const int ask = !ps && !p->vel_asked && !p->vel_failed && p->vs_text && p->pd;
+    char* text = NULL;
+    MTLRenderPipelineDescriptor* pd = nil;
+    MTLRenderPipelineDescriptor* base = nil;
+    if (ask) {
+        p->vel_asked = 1;
+        text = eng_vel_vs_text(p->vs_text);
+        if (text) { base = p->pd; pd = [p->pd copy]; }
+        else p->vel_failed = 1;
+    }
+    pthread_mutex_unlock(&s_eng_pipe_mu);
+    if (text) {
+        static dispatch_once_t once;
+        dispatch_once(&once, ^{
+            s_eng_vel_q = dispatch_queue_create("rsx motion pipelines",
+                dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0));
+        });
+        dispatch_async(s_eng_vel_q, ^{ @autoreleasepool {
+            id<MTLFunction> vs = eng_function(text, RSX_SHADER_STAGE_VERTEX, "vpv");
+            id<MTLFunction> fs = eng_function(kEngVelPS, RSX_SHADER_STAGE_FRAGMENT, "fpv");
+            free(text);
+            id<MTLRenderPipelineState> built = nil;
+            NSError* err = nil;
+            if (vs && fs) {
+                pd.vertexFunction   = vs;
+                pd.fragmentFunction = fs;
+                for (NSUInteger k = 0; k < RSX_BE_MAX_COLOR_TARGETS + 1; k++) {
+                    pd.colorAttachments[k].pixelFormat     = MTLPixelFormatInvalid;
+                    pd.colorAttachments[k].blendingEnabled = NO;
+                    pd.colorAttachments[k].writeMask       = MTLColorWriteMaskAll;
+                }
+                pd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA32Float;
+                pd.rasterSampleCount      = 1;
+                pd.alphaToCoverageEnabled = NO;
+                built = [s_dev newRenderPipelineStateWithDescriptor:pd error:&err];
+            }
+            pthread_mutex_lock(&s_eng_pipe_mu);
+            if (p->pd == base) {
+                if (built) p->vel_pso = built;
+                else p->vel_failed = 1;
+            }
+            pthread_mutex_unlock(&s_eng_pipe_mu);
+            if (!built) {
+                static int n;
+                if (n < 8 && ++n)
+                    fprintf(stderr, "[rsx engine/metal] object motion: no build for pipeline %u%s%s\n", pipeline,
+                            err ? ": " : "", err ? [[err localizedDescription] UTF8String] : "");
+            }
+        } });
+    }
+    return ps;
+}
+
+/* A draw that is drawn again for its own motion. */
+static int eng_rec_velocity(const EngRecord* r)
+{
+    if (r->kind != ENG_REC_DRAW || !r->vsp_bytes || !r->vs_cb_bytes || !r->depth || !r->nrt) return 0;
+    if (r->topology != MTLPrimitiveTypeTriangle && r->topology != MTLPrimitiveTypeTriangleStrip) return 0;
+    if (!r->pipeline || r->pipeline > s_eng_pipe_count) return 0;
+    return s_eng_pipe[r->pipeline - 1].dwrite;
+}
+
+/* After a pass of records [from, to) against `depth` (zbuf, single-sampled,
+ * pf host pixels per guest pixel): those draws again, into s_eng_om. */
+static void eng_encode_velocity(id<MTLCommandBuffer> cb, id<MTLBuffer> stage, u32 from, u32 to,
+                                u32 depth, id<MTLTexture> zbuf, float pf)
+{
+    if (!s_eng_split || !g_rsx_motion_on || !zbuf || [zbuf pixelFormat] != MTL_DEPTH_FORMAT) return;
+    id<MTLRenderCommandEncoder> e = nil;
+    for (u32 i = from; i < to; i++) {
+        const EngRecord* r = &s_eng_rec[i];
+        if (r->depth != depth || !eng_rec_velocity(r)) continue;
+        id<MTLRenderPipelineState> ps = eng_vel_pso(r->pipeline);
+        id<MTLBuffer> vbuf = r->vbuf ? eng_buf(r->vbuf) : stage;
+        if (!ps || !vbuf) continue;
+        if (!e) {
+            const NSUInteger zw = [zbuf width], zh = [zbuf height];
+            if (!s_eng_om || [s_eng_om width] != zw || [s_eng_om height] != zh) {
+                s_eng_om = eng_up_texture(s_eng_om, MTLPixelFormatRGBA32Float, zw, zh,
+                                          MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
+                s_eng_om_frame = 0;
+            }
+            if (!s_eng_om) return;
+            if (!s_eng_vel_ds) {
+                /* against the depth the draws themselves wrote: where each is in front */
+                MTLDepthStencilDescriptor* dd = [MTLDepthStencilDescriptor new];
+                dd.depthCompareFunction = MTLCompareFunctionLessEqual;
+                dd.depthWriteEnabled    = NO;
+                s_eng_vel_ds = [s_dev newDepthStencilStateWithDescriptor:dd];
+                if (!s_eng_vel_ds) return;
+            }
+            MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
+            rp.colorAttachments[0].texture     = s_eng_om;
+            rp.colorAttachments[0].loadAction  = s_eng_om_frame == r->vsp_frame + 1u ? MTLLoadActionLoad
+                                                                                     : MTLLoadActionClear;
+            rp.colorAttachments[0].clearColor  = MTLClearColorMake(0, 0, 0, 0);
+            rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+            rp.depthAttachment.texture         = zbuf;
+            rp.depthAttachment.loadAction      = MTLLoadActionLoad;
+            rp.depthAttachment.storeAction     = MTLStoreActionStore;
+            rp.stencilAttachment.texture       = zbuf;
+            rp.stencilAttachment.loadAction    = MTLLoadActionLoad;
+            rp.stencilAttachment.storeAction   = MTLStoreActionStore;
+            e = [cb renderCommandEncoderWithDescriptor:rp];
+            if (!e) return;
+            s_eng_om_frame = r->vsp_frame + 1u;
+            [e setDepthStencilState:s_eng_vel_ds];
+        }
+        const EngPipeline* p = &s_eng_pipe[r->pipeline - 1];
+        [e setRenderPipelineState:ps];
+        [e setCullMode:p->cull];
+        [e setFrontFacingWinding:p->winding];
+        [e setDepthClipMode:p->clip];
+        [e setDepthBias:r->depth_bias slopeScale:r->depth_slope * pf clamp:0.0f];
+        [e setViewport:(MTLViewport){ r->vp[0] * pf, r->vp[1] * pf, r->vp[2] * pf, r->vp[3] * pf, 0.0, 1.0 }];
+        u32 x = 0, y = 0, w = (u32)[s_eng_om width], h = (u32)[s_eng_om height];
+        if (r->sc[2] && r->sc[3]) {
+            x = r->sc[0]; y = r->sc[1]; w = r->sc[2]; h = r->sc[3];
+            if (pf != 1.0f) sc_rect_f(pf, &x, &y, &w, &h);
+        }
+        [e setScissorRect:(MTLScissorRect){ x, y, w, h }];
+        [e setVertexBuffer:vbuf offset:r->vb_off atIndex:MTL_VB_INDEX];
+        [e setVertexBuffer:stage offset:r->vs_cb_off atIndex:0];
+        [e setVertexBuffer:stage offset:r->vsp_off atIndex:2];
+        for (u32 u = 0; u < RSX_BE_MAX_VERTEX_TEXTURES; u++) {
+            id<MTLTexture> t = eng_obj(r->vtex[u]);
+            [e setVertexTexture:(t ? t : s_null_tex) atIndex:MTL_VTEX_INDEX(u)];
+            [e setVertexSamplerState:(r->vsamp[u] >= 0 ? s_eng_samp[r->vsamp[u]].samp : s_default_sampler)
+                             atIndex:MTL_VSAMP_INDEX(u)];
+        }
+        if (r->index_count)
+            [e drawIndexedPrimitives:r->topology indexCount:r->index_count indexType:MTLIndexTypeUInt32
+                         indexBuffer:vbuf indexBufferOffset:r->ib_off];
+        else
+            [e drawPrimitives:r->topology vertexStart:0 vertexCount:r->vertex_count];
+    }
+    if (e) {
+        [e endEncoding];
+        /* RSX_TEMPORAL_LOG=<present>: the passes of own motion, as the motion rows */
+        static int lg = -1; static u32 at;
+        if (lg < 0) { const char* v = getenv("RSX_TEMPORAL_LOG"); lg = v ? 60 : 0; at = v ? (u32)atoi(v) : 0; }
+        if (lg > 0 && s_eng_om_frame >= at + 1u && lg--) {
+            u32 n = 0, all = 0;
+            for (u32 i = from; i < to; i++)
+                if (s_eng_rec[i].depth == depth && eng_rec_velocity(&s_eng_rec[i])) { all++; n += eng_vel_pso(s_eng_rec[i].pipeline) != nil; }
+            fprintf(stderr, "[temporal] present %u: own motion of %u of %u draws\n", s_eng_om_frame - 1u, n, all);
+        }
+    }
+}
+
 static void eng_encode_records(id<MTLCommandBuffer> cb, id<MTLBuffer> stage)
 {
     u32 i = 0;
@@ -7109,6 +7393,7 @@ static void eng_encode_records(id<MTLCommandBuffer> cb, id<MTLBuffer> stage)
          * draws' viewports, scissors and WPOS follow it (eng_scales). */
         const float pf = attach ? eng_obj_fx(rt[0]) : eng_obj_fx(depth);
         s_ft_passes++;
+        const u32 pass_from = i;
         while (i < s_eng_rec_count && s_eng_rec[i].kind == ENG_REC_DRAW &&
                eng_record_targets_are(&s_eng_rec[i], rt, nrt) &&
                (s_eng_rec[i].depth == depth ||
@@ -7133,6 +7418,8 @@ static void eng_encode_records(id<MTLCommandBuffer> cb, id<MTLBuffer> stage)
             i++;
         }
         [enc endEncoding];
+        if (s_eng_split && msn == 1 && depth && zbuf != zfallback)
+            eng_encode_velocity(cb, stage, pass_from, i, depth, zbuf, pf);
         /* A single-sampled pass that wrote depth or stencil leaves the depth
          * twin behind. */
         if (msn == 1 && depth && zbuf != zfallback && pass_zwrite && s_eng_twin[depth - 1])
@@ -8452,6 +8739,7 @@ static const rsx_draw_backend s_engine_backend = {
     .bind_targets         = eng_bind_targets,
     .bind_pipeline        = eng_bind_pipeline,
     .bind_vs_constants    = eng_bind_vs_constants,
+    .bind_vs_constants_prev = eng_bind_vs_constants_prev,
     .reuse_vs_constants   = eng_reuse_vs_constants,
     .buffer_wrap          = eng_buffer_wrap,
     .buffer_release       = eng_buffer_release,
