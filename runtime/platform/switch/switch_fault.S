@@ -4,23 +4,24 @@
 // Horizon writes the interrupted x0-x8, lr, sp, pc, pstate and the fault's
 // syndrome and address into a frame in that thread's local region and
 // re-enters the program at its entry point with x0 = the kind of exception
-// and x1 = the frame; every other register, the stack pointer included, is
-// as the interrupted code left it. libnx's start-up code branches here for
-// that case. svcReturnFromException(0) then resumes from the frame.
+// and x1 = the frame. x9 and up are as the interrupted code left them; the
+// stack pointer is not: it points at the frame, in the thread's local region
+// with nothing mapped below it (seen on a console, 2026-12-08: an entry that
+// pushed below it took a data abort of its own). x0-x8, sp, lr and pc are put
+// back from the frame by svcReturnFromException, which then resumes there.
+// libnx's start-up code branches here for that case.
 //
 // libnx's own entry (weak, replaced by this one) copies the state into one
 // global dump and switches to one global stack, which two threads faulting
 // together would share. Here each thread serves its own fault on its own
-// stack: every register the C code may change, and the rest for its record,
-// is saved below the interrupted stack pointer (AArch64 has no red zone),
+// stack: the interrupted stack pointer is taken from the frame, and every
+// register the C code may change, and the rest for its record, is saved
+// below it (AArch64 has no red zone; a margin is left all the same).
 // ps3_switch_fault_handle (switch_posix.c) decides -- a page of a guest
 // address space to commit, a handler registered as a signal's -- and the
 // registers are put back before the return. A fault nobody claims is
 // returned unhandled, which is what a program with no handler at all gets:
 // the system's crash report.
-//
-// Not run yet where it matters: an emulator ends the program at the abort
-// instead of coming here.
 #if defined(__SWITCH__)
 
     .section .text.__libnx_exception_entry, "ax", %progbits
@@ -30,7 +31,13 @@
 __libnx_exception_entry:
     cbz     x1, 9f
 
+    // (x2 is free: the frame holds it, and the record below gets it from there)
+    ldr     x2, [x1, #0x50]                 // ThreadExceptionFrameA64.sp, the interrupted stack
+    sub     x2, x2, #0x100
+    and     x2, x2, #-16
+    mov     sp, x2
     sub     sp, sp, #0x310
+    ldr     x2, [x1, #0x10]                 // the interrupted x2 (cpu_gprs[2])
     stp     x2,  x3,  [sp, #0x00]
     stp     x4,  x5,  [sp, #0x10]
     stp     x6,  x7,  [sp, #0x20]
