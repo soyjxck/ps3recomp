@@ -66,4 +66,12 @@ static inline double ppu_fma_fast(double a, double c, double b)
 
 #define fma(a, c, b) ppu_fma_fast((a), (c), (b))
 
+/* Native code written against the lifted code (a port's hand-written bodies
+ * for lifted functions) may name the compiler's builtin instead, which the
+ * macro above does not reach: PPU_FMA_FAST_BUILTIN sends that through here
+ * too. The result is the same either way; only the time differs. */
+#ifdef PPU_FMA_FAST_BUILTIN
+#define __builtin_fma(a, c, b) ppu_fma_fast((a), (c), (b))
+#endif
+
 #endif /* PS3RECOMP_PPU_FMA_FAST_H */
