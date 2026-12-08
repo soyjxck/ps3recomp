@@ -209,9 +209,17 @@ static volatile uint64_t  s_faults, s_protected;
 
 static uint32_t wp_now_ms(void)
 {
+#ifdef __APPLE__
+    /* macOS's CLOCK_MONOTONIC is the wall clock less the boot time
+     * (gettimeofday and _mach_boottime_usec, several reads of the commpage);
+     * CLOCK_UPTIME_RAW is the counter alone. It stops while the machine
+     * sleeps, which a 2 s quarantine does not mind. */
+    const uint32_t ms = (uint32_t)(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000000u);
+#else
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     const uint32_t ms = (uint32_t)((uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u);
+#endif
     return ms ? ms : 1u;
 }
 
@@ -259,7 +267,9 @@ uint64_t vm_watch_arm(uint32_t ea, uint32_t len, uint32_t* unwatched)
     uint32_t un = 0;
     uint64_t stamp = 0;
     if (!s_on || !len) { if (unwatched) *unwatched = 1; return 0; }
-    const uint32_t now = wp_now_ms();
+    /* The time only for an open page that was written: a texture whose pages
+     * are all watched (the usual case, every bind) reads no clock. */
+    uint32_t now = 0;
     const uint32_t p0 = ea >> s_shift;
     const uint32_t p1 = (uint32_t)(((uint64_t)ea + len - 1) >> s_shift);
     uint32_t run0 = 0; int in_run = 0;
@@ -267,6 +277,7 @@ uint64_t vm_watch_arm(uint32_t ea, uint32_t len, uint32_t* unwatched)
         stamp += (uint64_t)__atomic_load_n(&s_gen[p], __ATOMIC_ACQUIRE) * (uint64_t)(p - p0 + 1);
         if (!s_prot[p]) {
             const uint32_t q = s_quar[p];
+            if (q && !now) now = wp_now_ms();
             const int quarantined = q && now - q < WP_QUARANTINE;
             if (quarantined) un++;
             else if (!in_run) { in_run = 1; run0 = p; }
