@@ -3121,6 +3121,7 @@ static os_unfair_lock s_eng_stage_lock = OS_UNFAIR_LOCK_INIT;
 /* Submits so far, and the submit/offset of the last VS constant block. */
 static u32 s_eng_submit_seq;
 static u32 s_eng_vs_cb_seq = ~0u, s_eng_vs_cb_off, s_eng_vs_cb_bytes;
+static u64 s_eng_vs_cb_sig;    /* the rows the last staged block holds: g_rsx_vs_rows.sig, 0 all */
 
 /* What the bind_* calls have accumulated for the next draw. */
 static EngRecord s_eng_pending;
@@ -5427,15 +5428,39 @@ static void eng_bind_targets(void* user, const u32* surfaces, u32 count,
 static void eng_bind_pipeline(void* user, u32 pipeline)
 { (void)user; s_eng_pending.pipeline = pipeline; }
 
+/* The block is 512 rows and a tail, 8 KB a draw; a vertex program reads
+ * only the rows g_rsx_vs_rows names (16 in 3 runs at the median) and the
+ * tail, so only those are copied. The arena keeps the block's full size and
+ * offsets; the rows not copied hold whatever the arena held, and nothing
+ * reads them. In Ch.5 "One" the whole-block copy was 5-7% of the walker
+ * thread's busy time. */
 static void eng_bind_vs_constants(void* user, const void* data, u32 bytes)
 {
     (void)user;
-    if (!eng_stage_copy(data, bytes, &s_eng_pending.vs_cb_off)) bytes = 0;
+    const u32 body = RSX_DSP_NUM_CONSTANTS * 16u;
+    const rsx_vs_rows* rows = &g_rsx_vs_rows;
+    u64 sig = 0;
+    if (rows->n && bytes > body) {
+        u32 off = 0;
+        if (eng_stage_reserve(bytes, &off)) {
+            u8* dst = s_eng_stage + off;
+            const u8* src = (const u8*)data;
+            for (u32 k = 0; k < rows->n; k++)
+                memcpy(dst + (size_t)rows->lo[k] * 16u, src + (size_t)rows->lo[k] * 16u, (size_t)rows->cnt[k] * 16u);
+            memcpy(dst + body, src + body, bytes - body);
+            s_eng_pending.vs_cb_off = off;
+            sig = rows->sig;
+        } else
+            bytes = 0;
+    } else {
+        if (!eng_stage_copy(data, bytes, &s_eng_pending.vs_cb_off)) bytes = 0;
+    }
     s_eng_pending.vs_cb_bytes = bytes;
     /* The copy may have submitted (a full arena), so read the count after. */
     s_eng_vs_cb_seq = s_eng_submit_seq;
     s_eng_vs_cb_off = s_eng_pending.vs_cb_off;
     s_eng_vs_cb_bytes = bytes;
+    s_eng_vs_cb_sig = sig;
 }
 
 /* The vertex constants the next draw had in the last frame (object motion,
@@ -5452,6 +5477,8 @@ static int eng_reuse_vs_constants(void* user)
 {
     (void)user;
     if (s_eng_vs_cb_seq != s_eng_submit_seq || !s_eng_vs_cb_bytes) return 0;
+    /* A block of some rows serves only a program that reads the same rows. */
+    if (s_eng_vs_cb_sig && s_eng_vs_cb_sig != g_rsx_vs_rows.sig) return 0;
     s_eng_pending.vs_cb_off = s_eng_vs_cb_off;
     s_eng_pending.vs_cb_bytes = s_eng_vs_cb_bytes;
     return 1;
