@@ -2206,8 +2206,9 @@ static int eng_pl_parse(const char* line, char vs[24], char ps[24], rsx_be_rende
     return 1;
 }
 /* Reads the list: into the set, and into *lines (malloc'd strings) when
- * asked. 1 when it is of this layout. */
-static int eng_pl_read(const char* path, const char* head, char*** lines, u32* nlines)
+ * asked -- the lines new to the set, or with every set, all of them. 1 when
+ * it is of this layout. */
+static int eng_pl_read(const char* path, const char* head, char*** lines, u32* nlines, int every)
 {
     FILE* f = fopen(path, "r");
     if (!f) return 0;
@@ -2219,7 +2220,7 @@ static int eng_pl_read(const char* path, const char* head, char*** lines, u32* n
         line[strcspn(line, "\r\n")] = 0;
         if (!line[0] || line[0] == '#') continue;
         const int fresh = eng_pl_set_add(fnv1a64(line, strlen(line), 1469598103934665603ull));
-        if (!fresh || !lines) continue;
+        if ((!fresh && !every) || !lines) continue;
         if (*nlines == cap) {
             char** grown = (char**)realloc(*lines, (cap = cap ? cap * 2u : 1024u) * sizeof(char*));
             if (!grown) break;
@@ -2234,13 +2235,22 @@ static int eng_pl_read(const char* path, const char* head, char*** lines, u32* n
  * warm-up). Under s_pl_lock. */
 static void eng_pl_open_locked(char*** lines, u32* nlines)
 {
-    if (s_pl_state) return;
-    s_pl_state = -1;
     char path[1100], head[160];
+    if (s_pl_state) {
+        /* Opened already, by a pipeline built before the warm-up started (a
+         * guest prewarm's): the warm-up still gets what the list holds. */
+        if (s_pl_state > 0 && lines && eng_pl_path(path, sizeof path)) {
+            eng_pl_header(head, sizeof head);
+            fflush(s_pl_out);
+            eng_pl_read(path, head, lines, nlines, 1);
+        }
+        return;
+    }
+    s_pl_state = -1;
     if (!eng_pl_path(path, sizeof path)) return;
     if (!(s_pl_set = (u64*)calloc(ENG_PL_SET, sizeof(u64)))) return;
     eng_pl_header(head, sizeof head);
-    const int keep = eng_pl_read(path, head, lines, nlines);
+    const int keep = eng_pl_read(path, head, lines, nlines, 0);
     if (!(s_pl_out = fopen(path, keep ? "a" : "w"))) return;
     if (!keep) { fprintf(s_pl_out, "%s\n", head); fflush(s_pl_out); }
     s_pl_state = 1;
