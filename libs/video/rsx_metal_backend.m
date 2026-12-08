@@ -3953,10 +3953,13 @@ static void eng_query_report(void* user, u32 query, u32 report_index)
 }
 
 static void eng_pt_stop(void);
+static dispatch_queue_t s_eng_vel_q;   /* the object-motion builds' queue (eng_vel_pso) */
+
 static void eng_shutdown(void* user)
 {
     (void)user;
     eng_pt_stop();   /* joins the present thread before anything it uses goes */
+    if (s_eng_vel_q) dispatch_sync(s_eng_vel_q, ^{});   /* and the object-motion builds still running */
     eng_archive_save();
     pthread_mutex_lock(&s_eng_arch_mu);
     if (s_eng_list) { fclose(s_eng_list); s_eng_list = NULL; }
@@ -3972,6 +3975,9 @@ static void eng_shutdown(void* user)
         s_eng_pipe[i].pd = nil;
         for (int a = 0; a < 2; a++) for (int b = 0; b < 3; b++) s_eng_pipe[i].pso_ms[a][b] = nil;
         s_eng_pipe[i].pso_plane[0] = s_eng_pipe[i].pso_plane[1] = nil;
+        free(s_eng_pipe[i].vs_text);
+        s_eng_pipe[i].vs_text = NULL;
+        s_eng_pipe[i].vel_pso = nil;
     }
     for (u32 i = 0; i < s_eng_func_count; i++) s_eng_func[i].fn = nil;
     for (u32 i = 0; i < s_eng_samp_count; i++) s_eng_samp[i].samp = nil;
@@ -6195,6 +6201,10 @@ static void eng_draw(void* user, rsx_topology topology, const void* vertices,
                      u32 index_count)
 {
     (void)user;
+    /* the last frame's constants bound for this draw (eng_bind_vs_constants_prev): its own, recorded or not,
+     * never the next draw's */
+    const u32 vsp_bytes = s_eng_pending.vsp_bytes;
+    s_eng_pending.vsp_bytes = 0;
     if (!vertex_count || !stride) return;
     if (!eng_record_room()) return;
     /* One reservation for both: a second one that filled the arena would
@@ -6220,8 +6230,8 @@ static void eng_draw(void* user, rsx_topology topology, const void* vertices,
     r->ib_off       = ib_off;
     r->index_count  = indices ? index_count : 0;
     r->vis          = s_vis_cur;
+    r->vsp_bytes    = vsp_bytes;
     eng_split_draw();
-    s_eng_pending.vsp_bytes = 0;   /* (they were this draw's) */
 }
 
 static void eng_draw_buffer(void* user, rsx_topology topology, u32 buffer,
@@ -6229,6 +6239,8 @@ static void eng_draw_buffer(void* user, rsx_topology topology, u32 buffer,
                             u32 ib_off, u32 index_count)
 {
     (void)user;
+    const u32 vsp_bytes = s_eng_pending.vsp_bytes;   /* this draw's, recorded or not (eng_draw) */
+    s_eng_pending.vsp_bytes = 0;
     if (!vertex_count || !stride || !eng_buf(buffer)) return;
     if (!eng_record_room()) return;
     EngRecord* r = &s_eng_rec[s_eng_rec_count++];
@@ -6242,8 +6254,8 @@ static void eng_draw_buffer(void* user, rsx_topology topology, u32 buffer,
     r->ib_off       = ib_off;
     r->index_count  = index_count;
     r->vis          = s_vis_cur;
+    r->vsp_bytes    = vsp_bytes;
     eng_split_draw();
-    s_eng_pending.vsp_bytes = 0;   /* (they were this draw's) */
 }
 
 static void eng_clear_color(void* user, u32 surface, const float rgba[4])
