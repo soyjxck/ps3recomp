@@ -247,10 +247,14 @@ found:
   is left at the start to the log (`flexible memory left at the start`). A
   title can ask for a size of its own: `FLEXIBLE_MB` of
   `ps3recomp_ps4_title()` fills in the program's memory parameter
-  (`_sceKernelMemParam`'s `flexibleMemorySize`, as a retail game asks).
+  (`_sceKernelMemParam`'s `flexibleMemorySize`, as a retail game asks; the
+  process parameter points at it, read back from the linked program).
   Off by default: a value the system does not accept may keep the title from
   starting, and none has been tried. The heap does not depend on it: with
-  `BIG_IMAGE` the kit makes it in direct memory.
+  `BIG_IMAGE` the kit makes it in direct memory. A recompiled game's image is
+  about 420 MiB (Drakengard 3's: 418 MiB in memory, 335 MiB of it code): of
+  448 MiB that leaves about 30, of 720 about 300. Which of the two a console
+  gives is the first thing its log answers.
 - **Threads.** The kit's `pthread_create` places the stacks: one of 8 MiB or
   more is reserved and backed with direct memory as the thread reaches down
   it, which is what a 256 MiB guest thread needs. The shared thread layer is
@@ -268,7 +272,27 @@ found:
   The SPU regions (`tools/spu_regions.py`), which need both, are built as
   their stubs (`PS3RECOMP_NO_SPU_REGIONS`): every hook says no and the lifted
   SPU code runs. Check a linked program for instructions this processor lacks
-  with `tools/ps4/check_isa.sh`.
+  with `tools/ps4/check_isa.sh`. Jaguar does have AMD's SSE4a, which the
+  compiler uses for `btver2` (`insertq` in the vector helpers): such a
+  program does not run on an Intel PC, so a console's rules on Linux are
+  tried with `x86-64-v2` there, which has no FMA either.
+- **What software FMA costs.** The `fma()` and `fmaf()` a title links are
+  OpenOrbis' musl's (`libc.a`): exact, so the results are those of the
+  instruction, bit for bit, and slow. Measured on a Core i9-13900K with those
+  very objects (a benchmark built without FMA): a lifted `fmadds` 12.2 ns in
+  place of 0.5 ns with the instruction; an `fmaf` (a lifted SPU `fma`,
+  `fms`, `fnms`) 1.6 ns for independent ones and 3.3 ns in a dependent chain,
+  in place of 0.4 ns. One recompiled game (Drakengard 3, its first battle,
+  counted under a console's rules on Linux built without FMA) calls `fma()`
+  225,000 times and `fmaf()` 265,000 times a frame, 173,000 and 199,000 of
+  them on the game's main thread: 2.3 to 2.6 ms more a frame on that thread
+  on the i9, and about 12 to 21 ms on a Jaguar at a guess of five to eight
+  times slower a thread. Not done: a cheaper exact path for the common case,
+  where all three of an `fmadds`'s operands are single-precision values
+  (musl's own `fmaf` does that in about 2 ns: a double product, exact for
+  single inputs, a double sum, and a check for the one rounding case where
+  that is not the fused result). It would need a test over many inputs, bit
+  for bit against `fma()`, before it went into the lifter.
 - **Thread-locals** are the processor's own here (not emulated as on the
   PlayStation 5). The pending tail call still lives in the guest context
   (`PS3RECOMP_CTX_TRAMPOLINE`, on for every console), so a PlayStation 4
@@ -292,6 +316,10 @@ found:
 - `tools/ps4/test_vm.sh` runs `console_vm.c` and `ps4_host.c` against a
   stand-in for the kernel's memory calls on Linux: an arena committed on first
   touch by eight threads at once, protection, decommit, release.
+- A whole recompiled game (Drakengard 3 at 0.8.0, 2026-12-08) builds,
+  links and packages: `eboot.bin` 393 MB, 71.6 million instructions, none
+  that a Jaguar lacks. Under a console's rules on Linux, built without FMA,
+  it plays its first battle (that port's `docs/CONSOLES.md`).
 - Not known until a console runs them: whether the system loads a 339 MB
   program; every call into the system (memory, pad, sound, the presenter),
   among them whether direct memory can be made inaccessible page by page,
