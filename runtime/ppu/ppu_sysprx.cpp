@@ -250,11 +250,43 @@ static struct LwmSlot* lwm_slot(uint32_t addr)
  * waiter that gives up leaves the word at 2, so the next release wakes a
  * waiter that is not there.
  *
+ * Both (Linux): on the word, sleeping on a futex, until the thread has waited
+ * LWM_FAIR_US; then it joins the queue, and a release with threads queued
+ * hands the lock over as above. A lock that is only ever held briefly never
+ * forms a queue, so the heap lock is not a convoy: on the queue alone,
+ * Drakengard 3's main thread (allocating) and render thread (freeing) slept
+ * ~65,000 times a second between them, 17% and 21% of a core in the kernel.
+ * A lock held for most of a frame still reaches a thread that wants it, a
+ * millisecond late. Woken waiters take the word as 2 (a futex mutex's usual
+ * rule), so no sleeper is left behind when a queued thread takes a free lock
+ * as 1; with threads on the word the word stays 2 while anyone queues.
+ *
  * Any thread may release, and releasing a free lock does nothing. */
 #ifdef _WIN32
 #pragma comment(lib, "synchronization.lib")
+#endif
+#if defined(_WIN32) || defined(__linux__)
+/* LWM_KERNEL=1: the queue alone. */
 static int lwm_kernel(void)
 { static int k = -1; if (k < 0) k = getenv("LWM_KERNEL") ? 1 : 0; return k; }
+#endif
+#ifdef __linux__
+#include <linux/futex.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#include <time.h>
+enum { LWM_FAIR_US = 1000 };
+/* The futex is the word's low 32 bits: it only ever holds 0, 1 or 2. */
+static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__, "the futex is the low half of the state word");
+static inline void lwm_futex_wait(struct LwmSlot* sl, long long us)
+{
+    struct timespec ts = { (time_t)(us / 1000000), (long)(us % 1000000) * 1000 };
+    syscall(SYS_futex, (int*)&sl->state, FUTEX_WAIT_PRIVATE, 2, &ts, nullptr, 0);
+}
+static inline void lwm_futex_wake(struct LwmSlot* sl)
+{
+    syscall(SYS_futex, (int*)&sl->state, FUTEX_WAKE_PRIVATE, 1, nullptr, nullptr, 0);
+}
 #endif
 static inline void lwm_qlock(struct LwmSlot* sl)
 {
@@ -277,6 +309,29 @@ static int lwm_try(struct LwmSlot* sl)
 static int lwm_acquire(struct LwmSlot* sl, uint64_t timeout_us)
 {
     if (lwm_try(sl)) return 1;
+#ifdef __linux__
+    const bool word = !lwm_kernel();
+    long long deadline = 0;
+    if (word) {
+        for (int i = 0; i < 200; i++) {
+            if (sl->state == 0 && lwm_try(sl)) return 1;
+            YieldProcessor();
+        }
+        const long long t0 = lwm_now_us();
+        deadline = timeout_us ? t0 + (long long)timeout_us : 0;
+        for (;;) {
+            if (InterlockedExchange(&sl->state, 2) == 0) return 1;
+            const long long now = lwm_now_us();
+            if (timeout_us && now >= deadline) return 0;
+            long long us = t0 + LWM_FAIR_US - now;
+            if (us <= 0) break;                 /* waited long enough: queue */
+            if (timeout_us && deadline - now < us) us = deadline - now;
+            lwm_futex_wait(sl, us);
+        }
+    } else {
+        deadline = timeout_us ? lwm_now_us() + (long long)timeout_us : 0;
+    }
+#endif
 #ifdef _WIN32
     if (!lwm_kernel()) {
         for (int i = 0; i < 200; i++) {
@@ -300,7 +355,10 @@ static int lwm_acquire(struct LwmSlot* sl, uint64_t timeout_us)
         return 1;
     }
 #endif
+#ifndef __linux__
+    const bool word = false;
     const long long deadline = timeout_us ? lwm_now_us() + (long long)timeout_us : 0;
+#endif
     struct LwmWaiter w;
     w.next = NULL; w.ev = lwm_thread_event(); w.granted = 0;
     lwm_qlock(sl);
@@ -329,7 +387,7 @@ static int lwm_acquire(struct LwmSlot* sl, uint64_t timeout_us)
                         if (sl->qtail == &w) sl->qtail = prev;
                         break;
                     }
-                if (!sl->qhead) InterlockedCompareExchange(&sl->state, 1, 2);   /* held, nobody queued */
+                if (!sl->qhead && !word) InterlockedCompareExchange(&sl->state, 1, 2);   /* held, nobody queued */
                 lwm_qunlock(sl);
                 return 0;
             }
@@ -348,16 +406,24 @@ static void lwm_release(struct LwmSlot* sl)
         return;
     }
 #endif
+#ifdef __linux__
+    const bool word = !lwm_kernel();
+#else
+    const bool word = false;
+#endif
     if (InterlockedCompareExchange(&sl->state, 0, 1) == 1) return;   /* nobody queued */
     lwm_qlock(sl);
     struct LwmWaiter* w = sl->qhead;
     if (!w) {                                   /* free already, or every waiter gave up */
         InterlockedExchange(&sl->state, 0);
         lwm_qunlock(sl);
+#ifdef __linux__
+        if (word) lwm_futex_wake(sl);           /* one on the word, if any */
+#endif
         return;
     }
     sl->qhead = w->next;
-    if (!sl->qhead) { sl->qtail = NULL; InterlockedExchange(&sl->state, 1); }
+    if (!sl->qhead) { sl->qtail = NULL; if (!word) InterlockedExchange(&sl->state, 1); }
     const HANDLE ev = w->ev;                    /* w lives on the waiter's stack: read it first */
     w->granted = 1;
     lwm_qunlock(sl);
