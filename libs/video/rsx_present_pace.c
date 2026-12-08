@@ -13,6 +13,9 @@
 #else
 #include <time.h>
 #endif
+#ifdef __linux__
+#include <sys/prctl.h>
+#endif
 
 static volatile int s_host_on = 0;          /* what the host asked for */
 static volatile float s_host_period = 0.0f; /* the spacing it named, seconds; 0 unknown */
@@ -85,18 +88,35 @@ static void doze(double seconds)
 }
 
 /* Until t, or until the frame is asked for: 1 when it was. Sleeps in slices
- * while there is more than a millisecond and a half to go and spins through
- * the rest: a timer alone comes back up to a millisecond late, which is the
- * unevenness this is here to remove. */
+ * of a millisecond at most and spins through the rest: a timer alone comes
+ * back late, which is the unevenness this is here to remove. Windows' timer
+ * is up to a millisecond late, so the spin there is the last millisecond and
+ * a half. Linux's nanosleep, with this thread's timer slack at 1 us, is some
+ * 25 us late (35 us in 99 of 100, a Steam Deck), so it sleeps to 0.3 ms
+ * before: the spin had been a fifth of a core at 60 fps, which a processor
+ * with few cores takes from the game. */
+#ifdef __linux__
+#define PACE_SPIN_BELOW 0.00035
+#define PACE_WAKE_EARLY 0.0003
+#else
+#define PACE_SPIN_BELOW 0.0015
+#define PACE_WAKE_EARLY 0.0008
+#endif
 static int wait_until(double t)
 {
+#ifdef __linux__
+    static __thread int slack;
+    if (!slack) { slack = 1; prctl(PR_SET_TIMERSLACK, 1000UL, 0, 0, 0); }   /* 1 us, from 50 */
+#endif
     for (;;) {
         if (s_hurry) return 1;
         const double left = t - now_s();
         if (left <= 0.0) return 0;
-        if (left > 0.0015) doze(left - 0.0008 < 0.001 ? left - 0.0008 : 0.001);
+        if (left > PACE_SPIN_BELOW) doze(left - PACE_WAKE_EARLY < 0.001 ? left - PACE_WAKE_EARLY : 0.001);
 #ifdef _WIN32
         else YieldProcessor();
+#elif defined(__x86_64__) || defined(__i386__)
+        else __builtin_ia32_pause();
 #endif
     }
 }
