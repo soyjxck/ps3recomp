@@ -163,16 +163,18 @@ Each keeps its files in `sdmc:/switch/<name>/` and ends its log with
   2026), in Ryujinx 1.4.4 with explicit commits and a game's guest ranges
   committed up front (`PS3_SWITCH_PRECOMMIT`): the self-test passes every
   test; a game built on it shows its launcher, boots, reaches its title
-  screen and menus at the emulator's 60 frames a second, and with its music
-  decoder held to silence starts a new game and plays its first fight (at
-  about 10 frames a second there, which says nothing of a console). The
-  emulator ends the moment that game's own MP3 decoder has written two
-  frames' state back into the SPU's local store, the third frame being
-  decoded; the decoder alone, given the same frames and state, decodes the
-  whole stream in the same emulator, so where it goes wrong is not known
-  yet. A build whose SPU helpers are NEON (no `DOD3_SWITCH_EMULATOR`) ends
-  earlier, in lifted SPU code, as with 1.3.351. The emulator also needs a
-  lot of memory: about 13 GB of the host's commit for that game.
+  screen and menus at the emulator's 60 frames a second, and starts a new
+  game and plays its first fight with its music (at about 10 frames a
+  second there, which says nothing of a console). The emulator had ended
+  whenever that game's native MP3 decoder worked on its state in
+  thread-local storage, reporting an unmapped read of a texture descriptor
+  by its GPU (and overflowing its own stack doing so); with the state in a
+  heap block per thread it runs. The same work in static storage runs too,
+  and a copy into those thread-locals afterwards does no harm: why the
+  thread-locals matter is not known. A build whose SPU helpers are NEON (no
+  `DOD3_SWITCH_EMULATOR`) ends earlier, in lifted SPU code, as with
+  1.3.351. The emulator also needs a lot of memory: about 13 GB of the
+  host's commit and RAM for that game.
 - So the first things to run on a console are the self-test without
   `SELFTEST_NO_FAULTS` and with `PS3_SWITCH_FAULTS=1` (are faults handed
   back?), and the probe (which of those checks fail on the real GPU with
