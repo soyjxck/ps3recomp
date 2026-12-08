@@ -6888,23 +6888,33 @@ static void eng_encode_draw(id<MTLRenderCommandEncoder> enc, const EngRecord* r,
         s_ees.buf[2] = EES_PTR(stage);
         s_ees.off[2] = r->ps_cb_off;
     }
+    /* The slots as plain pointers: an id local would be retained and
+     * released for each of the forty, set or not. The tables keep them alive. */
+    const void* const null_tex = EES_PTR(s_null_tex);
+    const void* const dflt_samp = EES_PTR(s_default_sampler);
     for (u32 u = 0; u < RSX_BE_MAX_TEXTURES; u++) {
-        id<MTLTexture> t = eng_obj(r->tex[u]);
-        if (!t) t = s_null_tex;
-        id<MTLSamplerState> sm = r->samp[u] >= 0 ? s_eng_samp[r->samp[u]].samp : s_default_sampler;
-        if (!known || s_ees.ftex[u] != EES_PTR(t)) [enc setFragmentTexture:t atIndex:(NSUInteger)u];
-        if (!known || s_ees.fsamp[u] != EES_PTR(sm)) [enc setFragmentSamplerState:sm atIndex:(NSUInteger)u];
-        s_ees.ftex[u] = EES_PTR(t);
-        s_ees.fsamp[u] = EES_PTR(sm);
+        const u32 h = r->tex[u];
+        const void* t = (h && h <= s_eng_obj_count) ? EES_PTR(s_eng_obj[h - 1]) : NULL;
+        if (!t) t = null_tex;
+        const void* sm = r->samp[u] >= 0 ? EES_PTR(s_eng_samp[r->samp[u]].samp) : dflt_samp;
+        if (!known || s_ees.ftex[u] != t)
+            [enc setFragmentTexture:(__bridge id<MTLTexture>)t atIndex:(NSUInteger)u];
+        if (!known || s_ees.fsamp[u] != sm)
+            [enc setFragmentSamplerState:(__bridge id<MTLSamplerState>)sm atIndex:(NSUInteger)u];
+        s_ees.ftex[u] = t;
+        s_ees.fsamp[u] = sm;
     }
     for (u32 u = 0; u < RSX_BE_MAX_VERTEX_TEXTURES; u++) {
-        id<MTLTexture> t = eng_obj(r->vtex[u]);
-        if (!t) t = s_null_tex;
-        id<MTLSamplerState> sm = r->vsamp[u] >= 0 ? s_eng_samp[r->vsamp[u]].samp : s_default_sampler;
-        if (!known || s_ees.vtex[u] != EES_PTR(t)) [enc setVertexTexture:t atIndex:MTL_VTEX_INDEX(u)];
-        if (!known || s_ees.vsamp[u] != EES_PTR(sm)) [enc setVertexSamplerState:sm atIndex:MTL_VSAMP_INDEX(u)];
-        s_ees.vtex[u] = EES_PTR(t);
-        s_ees.vsamp[u] = EES_PTR(sm);
+        const u32 h = r->vtex[u];
+        const void* t = (h && h <= s_eng_obj_count) ? EES_PTR(s_eng_obj[h - 1]) : NULL;
+        if (!t) t = null_tex;
+        const void* sm = r->vsamp[u] >= 0 ? EES_PTR(s_eng_samp[r->vsamp[u]].samp) : dflt_samp;
+        if (!known || s_ees.vtex[u] != t)
+            [enc setVertexTexture:(__bridge id<MTLTexture>)t atIndex:MTL_VTEX_INDEX(u)];
+        if (!known || s_ees.vsamp[u] != sm)
+            [enc setVertexSamplerState:(__bridge id<MTLSamplerState>)sm atIndex:MTL_VSAMP_INDEX(u)];
+        s_ees.vtex[u] = t;
+        s_ees.vsamp[u] = sm;
     }
     s_ees.valid = 1;
     /* An indexed draw is really indexed here: the index buffer is what keeps a
