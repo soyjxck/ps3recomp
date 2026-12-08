@@ -761,13 +761,14 @@ void rsx_metal_backend_note_guest_frame(void) {}
  *                         headroom now, which also caps a value set.
  *   RSX_HDR_GAMMA=srgb    decode with the sRGB curve, not a 2.2 power.
  *   RSX_HDR_HIGHLIGHTS=0  no highlight plane.
- *   RSX_HDR_DEBUG=1       the plane shown: red brightened (full red at 4
- *                         stops), blue drawn over.
+ *   RSX_HDR_HUE=<0..1>    how much of its own hue a highlight keeps (0.5).
+ *   RSX_HDR_DEBUG=1       the plane shown in bands (eng_present_hdr_fs).
  * Read with the display options, so again on g_rsx_display_reload. Only the
  * draw engine's present, in a window of this process's own, does HDR. */
 static volatile int   s_hdr_want;
 static volatile float s_hdr_white_set, s_hdr_peak_set;   /* EDR units; 0 = auto */
 static volatile int   s_hdr_srgb, s_hdr_highlights = 1, s_hdr_debug;
+static volatile float s_hdr_hue = 0.5f;
 static volatile float s_edr_now = 1.0f;   /* the window's screen's headroom now (main thread) */
 static volatile int   s_hdr_layer_want;   /* the layer should be in EDR (main thread) */
 static int            s_hdr_layer;        /* and is (the render thread's, next to drawableSize) */
@@ -802,6 +803,9 @@ static void read_hdr_options(void)
     s_hdr_highlights = !(e && *e == '0');
     e = getenv("RSX_HDR_DEBUG");
     s_hdr_debug = e && *e && *e != '0';
+    e = getenv("RSX_HDR_HUE");
+    { const float h = e && *e ? (float)atof(e) : 0.5f;
+      s_hdr_hue = h < 0.0f ? 0.0f : h > 1.0f ? 1.0f : h; }
     s_hdr_check = 1;
 }
 
@@ -3334,55 +3338,108 @@ static NSString* const kEngHelperMSL = @
 " * hdr = (paper white, peak, the sRGB curve instead of a 2.2 power, the plane:\n"
 " * 0 none, 1 highlights, 2 the debug view); hdr2.y the video out's gamma,\n"
 " * hdr2.z sharpening, hdr2.x vibrance and hdr2.w contrast (eng_grade: 0 and 1\n"
-" * leave the colour alone), px a source texel. The highlight plane (texture 1,\n"
-" * the frame's size): where a tap is still what the composite wrote, a = how\n"
-" * many times brighter the composite's pixel was before the game clipped it.\n"
-" * The gamma, the grade and the sharpening go on after that test, which they\n"
-" * would fail. */\n"
-"struct HdrP { float4 hdr; float4 hdr2; float2 px; };\n"
+" * leave the colour alone), px a source texel, hue RSX_HDR_HUE. The highlight\n"
+" * plane (texture 1, the frame's size) is the packed one the other engines\n"
+" * have: x the composite's HDR colour as RGB9E5, y the 8-bit colour it wrote\n"
+" * to the frame, bit 24 set. A texel whose frame colour is still that, within\n"
+" * a few levels, is the plane's colour, keeping hue of its own hue: 1 all of\n"
+" * it, 0 the frame texel's colour at the plane's luminance. Texels are\n"
+" * resolved one by one, as there: scaling down, the taps of each window\n"
+" * pixel's footprint; otherwise the four around the sample, whose difference\n"
+" * from the SDR picture is added to the filtered, sharpened sample. The\n"
+" * gamma and the grade go on before the test, as a difference the plane's\n"
+" * colour takes on too. The debug view (hdr.w = 2): the frame dimmed where\n"
+" * the plane has nothing, purple where something was drawn over it, blue,\n"
+" * green, yellow and orange above 1, 2, 4 and 8 times white, red near the\n"
+" * peak, all within SDR's range. */\n"
+"struct HdrP { float4 hdr; float4 hdr2; float2 px; float hue; };\n"
 "static float3 hdr_decode(float3 c, float srgb) {\n"
 "    c = saturate(c);\n"
 "    if (srgb > 0.5) return select(pow((c + 0.055) / 1.055, float3(2.4)), c / 12.92, c <= 0.04045);\n"
 "    return pow(c, float3(2.2));\n"
 "}\n"
-"static float3 hdr_lin(float3 sm, float3 e, texture2d<float> plane, sampler s, float2 uv, constant HdrP& p) {\n"
+"static float3 hdr_sdr(float3 e, constant HdrP& p) {\n"
 "    e = saturate(e);\n"
 "    e = eng_grade(e, p.hdr2.x, p.hdr2.w);\n"
 "    if (p.hdr2.y != 1.0) e = pow(e, float3(p.hdr2.y));\n"
-"    float3 lin = hdr_decode(e, p.hdr.z);\n"
-"    if (p.hdr.w > 0.5) {\n"
-"        float4 pl = plane.sample(s, uv, level(0));\n"
-"        float3 dd = abs(saturate(sm) - pl.rgb);\n"
-"        bool same = max(max(dd.x, dd.y), dd.z) < 3.0 / 255.0;\n"
-"        if (p.hdr.w > 1.5) {\n"
-"            float st = saturate(log2(clamp(pl.a, 1.0, 64.0)) / 4.0);\n"
-"            return (lin * 0.25 + (same ? float3(st, 0.0, 0.0) : float3(0.0, 0.0, 0.15))) / max(p.hdr.x, 1e-3);\n"
-"        }\n"
-"        if (same) lin *= clamp(pl.a, 1.0, 64.0);\n"
+"    return hdr_decode(e, p.hdr.z);\n"
+"}\n"
+"static float hdr_luma(float3 c) { return dot(c, float3(0.2126, 0.7152, 0.0722)); }\n"
+"static float3 hdr_resolve(float3 sm, float3 lin, texture2d<uint> plane, uint2 t, constant HdrP& p) {\n"
+"    sm = saturate(sm);\n"
+"    uint2 q = plane.read(t).xy;\n"
+"    float3 f = float3(q.y & 255u, (q.y >> 8) & 255u, (q.y >> 16) & 255u);\n"
+"    float3 dd = abs(sm * 255.0 - f);\n"
+"    bool written = (q.y >> 24) != 0u;\n"
+"    float w = max(p.hdr.x, 1e-3);\n"
+"    if (!written || max(max(dd.x, dd.y), dd.z) > 3.5) {\n"
+"        if (p.hdr.w > 1.5) return (written ? float3(0.3, 0.0, 0.3) : lin * 0.3) / w;\n"
+"        return lin;\n"
 "    }\n"
-"    return lin;\n"
+"    float3 h = float3(q.x & 511u, (q.x >> 9) & 511u, (q.x >> 18) & 511u) * exp2(float(q.x >> 27) - 24.0);\n"
+"    h += lin - pow(sm, float3(2.2));\n"
+"    float yl = hdr_luma(lin);\n"
+"    float3 native = yl > 1e-5 ? lin * (hdr_luma(h) / yl) : h;\n"
+"    h = max(mix(native, h, p.hue), 0.0);\n"
+"    if (p.hdr.w > 1.5) {\n"
+"        float r = max(max(h.r, h.g), h.b);\n"
+"        float3 c = lin * 0.3;\n"
+"        if (r > 1.02) c = float3(0.0, 0.0, 1.0);\n"
+"        if (r > 2.0) c = float3(0.0, 1.0, 0.0);\n"
+"        if (r > 4.0) c = float3(1.0, 1.0, 0.0);\n"
+"        if (r > 8.0) c = float3(1.0, 0.5, 0.0);\n"
+"        if (r * p.hdr.x > 0.9 * p.hdr.y) c = float3(1.0, 0.0, 0.0);\n"
+"        return c / w;\n"
+"    }\n"
+"    return h;\n"
+"}\n"
+"/* One texel resolved against the plane: its colour, or (diff) how far that\n"
+" * is from its SDR colour. */\n"
+"static float3 hdr_texel(texture2d<float> src, texture2d<uint> plane, int2 t, int2 last,\n"
+"                        constant HdrP& p, bool diff) {\n"
+"    t = clamp(t, int2(0), last);\n"
+"    float3 c = src.read(uint2(t)).rgb;\n"
+"    float3 l = hdr_sdr(c, p);\n"
+"    float3 r = hdr_resolve(c, l, plane, uint2(t), p);\n"
+"    return diff ? r - l : r;\n"
 "}\n"
 "fragment float4 eng_present_hdr_fs(BOut i [[stage_in]],\n"
 "                                   texture2d<float> src [[texture(0)]],\n"
-"                                   texture2d<float> plane [[texture(1)]],\n"
+"                                   texture2d<uint> plane [[texture(1)]],\n"
 "                                   sampler s [[sampler(0)]],\n"
 "                                   constant HdrP& p [[buffer(0)]]) {\n"
 "    float2 sz = float2(src.get_width(), src.get_height());\n"
+"    int2 last = int2(src.get_width(), src.get_height()) - 1;\n"
 "    float2 d = float2(dfdx(i.uv.x), dfdy(i.uv.y));\n"
 "    float2 fp = abs(d) * sz;\n"
+"    bool pl = p.hdr.w > 0.5, dbg = p.hdr.w > 1.5;\n"
 "    float3 lin;\n"
 "    if (fp.x <= 1.25 && fp.y <= 1.25) {\n"
 "        float3 c = src.sample(s, i.uv, level(0)).rgb;\n"
 "        float3 e = p.hdr2.z > 0.0 ? eng_cas(src, s, i.uv, p.px, p.hdr2.z, c) : c;\n"
-"        lin = hdr_lin(c, e, plane, s, i.uv, p);\n"
+"        lin = hdr_sdr(e, p);\n"
+"        if (pl) {\n"
+"            float2 q = i.uv * sz - 0.5;\n"
+"            float2 r = round(q);\n"
+"            float3 v;\n"
+"            if (abs(q.x - r.x) < 0.002 && abs(q.y - r.y) < 0.002) v = hdr_texel(src, plane, int2(r), last, p, !dbg);\n"
+"            else {\n"
+"                int2 t = int2(floor(q));\n"
+"                float2 f = q - floor(q);\n"
+"                float3 a = hdr_texel(src, plane, t, last, p, !dbg), b = hdr_texel(src, plane, t + int2(1, 0), last, p, !dbg);\n"
+"                float3 g = hdr_texel(src, plane, t + int2(0, 1), last, p, !dbg), h = hdr_texel(src, plane, t + int2(1, 1), last, p, !dbg);\n"
+"                v = mix(mix(a, b, f.x), mix(g, h, f.x), f.y);\n"
+"            }\n"
+"            lin = dbg ? v : max(lin + v, 0.0);\n"
+"        }\n"
 "    } else {\n"
 "        int nx = clamp(int(ceil(fp.x - 0.01)), 1, 4), ny = clamp(int(ceil(fp.y - 0.01)), 1, 4);\n"
 "        float3 acc = 0.0;\n"
 "        for (int y = 0; y < ny; y++)\n"
 "            for (int x = 0; x < nx; x++) {\n"
 "                float2 uv = i.uv + (float2(x + 0.5, y + 0.5) / float2(nx, ny) - 0.5) * d;\n"
-"                float3 c = src.sample(s, uv, level(0)).rgb;\n"
-"                acc += hdr_lin(c, c, plane, s, uv, p);\n"
+"                acc += pl ? hdr_texel(src, plane, int2(floor(uv * sz)), last, p, false)\n"
+"                          : hdr_sdr(src.sample(s, uv, level(0)).rgb, p);\n"
 "            }\n"
 "        lin = acc / float(nx * ny);\n"
 "    }\n"
@@ -6420,8 +6477,11 @@ static id<MTLRenderPipelineState> eng_pipe_ms(u32 idx, int scaled)
     return ps;
 }
 
-/* The HDR highlight plane (RSX_HDR with highlights): RGBA16Float at the
- * size of the target the composite draws into, which the guest never sees. A
+/* The HDR highlight plane (RSX_HDR with highlights): the packed one of the
+ * other engines (rsx_draw_backend.hdr_plane_packed), RG32Uint -- x the HDR
+ * colour as RGB9E5, y the 8-bit colour that went to the frame, bit 24 set --
+ * at the size of the target the composite draws into, which the guest never
+ * sees. A
  * pipeline whose HLSL writes it (EngPipeline.hdr_plane) has a build with the
  * plane as colour attachment 1, no blend, every channel written; a pass of
  * such draws attaches it (eng_encode_records: Metal's attachments are the
@@ -6456,7 +6516,7 @@ static id<MTLRenderPipelineState> eng_pipe_plane(u32 idx, int scaled)
     if (!ps && !p->plane_failed) {
         MTLRenderPipelineDescriptor* d = [p->pd copy];
         d.fragmentFunction = (scaled && p->fs_scaled) ? p->fs_scaled : p->fs;
-        d.colorAttachments[1].pixelFormat     = MTLPixelFormatRGBA16Float;
+        d.colorAttachments[1].pixelFormat     = MTLPixelFormatRG32Uint;
         d.colorAttachments[1].blendingEnabled = NO;
         d.colorAttachments[1].writeMask       = MTLColorWriteMaskAll;
         NSError* err = nil;
@@ -6477,7 +6537,7 @@ static id<MTLTexture> eng_hdr_plane_ready(id<MTLTexture> t)
 {
     if (!t) return nil;
     if (!s_eng_plane || [s_eng_plane width] != [t width] || [s_eng_plane height] != [t height]) {
-        MTLTextureDescriptor* td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float
+        MTLTextureDescriptor* td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRG32Uint
                                                                                        width:[t width]
                                                                                       height:[t height]
                                                                                    mipmapped:NO];
@@ -7442,11 +7502,21 @@ static void eng_blit_to_display(id<MTLCommandBuffer> cb, id<MTLTexture> src,
         const float white = s_hdr_white_set > 0.0f ? s_hdr_white_set : 1.0f;
         float peak = s_edr_now > 1.0f ? s_edr_now : 1.0f;
         if (s_hdr_peak_set > 0.0f && s_hdr_peak_set < peak) peak = s_hdr_peak_set;
-        const struct { float hdr[4], hdr2[4], px[2], pad[2]; } p = {
+        const struct { float hdr[4], hdr2[4], px[2], hue, pad; } p = {
             { white, peak, s_hdr_srgb ? 1.0f : 0.0f, pl ? (s_hdr_debug ? 2.0f : 1.0f) : 0.0f },
             { s_eng_vibrance, cellAvconfExt_display_gamma(), s_eng_sharpen, s_eng_contrast },
-            { 1.0f / (float)[src width], 1.0f / (float)[src height] }, { 0.0f, 0.0f } };
-        [e setFragmentTexture:(pl ? pl : src) atIndex:1];
+            { 1.0f / (float)[src width], 1.0f / (float)[src height] }, s_hdr_hue, 0.0f };
+        /* The shader's plane is an unsigned one: without the plane, a 1x1
+         * stand-in it does not read. */
+        static id<MTLTexture> s_no_plane;
+        if (!pl && !s_no_plane) {
+            MTLTextureDescriptor* td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRG32Uint
+                                                                                           width:1 height:1 mipmapped:NO];
+            td.usage = MTLTextureUsageShaderRead;
+            td.storageMode = MTLStorageModePrivate;
+            s_no_plane = [s_dev newTextureWithDescriptor:td];
+        }
+        [e setFragmentTexture:(pl ? pl : s_no_plane) atIndex:1];
         [e setFragmentBytes:&p length:sizeof p atIndex:0];
     } else {
         const struct { float gamma, sharp, px[2], vib, con, pad[2]; } p = {
@@ -8370,6 +8440,7 @@ static const rsx_draw_backend s_engine_backend = {
     .depth_target_release = eng_obj_release,
     .depth_snapshot       = eng_depth_snapshot,
     .depth_snapshot_into  = eng_depth_snapshot_into,
+    .hdr_plane_packed     = 1,
     .depth_snapshot_rgba8 = eng_depth_snapshot_rgba8,
     .color_snapshot       = eng_color_snapshot,
     .query_begin          = eng_query_begin,
@@ -8657,10 +8728,10 @@ static void hdr_layer_update(void)
     const int state = on ? 1 : s_hdr_want ? 2 : 0;
     if (state != s_logged) {
         if (state == 1)
-            fprintf(stderr, "[RSX metal] HDR: on (EDR), headroom %.2f now of %.2f, paper white %s%.2f, peak %s\n",
+            fprintf(stderr, "[RSX metal] HDR: on (EDR), headroom %.2f now of %.2f, paper white %s%.2f, peak %s, highlight hue %.2f\n",
                     (double)s_edr_now, pot, s_hdr_white_set > 0.0f ? "" : "auto ",
                     s_hdr_white_set > 0.0f ? (double)s_hdr_white_set : 1.0,
-                    s_hdr_peak_set > 0.0f ? "set, at most the headroom" : "the headroom");
+                    s_hdr_peak_set > 0.0f ? "set, at most the headroom" : "the headroom", (double)s_hdr_hue);
         else if (state == 2 || s_logged == 1)
             fprintf(stderr, "[RSX metal] HDR: off%s\n",
                     state != 2 ? "" : s_pt ? " (not with the present thread)" : " (this screen has no EDR headroom)");
