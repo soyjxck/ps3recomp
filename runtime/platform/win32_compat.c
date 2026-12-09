@@ -1099,6 +1099,8 @@ LONG SetThreadDescription(HANDLE h, PCWSTR description)
     memcpy(short_name, name, n);
     short_name[n] = '\0';
     pthread_setname_np(pt, short_name);
+#elif defined(__SWITCH__)
+    pthread_setname_np(pt, name);                   /* kept for the thread report (switch_thread.c) */
 #else
     (void)pt;
 #endif

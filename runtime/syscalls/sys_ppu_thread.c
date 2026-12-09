@@ -252,6 +252,21 @@ static void* ppu_host_thread_proc(void* param)
      * showed as "main". */
     { char nm[16]; snprintf(nm, sizeof nm, "%s", info->name); pthread_setname_np(pthread_self(), nm); }
 #endif
+#if defined(__SWITCH__)
+    /* The guest's name for the Switch's thread report (switch_thread.c), and
+     * PPU_QOS_INTERACTIVE's threads above the others, as on the desktops:
+     * with three cores and the game's own thread busy on one, the sound's
+     * loop otherwise wrote its blocks late. */
+    { extern void ps3_switch_thread_boost(const char*);
+      pthread_setname_np(pthread_self(), info->name);
+      const char* list = getenv("PPU_QOS_INTERACTIVE");
+      while (list && *list) {
+          const char* end = strchr(list, ',');
+          const size_t n = end ? (size_t)(end - list) : strlen(list);
+          if (n && strncmp(info->name, list, n) == 0) { ps3_switch_thread_boost(info->name); break; }
+          list = end ? end + 1 : NULL;
+      } }
+#endif
 #if defined(__APPLE__)
     pthread_setname_np(info->name);   /* for sample, Instruments, [stutter-cpu] */
     /* PPU_QOS_INTERACTIVE=<prefix>[,<prefix>...]: a guest thread whose name

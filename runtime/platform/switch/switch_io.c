@@ -154,9 +154,13 @@ static float            s_audio_ring[AUDIO_RING * 2];
 static volatile uint32_t s_audio_head, s_audio_tail;   /* frames written, frames handed to the device */
 static AudioOutBuffer   s_audio_buf[AUDIO_BUFFERS];
 
+void ps3_switch_thread_boost(const char* who);   /* switch_thread.c */
+
 static void* audio_main(void* unused)
 {
     (void)unused;
+    pthread_setname_np(pthread_self(), "audout");
+    ps3_switch_thread_boost("audout");
     AudioOutBuffer* idle[AUDIO_BUFFERS];
     int idle_n = 0;
     for (int i = 0; i < AUDIO_BUFFERS; i++) idle[idle_n++] = &s_audio_buf[i];

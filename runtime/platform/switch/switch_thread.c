@@ -14,6 +14,15 @@
  *     or detaches a thread, once its routine has returned.
  *   - Threads have no names. They are kept here (ps3_switch_thread_name) for
  *     the logs.
+ *   - A thread runs on one core: libnx makes it on the process's default
+ *     core with an affinity of that core alone, so every thread of a port
+ *     would share one of the three a game has. Each thread made here is
+ *     given all of the process's cores, with its preferred core taken in
+ *     turn, so the kernel can move it to an idle one
+ *     (PS3_SWITCH_CORES=one keeps libnx's way, to compare).
+ *   - PS3_SWITCH_CPU_REPORT=<seconds> (10 unless set; 0 turns it off): every
+ *     so often the log says how busy the threads made here were, each as a
+ *     share of one core, from the kernel's count of each thread's time.
  *
  * The wrappers are the linker's (--wrap, set in this folder's
  * CMakeLists.txt), so every caller in the image goes through them: the
@@ -44,6 +53,8 @@ typedef struct sw_thread {
     void*             arg;
     int               detached, finished;   /* under s_mu */
     char              name[32];
+    Handle            handle;               /* its own, set when it starts (0 before) */
+    u64               ticks_seen;           /* its CPU ticks at the last report */
 } sw_thread;
 
 static Mutex      s_mu;
@@ -82,10 +93,37 @@ static void finish_self(void)
     mutexUnlock(&s_mu);
 }
 
+/* The process's cores, and the preferred core of the next thread. */
+static void spread_self(void)
+{
+    static int s_mode = -1;   /* 1: spread, 0: libnx's one core */
+    static u64 s_mask;
+    static unsigned s_turn;
+    if (s_mode < 0) {
+        const char* e = getenv("PS3_SWITCH_CORES");
+        u64 mask = 0;
+        s_mode = !(e && !strcmp(e, "one")) && R_SUCCEEDED(svcGetInfo(&mask, InfoType_CoreMask, CUR_PROCESS_HANDLE, 0)) &&
+                 mask != 0;
+        s_mask = mask;
+        fprintf(stderr, "[switch-thread] threads %s (cores 0x%llx)\n",
+                s_mode ? "on every core of the process, preferred core in turn" : "each on one core (libnx's)",
+                (unsigned long long)mask);
+    }
+    if (!s_mode) return;
+    int cores[4], n = 0;
+    for (int c = 0; c < 4; c++)
+        if (s_mask & (1ull << c)) cores[n++] = c;
+    if (!n) return;
+    const int preferred = cores[__atomic_fetch_add(&s_turn, 1, __ATOMIC_RELAXED) % (unsigned)n];
+    svcSetThreadCoreMask(CUR_THREAD_HANDLE, preferred, (u32)s_mask);
+}
+
 static void* trampoline(void* p)
 {
     sw_thread* t = (sw_thread*)p;
     t_self = t;
+    t->handle = threadGetCurHandle();
+    spread_self();
     ps3_console_thread_enter();
     void* rc = t->fn(t->arg);
     finish_self();
@@ -97,9 +135,12 @@ int __wrap_pthread_attr_setstacksize(pthread_attr_t* attr, size_t size)
     return __real_pthread_attr_setstacksize(attr, ps3_console_thread_stack(size));
 }
 
+static void cpu_report_start(void);
+
 int __wrap_pthread_create(pthread_t* out, const pthread_attr_t* attr, void* (*fn)(void*), void* arg)
 {
     reap();
+    cpu_report_start();
     sw_thread* t = (sw_thread*)calloc(1, sizeof *t);
     if (!t) return ENOMEM;
     t->fn = fn;
@@ -175,6 +216,15 @@ int __wrap_pthread_detach(pthread_t pt)
 /* pthread_exit leaves without returning through the trampoline. */
 void ps3_switch_thread_exiting(void) { finish_self(); }
 
+/* A thread that must run the moment it wakes (the sound's): above the
+ * others (libnx's default is 0x2C; a lower number runs first). */
+void ps3_switch_thread_boost(const char* who)
+{
+    const Result rc = svcSetThreadPriority(CUR_THREAD_HANDLE, 0x24);
+    fprintf(stderr, "[switch-thread] \"%s\" runs at priority 0x24%s\n", who ? who : "",
+            R_SUCCEEDED(rc) ? "" : " (refused)");
+}
+
 int pthread_setname_np(pthread_t pt, const char* name)
 {
     mutexLock(&s_mu);
@@ -204,6 +254,77 @@ void ps3_switch_thread_stats(unsigned* made, unsigned* alive, unsigned* peak)
     if (made) *made = s_made;
     if (alive) *alive = s_now;
     if (peak) *peak = s_peak;
+}
+
+/* PS3_SWITCH_CPU_REPORT: every so often, how busy each thread made here was
+ * since the last report, as a share of one core (the kernel's count of the
+ * thread's time), the busiest first; and all of them together, of the
+ * process's cores. */
+typedef struct { char name[32]; double share; } sw_busy;
+
+static void cpu_report_loop(void* arg)
+{
+    const u64 every = (u64)(uintptr_t)arg;
+    u64 mask = 0;
+    svcGetInfo(&mask, InfoType_CoreMask, CUR_PROCESS_HANDLE, 0);
+    const int cores = __builtin_popcountll(mask);
+    u64 last = armGetSystemTick();
+    int failed_said = 0;
+    for (;;) {
+        svcSleepThread((s64)every * 1000000000LL);
+        const u64 now = armGetSystemTick();
+        const double span = (double)(now - last);
+        last = now;
+        sw_busy top[10];
+        int n = 0, failed = 0;
+        unsigned counted = 0;
+        double all = 0;
+        mutexLock(&s_mu);
+        for (sw_thread* t = s_live; t; t = t->next) {
+            if (!t->handle || t->finished) continue;
+            u64 ticks = 0;
+            if (R_FAILED(svcGetInfo(&ticks, InfoType_ThreadTickCount, t->handle, UINT64_MAX))) { failed++; continue; }
+            const double share = span > 0 && ticks >= t->ticks_seen ? (double)(ticks - t->ticks_seen) / span : 0;
+            t->ticks_seen = ticks;
+            all += share;
+            counted++;
+            /* kept in order, the busiest first */
+            int at = n < 10 ? n : 10;
+            while (at > 0 && top[at - 1].share < share) at--;
+            if (at < 10) {
+                const int last_kept = n < 10 ? n : 9;
+                for (int i = last_kept; i > at; i--) top[i] = top[i - 1];
+                snprintf(top[at].name, sizeof top[at].name, "%s", t->name[0] ? t->name : "(no name)");
+                top[at].share = share;
+                if (n < 10) n++;
+            }
+        }
+        mutexUnlock(&s_mu);
+        if (!counted) {
+            if (failed && !failed_said++) fprintf(stderr, "[switch-cpu] the kernel gives no thread times here\n");
+            continue;
+        }
+        char line[768];
+        int len = snprintf(line, sizeof line, "[switch-cpu] %llus: %.2f of %d cores busy over %u threads;",
+                           (unsigned long long)every, all, cores, counted);
+        for (int i = 0; i < n && len < (int)sizeof line - 48; i++)
+            len += snprintf(line + len, sizeof line - (size_t)len, " %s %.0f%%%s", top[i].name, top[i].share * 100,
+                            i + 1 < n ? "," : "");
+        fprintf(stderr, "%s\n", line);
+    }
+}
+
+static void cpu_report_start(void)
+{
+    static int started;
+    if (__atomic_exchange_n(&started, 1, __ATOMIC_ACQ_REL)) return;
+    const char* e = getenv("PS3_SWITCH_CPU_REPORT");
+    const long every = e ? strtol(e, NULL, 10) : 10;
+    if (every <= 0) return;
+    static Thread reporter;
+    /* above the threads it counts (0x2C), so that a busy process still gets its line; it sleeps nearly always */
+    if (R_SUCCEEDED(threadCreate(&reporter, cpu_report_loop, (void*)(uintptr_t)every, NULL, 0x10000, 0x20, -2)))
+        threadStart(&reporter);
 }
 
 #else

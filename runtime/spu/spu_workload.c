@@ -1741,7 +1741,7 @@ static void* spu_pool_thread(void* p)
      * spu_async_thread. */
     { ULONG g = 256 * 1024; SetThreadStackGuarantee(&g); }
     SetThreadDescription(GetCurrentThread(), L"spu task");
-#elif defined(__linux__)
+#elif defined(__linux__) || defined(__SWITCH__)
     pthread_setname_np(pthread_self(), "spu task");
 #elif defined(__APPLE__)
     pthread_setname_np("spu task");
@@ -1754,7 +1754,7 @@ static void* spu_pool_thread(void* p)
 #if defined(_WIN32)
             wchar_t nm[32]; swprintf(nm, 32, L"spu img %d", j->image_id);
             SetThreadDescription(GetCurrentThread(), nm);
-#elif defined(__linux__)
+#elif defined(__linux__) || defined(__SWITCH__)
             char nm[16]; snprintf(nm, sizeof nm, "spu img %d", j->image_id); pthread_setname_np(pthread_self(), nm);
 #elif defined(__APPLE__)
             char nm[32]; snprintf(nm, sizeof nm, "spu img %d", j->image_id); pthread_setname_np(nm);

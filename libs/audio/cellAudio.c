@@ -893,6 +893,12 @@ static void* audio_mix_thread_func(void* arg)
 {
     (void)arg;
     printf("[cellAudio] Mixing thread started\n");
+#if defined(__SWITCH__)
+    /* As the desktops do: the mixer is what keeps the device fed */
+    { extern void ps3_switch_thread_boost(const char*);
+      pthread_setname_np(pthread_self(), "cellAudio mixer");
+      ps3_switch_thread_boost("cellAudio mixer"); }
+#endif
 #ifdef __APPLE__
     /* The mixer is what keeps the device fed: let the scheduler treat it so. */
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
