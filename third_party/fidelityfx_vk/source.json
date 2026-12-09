@@ -1,0 +1,577 @@
+{
+  "repository": "https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK",
+  "tag": "v1.1.4",
+  "commit": "c6efa6bf7f2027b3ec94f28578bb5965eabb9e55",
+  "license": "MIT (LICENSE.txt)",
+  "via": [
+    {
+      "repository": "https://github.com/valentderah/totk-pc-recomp",
+      "commit": "a08476d1d70f9b88148bf60b630d14201d849fcb",
+      "path": "runtime/third_party/FidelityFX",
+      "license": "MIT, Copyright (c) 2026 Valiantsin Dzerakh"
+    },
+    {
+      "repository": "https://github.com/Revivedx/SavageWindRecomp",
+      "commit": "bf6146c14c37fee8781a601e5a544b93dff6d75e",
+      "path": "third_party/FidelityFX",
+      "license": "MIT, Copyright (c) 2026 Revivedx and the Savage Wind Recomp contributors, Copyright (c) 2026 Peiikai"
+    }
+  ],
+  "note": "The FSR 3.1 upscaler subset of TotK Recomp's copy of the SDK: the files below, compared with the tag's (line endings aside); README.md says what each change is.",
+  "upstream_files": [
+    {
+      "path": "sdk/include/FidelityFX/gpu/brixelizer/ffx_brixelizer_host_gpu_shared.h",
+      "upstream_path": "sdk/include/FidelityFX/gpu/brixelizer/ffx_brixelizer_host_gpu_shared.h",
+      "sha256": "f71bbc86b60b52737c0d3fae43eb907684e0ff9f496d096472e70ab4bce001db",
+      "state": "as upstream (line endings LF)"
+    },
+    {
+      "path": "sdk/include/FidelityFX/gpu/ffx_common_types.h",
+      "upstream_path": "sdk/include/FidelityFX/gpu/ffx_common_types.h",
+      "sha256": "a19560f837c09f0c990e98b5925b731135d908e372af41c5895cbfa70cc9e5c8",
+      "state": "as upstream (line endings LF)"
+    },
+    {
+      "path": "sdk/include/FidelityFX/gpu/ffx_core.h",
+      "upstream_path": "sdk/include/FidelityFX/gpu/ffx_core.h",
+      "sha256": "e439aa5f516b2d2ebf070ff1d24561f04fa5f00262a2e4f760764a7d07de7997",
+      "state": "as upstream (line endings LF)"
+    },
+    {
+      "path": "sdk/include/FidelityFX/gpu/ffx_core_cpu.h",
+      "upstream_path": "sdk/include/FidelityFX/gpu/ffx_core_cpu.h",
+      "sha256": "bdb58574cf3ba80803c4198b4661e3a1cd63c877d59833f22bf15962b164a7fe",
+      "state": "as upstream (line endings LF)"
+    },
+    {
+      "path": "sdk/include/FidelityFX/gpu/ffx_core_glsl.h",
+      "upstream_path": "sdk/include/FidelityFX/gpu/ffx_core_glsl.h",
+      "sha256": "01afe5b65549b2c0951b494ca4bf570ee2aa89a64344e4c7d98ef86e6613ab42",
+      "state": "as upstream (line endings LF)"
+    },
+    {
+      "path": "sdk/include/FidelityFX/gpu/ffx_core_gpu_common.h",
+      "upstream_path": "sdk/include/FidelityFX/gpu/ffx_core_gpu_common.h",
+      "sha256": "0e3c50cb0b4592c051d87e028a1dfa54fbd097942ebb3146964db801dec095d0",
+      "state": "as upstream (line endings LF)"
+    },
+    {
+      "path": "sdk/include/FidelityFX/gpu/ffx_core_gpu_common_half.h",
+      "upstream_path": "sdk/include/FidelityFX/gpu/ffx_core_gpu_common_half.h",
+      "sha256": "d10466cbf027c8c23858a25f8e8cbbbf521d29f373db663c9354221651e9a498",
+      "state": "as upstream (line endings LF)"
+    },
+    {
+      "path": "sdk/include/FidelityFX/gpu/ffx_core_hlsl.h",
+      "upstream_path": "sdk/include/FidelityFX/gpu/ffx_core_hlsl.h",
+      "sha256": "98722d4b1331c437f5aee645e6f12ed722b721f2ffcb0ec523ee817857f394c7",
+      "state": "as upstream (line endings LF)"
+    },
+    {
+      "path": "sdk/include/FidelityFX/gpu/ffx_core_portability.h",
+      "upstream_path": "sdk/include/FidelityFX/gpu/ffx_core_portability.h",
+      "sha256": "a7c3a1c213ec083bec401181036cffe7a222af2c430c0bab6bd8c14e83e8a567",
+      "state": "as upstream (line endings LF)"
+    },
+    {
+      "path": "sdk/include/FidelityFX/gpu/fsr1/ffx_fsr1.h",
+      "upstream_path": "sdk/include/FidelityFX/gpu/fsr1/ffx_fsr1.h",
+      "sha256": "5d608d9d0645da03a3aa6c729c5ad990c6f222053eab850b8e218607c1baaa9d",
+      "state": "as upstream (line endings LF)"
+    },
+    {
+      "path": "sdk/include/FidelityFX/gpu/fsr1/ffx_fsr1_callbacks_glsl.h",
+      "upstream_path": "sdk/include/FidelityFX/gpu/fsr1/ffx_fsr1_callbacks_glsl.h",
+      "sha256": "1859aa7ebdaa8ab92da5d0034d7392b6daa5eb54c8775f18b5ad622fd759513b",
+      "state": "as upstream (line endings LF)"
+    },
+    {
+      "path": "sdk/include/FidelityFX/gpu/fsr1/ffx_fsr1_callbacks_hlsl.h",
+      "upstream_path": "sdk/include/FidelityFX/gpu/fsr1/ffx_fsr1_callbacks_hlsl.h",
+      "sha256": "26dc1e08945df01278e975b9baca62746967efeb2e668f7c96c41e601bd3a92c",
+      "state": "as upstream (line endings LF)"
+    },
+    {
+      "path": "sdk/include/FidelityFX/gpu/fsr1/ffx_fsr1_easu.h",
+      "upstream_path": "sdk/include/FidelityFX/gpu/fsr1/ffx_fsr1_easu.h",
+      "sha256": "4247ba45634dba21bf27b6d81c27ee4ce323b6978fc772f1209b2b313aab25d7",
+      "state": "as upstream (line endings LF)"
+    },
+    {
+      "path": "sdk/include/FidelityFX/gpu/fsr1/ffx_fsr1_rcas.h",
+      "upstream_path": "sdk/include/FidelityFX/gpu/fsr1/ffx_fsr1_rcas.h",
+      "sha256": "26305f114f77faaa69e5e1eb89bf16009ac2373e96009624917aba5db645b522",
+      "state": "as upstream (line endings LF)"
+    },
+    {
+      "path": "sdk/include/FidelityFX/gpu/fsr1/ffx_fsr1_resources.h",
+      "upstream_path": "sdk/include/FidelityFX/gpu/fsr1/ffx_fsr1_resources.h",
+      "sha256": "df2891141e2332cf309782e9e4183bf01a7c8bd3628a5035b99838f0e7a9f0bd",
+      "state": "as upstream (line endings LF)"
+    },
+    {
+      "path": "sdk/include/FidelityFX/gpu/fsr3upscaler/ffx_fsr3upscaler_accumulate.h",
+      "upstream_path": "sdk/include/FidelityFX/gpu/fsr3upscaler/ffx_fsr3upscaler_accumulate.h",
+      "sha256": "7212a028c6ff3ca4a76f9d62b7f64f5f5adce0f108067d8995c7bc795234afbc",
+      "state": "as upstream (line endings LF)"
+    },
+    {
+      "path": "sdk/include/FidelityFX/gpu/fsr3upscaler/ffx_fsr3upscaler_callbacks_glsl.h",
+      "upstream_path": "sdk/include/FidelityFX/gpu/fsr3upscaler/ffx_fsr3upscaler_callbacks_glsl.h",
+      "sha256": "916aef16d3305f6096ce78a603d8025a95362c53993b796f51e1fbf3434daff2",
+      "state": "TotK Recomp change (luma history declared rgba16f), marked"
+    },
+    {
+      "path": "sdk/include/FidelityFX/gpu/fsr3upscaler/ffx_fsr3upscaler_callbacks_hlsl.h",
+      "upstream_path": "sdk/include/FidelityFX/gpu/fsr3upscaler/ffx_fsr3upscaler_callbacks_hlsl.h",
+      "sha256": "85d6250e9b89d431167e98400e6e2db64227769b393c97ca6aad077581179114",
+      "state": "as upstream (line endings LF)"
+    },
+    {
+      "path": "sdk/include/FidelityFX/gpu/fsr3upscaler/ffx_fsr3upscaler_common.h",
+      "upstream_path": "sdk/include/FidelityFX/gpu/fsr3upscaler/ffx_fsr3upscaler_common.h",
+      "sha256": "4898aa014fef875d3644b9b3bed03f31a963349e17ad553198f87ae8af82cb3f",
+      "state": "as upstream (line endings LF)"
+    },
+    {
+      "path": "sdk/include/FidelityFX/gpu/fsr3upscaler/ffx_fsr3upscaler_debug_view.h",
+      "upstream_path": "sdk/include/FidelityFX/gpu/fsr3upscaler/ffx_fsr3upscaler_debug_view.h",
+      "sha256": "51849bd2f758e2b15375c6a21633fea2f7433a19eb3d74d1d07f8ead36a695ba",
+      "state": "as upstream (line endings LF)"
+    },
+    {
+      "path": "sdk/include/FidelityFX/gpu/fsr3upscaler/ffx_fsr3upscaler_luma_instability.h",
+      "upstream_path": "sdk/include/FidelityFX/gpu/fsr3upscaler/ffx_fsr3upscaler_luma_instability.h",
+      "sha256": "82d13d21e161732e48b267d28906f067a8df306ead5aeeed65a1ef66b3e06003",
+      "state": "as upstream (line endings LF)"
+    },
+    {
+      "path": "sdk/include/FidelityFX/gpu/fsr3upscaler/ffx_fsr3upscaler_luma_pyramid.h",
+      "upstream_path": "sdk/include/FidelityFX/gpu/fsr3upscaler/ffx_fsr3upscaler_luma_pyramid.h",
+      "sha256": "fa6eeaf8197b214ee1853d73da3c66cd0c8fc24444a65237b0023bd68f10d887",
+      "state": "as upstream (line endings LF)"
+    },
+    {
+      "path": "sdk/include/FidelityFX/gpu/fsr3upscaler/ffx_fsr3upscaler_prepare_inputs.h",
+      "upstream_path": "sdk/include/FidelityFX/gpu/fsr3upscaler/ffx_fsr3upscaler_prepare_inputs.h",
+      "sha256": "acae0499b8805c363c105895afc28fc90e549b38c8bffdcbec1cf9e2f842abb0",
+      "state": "as upstream (line endings LF)"
+    },
+    {
+      "path": "sdk/include/FidelityFX/gpu/fsr3upscaler/ffx_fsr3upscaler_prepare_reactivity.h",
+      "upstream_path": "sdk/include/FidelityFX/gpu/fsr3upscaler/ffx_fsr3upscaler_prepare_reactivity.h",
+      "sha256": "ddf7a6d9cd6e357328e972e0b654da977edcb2e337c992b06d6256eeae339e03",
+      "state": "as upstream (line endings LF)"
+    },
+    {
+      "path": "sdk/include/FidelityFX/gpu/fsr3upscaler/ffx_fsr3upscaler_rcas.h",
+      "upstream_path": "sdk/include/FidelityFX/gpu/fsr3upscaler/ffx_fsr3upscaler_rcas.h",
+      "sha256": "f1d8a9152bd3ceda8a10dafe44e0c6d27109b345fc4a5704f71c6bf23d6c5cb4",
+      "state": "as upstream (line endings LF)"
+    },
+    {
+      "path": "sdk/include/FidelityFX/gpu/fsr3upscaler/ffx_fsr3upscaler_reproject.h",
+      "upstream_path": "sdk/include/FidelityFX/gpu/fsr3upscaler/ffx_fsr3upscaler_reproject.h",
+      "sha256": "158e5c612021179185efab2207c143d54e117a866aaa3f8c4ebcc3903a6b904c",
+      "state": "Savage Wind change (Catmull-Rom history reprojection), marked"
+    },
+    {
+      "path": "sdk/include/FidelityFX/gpu/fsr3upscaler/ffx_fsr3upscaler_resources.h",
+      "upstream_path": "sdk/include/FidelityFX/gpu/fsr3upscaler/ffx_fsr3upscaler_resources.h",
+      "sha256": "10c6f7619a6c1ff9983fdff9bac565789b1cda52f97ef60b491498223e7b7097",
+      "state": "as upstream (line endings LF)"
+    },
+    {
+      "path": "sdk/include/FidelityFX/gpu/fsr3upscaler/ffx_fsr3upscaler_sample.h",
+      "upstream_path": "sdk/include/FidelityFX/gpu/fsr3upscaler/ffx_fsr3upscaler_sample.h",
+      "sha256": "e8de656c71b15537ddd891b7485492b7829e6aec1dea96256fbc246c9a7c7366",
+      "state": "as upstream (line endings LF)"
+    },
+    {
+      "path": "sdk/include/FidelityFX/gpu/fsr3upscaler/ffx_fsr3upscaler_shading_change.h",
+      "upstream_path": "sdk/include/FidelityFX/gpu/fsr3upscaler/ffx_fsr3upscaler_shading_change.h",
+      "sha256": "13e772ff9bd32244fb990704055040f8dbb945c014cc6f0fdbf553188b300e7e",
+      "state": "as upstream (line endings LF)"
+    },
+    {
+      "path": "sdk/include/FidelityFX/gpu/fsr3upscaler/ffx_fsr3upscaler_shading_change_pyramid.h",
+      "upstream_path": "sdk/include/FidelityFX/gpu/fsr3upscaler/ffx_fsr3upscaler_shading_change_pyramid.h",
+      "sha256": "b1e94d7cbb1b7d6e4556e4a080577a62fde07efbc8379b52223d322ed4b75912",
+      "state": "as upstream (line endings LF)"
+    },
+    {
+      "path": "sdk/include/FidelityFX/gpu/fsr3upscaler/ffx_fsr3upscaler_upsample.h",
+      "upstream_path": "sdk/include/FidelityFX/gpu/fsr3upscaler/ffx_fsr3upscaler_upsample.h",
+      "sha256": "c51f3af61b43fd779a6685202886dbb5dab3bfea989f8b5060c8c9ab4a93207b",
+      "state": "as upstream (line endings LF)"
+    },
+    {
+      "path": "sdk/include/FidelityFX/gpu/spd/ffx_spd.h",
+      "upstream_path": "sdk/include/FidelityFX/gpu/spd/ffx_spd.h",
+      "sha256": "d276f32ee18948cb053c991f3c8821f9664c93f12cb2483dd2978f333bca67b2",
+      "state": "as upstream (line endings LF)"
+    },
+    {
+      "path": "sdk/include/FidelityFX/gpu/spd/ffx_spd_callbacks_glsl.h",
+      "upstream_path": "sdk/include/FidelityFX/gpu/spd/ffx_spd_callbacks_glsl.h",
+      "sha256": "87b1172d08d80767d91242cdb1ebc2a1127fd6e0787fa799732c8341fdf4b76e",
+      "state": "as upstream (line endings LF)"
+    },
+    {
+      "path": "sdk/include/FidelityFX/gpu/spd/ffx_spd_callbacks_hlsl.h",
+      "upstream_path": "sdk/include/FidelityFX/gpu/spd/ffx_spd_callbacks_hlsl.h",
+      "sha256": "dafecd4a2556828fafe4a57cb542903b2782426b1850610cc42984e539804ac0",
+      "state": "as upstream (line endings LF)"
+    },
+    {
+      "path": "sdk/include/FidelityFX/gpu/spd/ffx_spd_downsample.h",
+      "upstream_path": "sdk/include/FidelityFX/gpu/spd/ffx_spd_downsample.h",
+      "sha256": "985cf820915f2b36bc3cc0a5f6cbd1d56fb86e34492df06fa970b32fc48dfcac",
+      "state": "as upstream (line endings LF)"
+    },
+    {
+      "path": "sdk/include/FidelityFX/gpu/spd/ffx_spd_resources.h",
+      "upstream_path": "sdk/include/FidelityFX/gpu/spd/ffx_spd_resources.h",
+      "sha256": "b5b4eaa8cdc613ee1d3104a0be64ea4bac96afa1bffe1699ac7d0888e03a9c27",
+      "state": "as upstream (line endings LF)"
+    },
+    {
+      "path": "sdk/include/FidelityFX/host/backends/vk/ffx_vk.h",
+      "upstream_path": "sdk/include/FidelityFX/host/backends/vk/ffx_vk.h",
+      "sha256": "75343f8508cfa609bd79a7deddf2df572f0ff876ead8b5ddd1bd9c46f96f1459",
+      "state": "as upstream (line endings LF)"
+    },
+    {
+      "path": "sdk/include/FidelityFX/host/ffx_assert.h",
+      "upstream_path": "sdk/include/FidelityFX/host/ffx_assert.h",
+      "sha256": "d64fb7b916773d2ac96903fc699e438099b8702ecf5ce7aba051bd7e0a109ee1",
+      "state": "as upstream (line endings LF)"
+    },
+    {
+      "path": "sdk/include/FidelityFX/host/ffx_blur.h",
+      "upstream_path": "sdk/include/FidelityFX/host/ffx_blur.h",
+      "sha256": "60422a79aa766da8ad6e84e2771546dd8ef44a9fb4562c2faf0ec1b2b2618baf",
+      "state": "as upstream (line endings LF)"
+    },
+    {
+      "path": "sdk/include/FidelityFX/host/ffx_breadcrumbs.h",
+      "upstream_path": "sdk/include/FidelityFX/host/ffx_breadcrumbs.h",
+      "sha256": "3e3937c5499497d3a16f7a858842e9a95015b18aa42207261349727530da70c8",
+      "state": "as upstream (line endings LF)"
+    },
+    {
+      "path": "sdk/include/FidelityFX/host/ffx_brixelizer.h",
+      "upstream_path": "sdk/include/FidelityFX/host/ffx_brixelizer.h",
+      "sha256": "ad56278963aaf211a07c1e76c5e442a6d67144c3aaca3062fb3d1aae86fd8048",
+      "state": "as upstream (line endings LF)"
+    },
+    {
+      "path": "sdk/include/FidelityFX/host/ffx_brixelizer_raw.h",
+      "upstream_path": "sdk/include/FidelityFX/host/ffx_brixelizer_raw.h",
+      "sha256": "83f050a38e430678d1478fcdf727518549c3f95e01796ef8acc20c0ff50e9eb7",
+      "state": "as upstream (line endings LF)"
+    },
+    {
+      "path": "sdk/include/FidelityFX/host/ffx_brixelizergi.h",
+      "upstream_path": "sdk/include/FidelityFX/host/ffx_brixelizergi.h",
+      "sha256": "12d67ee2b705c87e777883b5888bcb8c93cbdf44d4e1bff4eaf08237632dbc63",
+      "state": "as upstream (line endings LF)"
+    },
+    {
+      "path": "sdk/include/FidelityFX/host/ffx_cacao.h",
+      "upstream_path": "sdk/include/FidelityFX/host/ffx_cacao.h",
+      "sha256": "932e367523774a174078e06b11266884d1110ee0db95ec7b740b907981039ba2",
+      "state": "as upstream (line endings LF)"
+    },
+    {
+      "path": "sdk/include/FidelityFX/host/ffx_cas.h",
+      "upstream_path": "sdk/include/FidelityFX/host/ffx_cas.h",
+      "sha256": "b23f16998287cd4544c280c422e818e8f25212aef08c230d2d9baf093dd42f5b",
+      "state": "as upstream (line endings LF)"
+    },
+    {
+      "path": "sdk/include/FidelityFX/host/ffx_classifier.h",
+      "upstream_path": "sdk/include/FidelityFX/host/ffx_classifier.h",
+      "sha256": "09b166c4ae8e93b6f74818ac8fe2c747933198d2038de3ad53bc28aaf62ff74b",
+      "state": "as upstream (line endings LF)"
+    },
+    {
+      "path": "sdk/include/FidelityFX/host/ffx_denoiser.h",
+      "upstream_path": "sdk/include/FidelityFX/host/ffx_denoiser.h",
+      "sha256": "4282c032f1a32d6b0e97c6491e47ac8843003b5cc079185a3ddf5a3712008c5e",
+      "state": "as upstream (line endings LF)"
+    },
+    {
+      "path": "sdk/include/FidelityFX/host/ffx_dof.h",
+      "upstream_path": "sdk/include/FidelityFX/host/ffx_dof.h",
+      "sha256": "b6a358cef30f9957c81890f6d1b2343a310a8796a5d732772d148e29e88ce1ef",
+      "state": "as upstream (line endings LF)"
+    },
+    {
+      "path": "sdk/include/FidelityFX/host/ffx_error.h",
+      "upstream_path": "sdk/include/FidelityFX/host/ffx_error.h",
+      "sha256": "511ba2b3d99aaa3ac450de7c548244647df146939a7de105bd85713bde4a36c0",
+      "state": "as upstream (line endings LF)"
+    },
+    {
+      "path": "sdk/include/FidelityFX/host/ffx_frameinterpolation.h",
+      "upstream_path": "sdk/include/FidelityFX/host/ffx_frameinterpolation.h",
+      "sha256": "6851204a5f5fcbb83c9aafa0830859d9e8dacbb028d3e50f8e52e3ce5ca97bbd",
+      "state": "as upstream (line endings LF)"
+    },
+    {
+      "path": "sdk/include/FidelityFX/host/ffx_fsr1.h",
+      "upstream_path": "sdk/include/FidelityFX/host/ffx_fsr1.h",
+      "sha256": "9e548017e56016530bee0d683f69176cc3dcd98d908da16c7ddf9cd6a0fe5691",
+      "state": "as upstream (line endings LF)"
+    },
+    {
+      "path": "sdk/include/FidelityFX/host/ffx_fsr2.h",
+      "upstream_path": "sdk/include/FidelityFX/host/ffx_fsr2.h",
+      "sha256": "3a1b4ec5c6aee40f49959f0043b3855e9f49b3025f8ea22a441d1347d352f307",
+      "state": "as upstream (line endings LF)"
+    },
+    {
+      "path": "sdk/include/FidelityFX/host/ffx_fsr3.h",
+      "upstream_path": "sdk/include/FidelityFX/host/ffx_fsr3.h",
+      "sha256": "de42c62316d63475bc2bb3c75831b4a7cf094d85450f3b39d764534038306d72",
+      "state": "as upstream (line endings LF)"
+    },
+    {
+      "path": "sdk/include/FidelityFX/host/ffx_fsr3upscaler.h",
+      "upstream_path": "sdk/include/FidelityFX/host/ffx_fsr3upscaler.h",
+      "sha256": "686cf613f70a1b01a9fa1302fb15f896b86cf2a68b069b3f5f2b5c0bcd9ea15b",
+      "state": "as upstream (line endings LF)"
+    },
+    {
+      "path": "sdk/include/FidelityFX/host/ffx_fx.h",
+      "upstream_path": "sdk/include/FidelityFX/host/ffx_fx.h",
+      "sha256": "af113a090b417b81b7f8a8a15a8ff0b97ff11a53efc4807fdf58f57b64c91bfd",
+      "state": "as upstream (line endings LF)"
+    },
+    {
+      "path": "sdk/include/FidelityFX/host/ffx_interface.h",
+      "upstream_path": "sdk/include/FidelityFX/host/ffx_interface.h",
+      "sha256": "0b012be0256c47663905e51fa31873f8bf2c5536c40211e1b01cf117eb5988d6",
+      "state": "as upstream (line endings LF)"
+    },
+    {
+      "path": "sdk/include/FidelityFX/host/ffx_lens.h",
+      "upstream_path": "sdk/include/FidelityFX/host/ffx_lens.h",
+      "sha256": "15ebabd198d1332e0c07bea923bf9c8f9f766880e089133fcc98b8fe514b6f46",
+      "state": "as upstream (line endings LF)"
+    },
+    {
+      "path": "sdk/include/FidelityFX/host/ffx_lpm.h",
+      "upstream_path": "sdk/include/FidelityFX/host/ffx_lpm.h",
+      "sha256": "ba5c1fb27bd33228b940abcc86ef5618b692bf9d30f3b54d5f519390a89917c2",
+      "state": "as upstream (line endings LF)"
+    },
+    {
+      "path": "sdk/include/FidelityFX/host/ffx_message.h",
+      "upstream_path": "sdk/include/FidelityFX/host/ffx_message.h",
+      "sha256": "48c125292b054be1ad208e36b24fb174a9cae80a3fd780a2cb52c4674e6bf4fe",
+      "state": "as upstream (line endings LF)"
+    },
+    {
+      "path": "sdk/include/FidelityFX/host/ffx_opticalflow.h",
+      "upstream_path": "sdk/include/FidelityFX/host/ffx_opticalflow.h",
+      "sha256": "efe99c1a3ea28b7378ed65be369a6582bbe2eaf36d37cbd40bf740bdc224bd78",
+      "state": "as upstream (line endings LF)"
+    },
+    {
+      "path": "sdk/include/FidelityFX/host/ffx_parallelsort.h",
+      "upstream_path": "sdk/include/FidelityFX/host/ffx_parallelsort.h",
+      "sha256": "17e0f1522e6e907e91ae873d40089e1aaf5e1f89c4e1f2b03570a7ffb04460ed",
+      "state": "as upstream (line endings LF)"
+    },
+    {
+      "path": "sdk/include/FidelityFX/host/ffx_spd.h",
+      "upstream_path": "sdk/include/FidelityFX/host/ffx_spd.h",
+      "sha256": "2b88f8aee337488e61fc936016ca6f1d6b613897ceea1091ac18dd68bb5de28f",
+      "state": "as upstream (line endings LF)"
+    },
+    {
+      "path": "sdk/include/FidelityFX/host/ffx_sssr.h",
+      "upstream_path": "sdk/include/FidelityFX/host/ffx_sssr.h",
+      "sha256": "69f511c378280458928b02c1b7bfb56b7c376dc9202846ceeb20eed157da5501",
+      "state": "as upstream (line endings LF)"
+    },
+    {
+      "path": "sdk/include/FidelityFX/host/ffx_types.h",
+      "upstream_path": "sdk/include/FidelityFX/host/ffx_types.h",
+      "sha256": "27da3bb132386960f98de153b17120b60d014e970d2cb321b1a7369cd40562ee",
+      "state": "Savage Wind change (doubled context size where wchar_t is 4 bytes), marked"
+    },
+    {
+      "path": "sdk/include/FidelityFX/host/ffx_util.h",
+      "upstream_path": "sdk/include/FidelityFX/host/ffx_util.h",
+      "sha256": "efe50400378277356116f0a3989ec69367b08aaae65892fdf3a4cf931a4c7bb8",
+      "state": "as upstream (line endings LF)"
+    },
+    {
+      "path": "sdk/include/FidelityFX/host/ffx_vrs.h",
+      "upstream_path": "sdk/include/FidelityFX/host/ffx_vrs.h",
+      "sha256": "536e0aacf8e245e772e87d5f0b33eea5482bcceb3d25e5edbf7f413757eb2abd",
+      "state": "as upstream (line endings LF)"
+    },
+    {
+      "path": "sdk/src/backends/shared/ffx_shader_blobs.h",
+      "upstream_path": "sdk/src/backends/shared/ffx_shader_blobs.h",
+      "sha256": "d139f399b80ebf2f232c3fd64139edd1ea62f4d5f28ff144c3971fffdc5771a4",
+      "state": "as upstream (line endings LF)"
+    },
+    {
+      "path": "sdk/src/backends/vk/ffx_vk.cpp",
+      "upstream_path": "sdk/src/backends/vk/ffx_vk.cpp",
+      "sha256": "cf24444ec0f333017986f901e48c2e454e96ef9b3b52639e8a7703c906df8ce9",
+      "state": "Savage Wind (64-byte aligned scratch arrays, six descriptor pool sizes) and TotK Recomp (findMemoryTypeIndex) changes, marked"
+    },
+    {
+      "path": "sdk/src/backends/vk/shaders/fsr3upscaler/ffx_fsr3upscaler_accumulate_pass.glsl",
+      "upstream_path": "sdk/src/backends/vk/shaders/fsr3upscaler/ffx_fsr3upscaler_accumulate_pass.glsl",
+      "sha256": "73b5be6db479475559d2374957b2854aa6d7f7ddadba76ef5e4ed7f248ea9564",
+      "state": "as upstream (line endings LF)"
+    },
+    {
+      "path": "sdk/src/backends/vk/shaders/fsr3upscaler/ffx_fsr3upscaler_autogen_reactive_pass.glsl",
+      "upstream_path": "sdk/src/backends/vk/shaders/fsr3upscaler/ffx_fsr3upscaler_autogen_reactive_pass.glsl",
+      "sha256": "95991f97c70409cd2783ce7b6866d1fd318e8751c774e1aef6b55f3e470bd81f",
+      "state": "as upstream (line endings LF)"
+    },
+    {
+      "path": "sdk/src/backends/vk/shaders/fsr3upscaler/ffx_fsr3upscaler_debug_view_pass.glsl",
+      "upstream_path": "sdk/src/backends/vk/shaders/fsr3upscaler/ffx_fsr3upscaler_debug_view_pass.glsl",
+      "sha256": "2ed1674f3f42316b1603111155aa042096158a646cb59117d38b6b0ec130c78b",
+      "state": "as upstream (line endings LF)"
+    },
+    {
+      "path": "sdk/src/backends/vk/shaders/fsr3upscaler/ffx_fsr3upscaler_luma_instability_pass.glsl",
+      "upstream_path": "sdk/src/backends/vk/shaders/fsr3upscaler/ffx_fsr3upscaler_luma_instability_pass.glsl",
+      "sha256": "423345d36c811237af7a41ef5e6220638f5159952e90fa084aa952ddd267581b",
+      "state": "as upstream (line endings LF)"
+    },
+    {
+      "path": "sdk/src/backends/vk/shaders/fsr3upscaler/ffx_fsr3upscaler_luma_pyramid_pass.glsl",
+      "upstream_path": "sdk/src/backends/vk/shaders/fsr3upscaler/ffx_fsr3upscaler_luma_pyramid_pass.glsl",
+      "sha256": "3e637a702c2cc6b6a222df4327a4ed565f731c6190e958e0ffec5b43741f7ea4",
+      "state": "as upstream (line endings LF)"
+    },
+    {
+      "path": "sdk/src/backends/vk/shaders/fsr3upscaler/ffx_fsr3upscaler_prepare_inputs_pass.glsl",
+      "upstream_path": "sdk/src/backends/vk/shaders/fsr3upscaler/ffx_fsr3upscaler_prepare_inputs_pass.glsl",
+      "sha256": "bdf3b1ca0fdce968afb79f55d667960382139926eccdfdec46e08dbae3982657",
+      "state": "as upstream (line endings LF)"
+    },
+    {
+      "path": "sdk/src/backends/vk/shaders/fsr3upscaler/ffx_fsr3upscaler_prepare_reactivity_pass.glsl",
+      "upstream_path": "sdk/src/backends/vk/shaders/fsr3upscaler/ffx_fsr3upscaler_prepare_reactivity_pass.glsl",
+      "sha256": "176f6aa5f2f437487222c7fc057ce858795a6677d6ac3e937a1ce36521c6ddfc",
+      "state": "as upstream (line endings LF)"
+    },
+    {
+      "path": "sdk/src/backends/vk/shaders/fsr3upscaler/ffx_fsr3upscaler_rcas_pass.glsl",
+      "upstream_path": "sdk/src/backends/vk/shaders/fsr3upscaler/ffx_fsr3upscaler_rcas_pass.glsl",
+      "sha256": "110b409d5e10b16e5a237c13932a707c1c07932bf790e814f1a9d76f02569ad7",
+      "state": "as upstream (line endings LF)"
+    },
+    {
+      "path": "sdk/src/backends/vk/shaders/fsr3upscaler/ffx_fsr3upscaler_shading_change_pass.glsl",
+      "upstream_path": "sdk/src/backends/vk/shaders/fsr3upscaler/ffx_fsr3upscaler_shading_change_pass.glsl",
+      "sha256": "246d24b76e292b7c8c5ba39dfc3a4dff1486701f5fccc6482284afac5a7daaf9",
+      "state": "as upstream (line endings LF)"
+    },
+    {
+      "path": "sdk/src/backends/vk/shaders/fsr3upscaler/ffx_fsr3upscaler_shading_change_pyramid_pass.glsl",
+      "upstream_path": "sdk/src/backends/vk/shaders/fsr3upscaler/ffx_fsr3upscaler_shading_change_pyramid_pass.glsl",
+      "sha256": "ce34582f454925499523d30d2619e19aefd8f1c091545c37d4ebd8feea91cf55",
+      "state": "as upstream (line endings LF)"
+    },
+    {
+      "path": "sdk/src/components/fsr3upscaler/ffx_fsr3upscaler.cpp",
+      "upstream_path": "sdk/src/components/fsr3upscaler/ffx_fsr3upscaler.cpp",
+      "sha256": "0b1f1227535971a818c6367f1c27f115db682aea4371fa0c15e8dbd3b0ba5764",
+      "state": "as upstream (line endings LF)"
+    },
+    {
+      "path": "sdk/src/components/fsr3upscaler/ffx_fsr3upscaler_private.h",
+      "upstream_path": "sdk/src/components/fsr3upscaler/ffx_fsr3upscaler_private.h",
+      "sha256": "89935ce16720ce8b164538e886df29929716e947b47c72ca3243fed833286bdd",
+      "state": "as upstream (line endings LF)"
+    },
+    {
+      "path": "sdk/src/shared/ffx_assert.cpp",
+      "upstream_path": "sdk/src/shared/ffx_assert.cpp",
+      "sha256": "c84efb3fe942e3c80b6a595cc68e580154d2380717a88f2ac37939e156b27952",
+      "state": "as upstream (line endings LF)"
+    },
+    {
+      "path": "sdk/src/shared/ffx_breadcrumbs_list.cpp",
+      "upstream_path": "sdk/src/shared/ffx_breadcrumbs_list.cpp",
+      "sha256": "fbe34fcdda7db272b7cdb97619ba4d800829fcbabd42cac6e9862d7f898de14a",
+      "state": "as upstream (line endings LF)"
+    },
+    {
+      "path": "sdk/src/shared/ffx_breadcrumbs_list.h",
+      "upstream_path": "sdk/src/shared/ffx_breadcrumbs_list.h",
+      "sha256": "06c6a58888cbb0d9a74b330682adf3ad0a50d4aea8bce8e69e52c2e5b9c724e6",
+      "state": "as upstream (line endings LF)"
+    },
+    {
+      "path": "sdk/src/shared/ffx_message.cpp",
+      "upstream_path": "sdk/src/shared/ffx_message.cpp",
+      "sha256": "96c5a2d576f0688aa77249bf9a85ff8ce3e85c874ccc3d7d4201693f95818811",
+      "state": "as upstream (line endings LF)"
+    },
+    {
+      "path": "sdk/src/shared/ffx_object_management.cpp",
+      "upstream_path": "sdk/src/shared/ffx_object_management.cpp",
+      "sha256": "607b93de58b16eaa891056b6664d719699c83f8ba9e039aa1a9e44fcecd1ab09",
+      "state": "as upstream (line endings LF)"
+    },
+    {
+      "path": "sdk/src/shared/ffx_object_management.h",
+      "upstream_path": "sdk/src/shared/ffx_object_management.h",
+      "sha256": "e388d1af28f4d3f7388e524257b9692be867884cff720414031d9768995bf223",
+      "state": "as upstream (line endings LF)"
+    },
+    {
+      "path": "LICENSE.txt",
+      "upstream_path": "LICENSE.txt",
+      "sha256": "82cf74fc23885107c7f69249ac3f1dac55898ff68320eb2c753984cae6b2d78a",
+      "state": "as upstream (line endings LF)"
+    }
+  ],
+  "local_files": [
+    {
+      "path": "ffx_compat.h",
+      "origin": "from TotK Recomp runtime/third_party/FidelityFX/ffx_compat.h (itself Savage Wind's third_party/FidelityFX/ffx_compat.h), with this repository's changes marked \"ps3recomp\"",
+      "sha256": "fa4d6c3c486dc0badacf7368f50c354dac803bf127568e2f7a8e176ca724d87d"
+    },
+    {
+      "path": "gen_ffx_shaders.py",
+      "origin": "from TotK Recomp tools/ffx_shaders.py (itself Savage Wind's tools/ffx_shaders.py): its FSR 3 upscaler part, another permutation, the wave operations; regenerates spirv/ffx_fsr3upscaler_vk.h",
+      "sha256": "d9a9d120993df68992337e6201139a4a3bc2df802f09e9d07638aea1c0fa4a2c"
+    },
+    {
+      "path": "spirv/ffx_fsr3upscaler_vk.h",
+      "origin": "generated, not vendored: gen_ffx_shaders.py output (glslang 16.2.0 of the Vulkan SDK 1.4.341.1); regenerating with that glslang reproduces it byte for byte",
+      "sha256": "fa1ae913e4c1826fb2e602dc083328dc4519cc77f463dd57a857841cf4af8067"
+    },
+    {
+      "path": "README.md",
+      "origin": "written for this repository, from TotK Recomp's README.md of the same folder",
+      "sha256": "ae4d8cadadca68acef7547d20c5e4a3ee8cae26aa61a6af9187bb135bce37998"
+    },
+    {
+      "path": "LICENSE-TotK-Recomp.txt",
+      "origin": "https://github.com/valentderah/totk-pc-recomp @ a08476d1 LICENSE, unchanged",
+      "sha256": "63833cc1eff937e4c66cfd07be2d373499b1c6390361dcc3ebade17391021495"
+    },
+    {
+      "path": "LICENSE-SavageWindRecomp.txt",
+      "origin": "https://github.com/Revivedx/SavageWindRecomp LICENSE (default branch, read 2026-12-09), unchanged",
+      "sha256": "dd43b1a9e7b006ba06f9bb9290a5c38a3ea175dae0f1dba63305a6245f7513b7"
+    }
+  ]
+}
