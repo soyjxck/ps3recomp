@@ -601,8 +601,12 @@ static void precommit_once(void)
         if (*end != '-') break;
         const unsigned long long b = strtoull(end + 1, &end, 16);
         if (b > a && b <= s_big[0].size) {
+            /* (a line before as well: a commit the console ends the program in leaves the one before it) */
+            fprintf(stderr, "[switch] guest %08llX-%08llX: committing\n", a, b);
+            const u64 t0 = armGetSystemTick();
             const int ok = vm_commit_reserved(vm_base + a, b - a) != 0;
-            fprintf(stderr, "[switch] guest %08llX-%08llX committed up front%s\n", a, b, ok ? "" : ": FAILED");
+            fprintf(stderr, "[switch] guest %08llX-%08llX committed up front%s (%llu ms)\n", a, b, ok ? "" : ": FAILED",
+                    (unsigned long long)(armTicksToNs(armGetSystemTick() - t0) / 1000000));
         }
         e = (*end == ',') ? end + 1 : NULL;
     }
