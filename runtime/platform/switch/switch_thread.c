@@ -23,6 +23,11 @@
  *   - PS3_SWITCH_CPU_REPORT=<seconds> (10 unless set; 0 turns it off): every
  *     so often the log says how busy the threads made here were, each as a
  *     share of one core, from the kernel's count of each thread's time.
+ *   - PS3_SWITCH_PROFILE=<file> (off unless set): a sampling profiler. 250
+ *     times a second each thread that ran since the last look is paused, its
+ *     pc and lr read (svcGetThreadContext3) and it is let go; the samples go
+ *     to <file> as records, the thread names to <file>.names
+ *     (tools/switch_profile.py names the functions from the build's ELF).
  *
  * The wrappers are the linker's (--wrap, set in this folder's
  * CMakeLists.txt), so every caller in the image goes through them: the
@@ -55,6 +60,7 @@ typedef struct sw_thread {
     char              name[32];
     Handle            handle;               /* its own, set when it starts (0 before) */
     u64               ticks_seen;           /* its CPU ticks at the last report */
+    u64               prof_ticks;           /* ... at the profiler's last look (PS3_SWITCH_PROFILE) */
 } sw_thread;
 
 static Mutex      s_mu;
@@ -327,10 +333,138 @@ static void cpu_report_loop(void* arg)
     }
 }
 
+/* PS3_SWITCH_PROFILE=<file>: the sampling profiler (see the top of the file).
+ * A record is 12 bytes, little-endian: the thread's name (an index into
+ * <file>.names, one name a line, rewritten as names come), a flag word (1:
+ * the libnx main thread), then pc and lr as offsets into this module (0xFFFFFFFF
+ * outside it). The file starts with "DOD3PRF1", the sampling period in
+ * microseconds and the module's base. A thread with no name is named by its
+ * routine ("fn+<offset>"). */
+typedef struct { u16 name, flags; u32 pc, lr; } prof_rec;
+#define PROF_NAMES  192
+#define PROF_BUF    8192
+static char     s_prof_names[PROF_NAMES][40];
+static int      s_prof_n_names;
+static u64      s_prof_base, s_prof_size;
+static FILE*    s_prof_file;
+static char     s_prof_names_path[256];
+static prof_rec s_prof_buf[PROF_BUF];
+static int      s_prof_n;
+static int      s_prof_names_dirty;
+
+static u16 prof_name(const char* name)
+{
+    for (int i = 0; i < s_prof_n_names; i++)
+        if (!strcmp(s_prof_names[i], name)) return (u16)i;
+    if (s_prof_n_names == PROF_NAMES) return PROF_NAMES - 1;   /* the last slot takes the rest */
+    snprintf(s_prof_names[s_prof_n_names], sizeof s_prof_names[0], "%s",
+             s_prof_n_names == PROF_NAMES - 1 ? "(more threads)" : name);
+    s_prof_names_dirty = 1;
+    return (u16)s_prof_n_names++;
+}
+static u32 prof_off(u64 a) { return a >= s_prof_base && a - s_prof_base < s_prof_size ? (u32)(a - s_prof_base) : 0xFFFFFFFFu; }
+
+/* One thread looked at: 1 if it was sampled. Under s_mu (the name and the record are the sampler's alone). */
+static int prof_sample(Handle h, const char* name, u16 flags)
+{
+    if (R_FAILED(svcSetThreadActivity(h, ThreadActivity_Paused))) return 0;
+    ThreadContext c;
+    const Result rc = svcGetThreadContext3(&c, h);
+    svcSetThreadActivity(h, ThreadActivity_Runnable);
+    if (R_FAILED(rc) || s_prof_n == PROF_BUF) return 0;
+    prof_rec* r = &s_prof_buf[s_prof_n++];
+    r->name = prof_name(name);
+    r->flags = flags;
+    r->pc = prof_off(c.pc.x);
+    r->lr = prof_off(c.lr);
+    return 1;
+}
+
+/* The names are the sampler's alone, so no lock. */
+static void prof_flush(void)
+{
+    fflush(s_prof_file);
+    if (s_prof_names_dirty) {
+        s_prof_names_dirty = 0;
+        FILE* f = fopen(s_prof_names_path, "w");
+        if (f) {
+            for (int i = 0; i < s_prof_n_names; i++) fprintf(f, "%s\n", s_prof_names[i]);
+            fclose(f);
+        }
+    }
+}
+
+static void prof_loop(void* arg)
+{
+    (void)arg;
+    const Handle main_thread = envGetMainThreadHandle();
+    u64 main_ticks = 0;
+    u64 last_flush = armGetSystemTick();
+    char name[40];
+    for (;;) {
+        svcSleepThread(4000000);   /* 250 a second */
+        /* a copy of what is needed under the lock, the records too: the file is written outside it */
+        static prof_rec out[PROF_BUF];
+        int n_out = 0;
+        mutexLock(&s_mu);
+        for (sw_thread* t = s_live; t; t = t->next) {
+            if (!t->handle || t->finished) continue;
+            u64 ticks = 0;
+            if (R_FAILED(svcGetInfo(&ticks, InfoType_ThreadTickCount, t->handle, UINT64_MAX)) || ticks == t->prof_ticks)
+                continue;   /* it did not run since the last look */
+            t->prof_ticks = ticks;
+            if (t->name[0]) snprintf(name, sizeof name, "%s", t->name);
+            else snprintf(name, sizeof name, "fn+0x%x", (unsigned)prof_off((u64)(uintptr_t)t->fn));
+            (void)prof_sample(t->handle, name, 0);
+        }
+        u64 ticks = 0;
+        if (main_thread && R_SUCCEEDED(svcGetInfo(&ticks, InfoType_ThreadTickCount, main_thread, UINT64_MAX)) &&
+            ticks != main_ticks) {
+            main_ticks = ticks;
+            (void)prof_sample(main_thread, "main (libnx)", 1);
+        }
+        if (s_prof_n) { memcpy(out, s_prof_buf, (size_t)s_prof_n * sizeof out[0]); n_out = s_prof_n; s_prof_n = 0; }
+        mutexUnlock(&s_mu);
+        if (n_out) fwrite(out, sizeof out[0], (size_t)n_out, s_prof_file);
+        const u64 now = armGetSystemTick();
+        if (armTicksToNs(now - last_flush) >= 2000000000ull) {
+            last_flush = now;
+            prof_flush();
+        }
+    }
+}
+
+static void prof_start(void)
+{
+    const char* path = getenv("PS3_SWITCH_PROFILE");
+    if (!path || !*path || !strcmp(path, "0")) return;
+    MemoryInfo mi;
+    u32 pi;
+    if (R_FAILED(svcQueryMemory(&mi, &pi, (u64)(uintptr_t)&prof_start))) return;
+    s_prof_base = mi.addr;
+    /* the module: its code, then its read-only data and data, one after another */
+    u64 end = mi.addr + mi.size;
+    for (int i = 0; i < 2 && R_SUCCEEDED(svcQueryMemory(&mi, &pi, end)) && mi.type != MemType_Unmapped; i++) end = mi.addr + mi.size;
+    s_prof_size = end - s_prof_base;
+    s_prof_file = fopen(path, "wb");
+    if (!s_prof_file) { fprintf(stderr, "[switch-profile] %s could not be made\n", path); return; }
+    snprintf(s_prof_names_path, sizeof s_prof_names_path, "%s.names", path);
+    const u32 period_us = 4000;
+    fwrite("DOD3PRF1", 1, 8, s_prof_file);
+    fwrite(&period_us, 4, 1, s_prof_file);
+    fwrite(&s_prof_base, 8, 1, s_prof_file);
+    static Thread sampler;
+    /* above everything it samples, as the CPU report; it sleeps nearly always */
+    if (R_SUCCEEDED(threadCreate(&sampler, prof_loop, NULL, NULL, 0x10000, 0x20, -2)) && R_SUCCEEDED(threadStart(&sampler)))
+        fprintf(stderr, "[switch-profile] sampling every 4 ms into %s (module at 0x%llx, 0x%llx bytes)\n", path,
+                (unsigned long long)s_prof_base, (unsigned long long)s_prof_size);
+}
+
 static void cpu_report_start(void)
 {
     static int started;
     if (__atomic_exchange_n(&started, 1, __ATOMIC_ACQ_REL)) return;
+    prof_start();
     const char* e = getenv("PS3_SWITCH_CPU_REPORT");
     const long every = e ? strtol(e, NULL, 10) : 10;
     if (every <= 0) return;

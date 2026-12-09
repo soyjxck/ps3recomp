@@ -12,8 +12,9 @@
 
 #if defined(PS3RECOMP_HOST_CONSOLE) && defined(__SWITCH__)
 
-/* The Switch: libnx delivers no signal to another thread, so there is
- * nothing to sample with; the runtime's calls do nothing. */
+/* The Switch: libnx delivers no signal to another thread, so the runtime's
+ * calls do nothing here; switch/switch_thread.c samples by pausing threads
+ * instead (PS3_SWITCH_PROFILE, tools/switch_profile.py). */
 #include "console_prof.h"
 
 void ps3_console_prof_thread_start(void* start) { (void)start; }
