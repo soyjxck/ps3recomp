@@ -194,6 +194,51 @@ add_library(ps3recomp_runtime STATIC
     ${HLE_SOURCES}
     ${RUNTIME_SOURCES}
 )
+# AMD FSR 3.1 for the Vulkan engine (RSX_UPSCALE=fsr3; libs/video/rsx_vulkan_fsr3.cpp):
+# the FidelityFX SDK 1.1.4's upscaler and its Vulkan backend (third_party/fidelityfx_vk,
+# MIT), compiled in wherever the engine is -- no DLL, no Vulkan loader -- with its
+# shaders as SPIR-V made ahead of time (third_party/fidelityfx_vk/gen_ffx_shaders.py).
+# The SDK's own sources are built as they are, with ffx_compat.h forced in front of
+# them. Called by each block below that builds the engine, with the directory of the
+# Vulkan headers it uses. PS3RECOMP_VK_FSR3=OFF leaves it out: RSX_UPSCALE=fsr3 is the
+# engine's own accumulation then.
+option(PS3RECOMP_VK_FSR3 "Build AMD FSR 3.1 into the Vulkan engine (RSX_UPSCALE=fsr3)" ON)
+function(ps3recomp_vk_fsr3 vk_include)
+    get_property(_done GLOBAL PROPERTY PS3RECOMP_VK_FSR3_ADDED)
+    if(NOT PS3RECOMP_VK_FSR3 OR _done)
+        return()
+    endif()
+    set_property(GLOBAL PROPERTY PS3RECOMP_VK_FSR3_ADDED ON)
+    set(_x "${CMAKE_CURRENT_SOURCE_DIR}/third_party/fidelityfx_vk")
+    set(_sdk
+        "${_x}/sdk/src/components/fsr3upscaler/ffx_fsr3upscaler.cpp"
+        "${_x}/sdk/src/backends/vk/ffx_vk.cpp"
+        "${_x}/sdk/src/shared/ffx_assert.cpp"
+        "${_x}/sdk/src/shared/ffx_message.cpp"
+        "${_x}/sdk/src/shared/ffx_object_management.cpp"
+        "${_x}/sdk/src/shared/ffx_breadcrumbs_list.cpp")
+    set(_glue "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/rsx_vulkan_fsr3.cpp")
+    target_sources(ps3recomp_runtime PRIVATE ${_sdk} ${_glue})
+    set(_inc "${_x}/sdk/include" "${_x}/sdk/src/backends/shared" "${_x}/sdk/src/shared" "${_x}/spirv" "${_x}")
+    if(vk_include)
+        list(APPEND _inc "${vk_include}")
+    endif()
+    set_property(SOURCE ${_sdk} ${_glue} APPEND PROPERTY INCLUDE_DIRECTORIES ${_inc})
+    if(MSVC OR CMAKE_CXX_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC")
+        set_property(SOURCE ${_sdk} APPEND PROPERTY COMPILE_OPTIONS "/FI${_x}/ffx_compat.h" /w)
+    else()
+        set_property(SOURCE ${_sdk} APPEND PROPERTY COMPILE_OPTIONS -include "${_x}/ffx_compat.h" -w)
+        # (the SDK's headers, in the one file of ours that includes them)
+        set_property(SOURCE ${_glue} APPEND PROPERTY COMPILE_OPTIONS
+            -Wno-missing-braces -Wno-unknown-pragmas -Wno-missing-field-initializers)
+    endif()
+    set_property(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/rsx_vulkan_engine.c"
+                 APPEND PROPERTY COMPILE_DEFINITIONS PS3RECOMP_VK_FSR3=1)
+    # PUBLIC: a port's settings offer it
+    target_compile_definitions(ps3recomp_runtime PUBLIC PS3RECOMP_VK_FSR3=1)
+    message(STATUS "  Vulkan:       AMD FSR 3.1 built in (third_party/fidelityfx_vk)")
+endfunction()
+
 # cellFiber picks its host context path on this; nothing else reads it.
 if(PS3RECOMP_FIBER_BACKEND STREQUAL "aarch64")
     target_compile_definitions(ps3recomp_runtime PRIVATE PS3RECOMP_FIBER_HOST_AARCH64=1)
@@ -567,6 +612,7 @@ if(PS3RECOMP_RSX_VULKAN)
             # PUBLIC: a port selects its renderer on it
             target_compile_definitions(ps3recomp_runtime PUBLIC PS3RECOMP_VULKAN_ENGINE_SDL=1)
             message(STATUS "  Vulkan:       draw engine (rsx_vulkan_engine.c) in an SDL3 window")
+            ps3recomp_vk_fsr3("${PS3RECOMP_VULKAN_INCLUDE_DIR}")
         endif()
     else()
         message(STATUS "  Vulkan:       glslang not found; guest programs unavailable")
@@ -610,6 +656,7 @@ if(PS3RECOMP_CONSOLE AND PS3RECOMP_CONSOLE_VULKAN)
     target_compile_definitions(ps3recomp_runtime PUBLIC PS3RECOMP_VULKAN_ENGINE_CONSOLE=1)
     message(STATUS "  Vulkan:       draw engine (rsx_vulkan_engine.c) on the console's display, "
                    "glslang ${glslang_VERSION}, headers in ${PS3RECOMP_VULKAN_INCLUDE_DIR}")
+    ps3recomp_vk_fsr3("${PS3RECOMP_VULKAN_INCLUDE_DIR}")
 endif()
 
 # The console self-test (tests/console_selftest): what the runtime needs of a
@@ -1263,6 +1310,7 @@ if(WIN32 AND DEFINED ENV{VULKAN_SDK})
                     glslang-default-resource-limits SPIRV-Tools-opt SPIRV-Tools)
             target_link_libraries(ps3recomp_runtime PRIVATE "${PS3RECOMP_VKSDK}/Lib/${lib}.lib")
         endforeach()
+        ps3recomp_vk_fsr3("${PS3RECOMP_VKSDK}/Include")
     endif()
 endif()
 

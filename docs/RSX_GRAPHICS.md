@@ -318,6 +318,18 @@ Things a port can turn on that the console never had. All three backends
   (DLSS only in a build configured with `PS3RECOMP_DLSS_SDK`,
   [BUILDING.md](BUILDING.md)). With an HDR back buffer they work on the HDR
   picture; FSR 1.0 is not used there.
+  The Vulkan engine (`rsx_vulkan_upscale.inc`) does the same "two sizes",
+  decided as the records are made so its encoder thread stays on: `taa` is
+  the same accumulation (the same shaders through glslang), and `fsr3` is
+  AMD's FSR 3.1 compiled in from the FidelityFX SDK 1.1.4
+  (`rsx_vulkan_fsr3.cpp`, `third_party/fidelityfx_vk`, MIT; CMake option
+  `PS3RECOMP_VK_FSR3`, on), with no DLL and its shaders made ahead of time;
+  `xess` and `dlss` mean `fsr3` there and `fsr` means off. Not with HDR or
+  MSAA. A surface's own motion is drawn there too (`RSX_OBJECT_MOTION`, on
+  but on a games console; `RSX_OBJECT_MOTION_MAX` builds, 256, 64 on a
+  console). FSR's two pyramid passes use subgroup quad operations only where
+  compute has them and never on a console (`RSX_FSR3_WAVE=0|1`), and its
+  16-bit shaders only where the device has 16-bit floats and ints.
 - **Frame generation** (`RSX_FRAMEGEN=fsr`; D3D12): the window's swap chain
   is made by the FidelityFX library (`amd_fidelityfx_framegeneration_dx12.dll`
   beside the loader), which shows a frame of its own making between each two

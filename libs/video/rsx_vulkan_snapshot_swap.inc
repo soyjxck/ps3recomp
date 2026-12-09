@@ -183,6 +183,10 @@ static void eng_sy_note(const EngRecord* r, u32 i)
         case ENG_REC_UPLOAD:
             if (r->depth == T || r->depth == S) s_sy[k].valid = 0;
             break;
+        case ENG_REC_RES_TO_OUT:   /* ("two sizes": write a display buffer's frame-size image) */
+        case ENG_REC_UPSCALE:
+            if (r->resolve_dst == T || r->resolve_dst == S) s_sy[k].valid = 0;
+            break;
         default:
             break;
         }

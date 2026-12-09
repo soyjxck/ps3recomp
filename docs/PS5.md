@@ -116,6 +116,16 @@ optionally for how many reads (`echo 0x4000 > pad.txt` is Cross). The file
 is emptied when the line is taken. That is the pad a title's own pages read
 through `ps3_console_pad_read`; the guest's pad has cellPad's `PAD_FILE`.
 
+The Vulkan engine's temporal upscaling (`RSX_UPSCALE=taa|fsr3`,
+[RSX_GRAPHICS.md](RSX_GRAPHICS.md)) is there on a console as everywhere
+else, off unless asked for. What differs: FSR 3.1's two pyramid passes never
+use subgroup operations (RADV's port reports subgroups the hardware does not
+have: a 128-invocation wave64 workgroup counted as one subgroup), and each
+surface's own motion is off unless `RSX_OBJECT_MOTION=1` (its builds and the
+vertex programs' text it keeps come out of the flexible memory; at most
+`RSX_OBJECT_MOTION_MAX` builds, 64). The upscaler's images are the driver's,
+in direct memory. Untested on a console so far.
+
 ## Building
 
 ```sh

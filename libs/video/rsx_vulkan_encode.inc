@@ -126,6 +126,15 @@ static struct {
     EngObj* rto[RSX_BE_MAX_COLOR_TARGETS]; EngObj* z;
     int scaled, valid;
 } s_pass;
+/* How a target is scaled: 0 at the guest's size, 1 at the scene's (s_scale),
+ * 2 a display buffer's frame-size image at the frame's (s_out_scale, "two
+ * sizes"; 0 when that is 1). */
+static int eng_obj_scale_kind(u32 handle)
+{
+    const EngObj* o = eng_owner(handle);
+    if (o && o->is_out) return s_out_scale != 1.0f ? 2 : 0;
+    return eng_obj_scaled(handle);
+}
 
 static int eng_rebind(void)
 {
@@ -341,6 +350,10 @@ static void render_begin(const u32* rt, u32 nrt, u32 depth, u32 tw, u32 th, int 
 #define ENG_SET_BUCKETS 4096u
 #define ENG_SMP_LINEAR 0x7FFF         /* a key's samplers: 0 the point sampler, this the linear one, else s_samp's + 1 */
 #define ENG_CB_HDR     0xFFFFFFFFu    /* a key's buffers: 0 the zeroes, this the HDR pass's, else a chunk's id */
+#define ENG_CB_UP      0xFFFFFFFEu    /* ... the upscaler passes' (rsx_vulkan_upscale.inc) */
+#define ENG_CB_LONG    0x80000000u    /* in vs_id: the chunk's, with object motion's range (ENG_VEL_RANGE) */
+#define ENG_VEL_RANGE  16640u         /* a vertex block of this frame's constants and the last frame's 512 rows, in 256s */
+static VkBuffer s_up_cb;              /* the upscaler passes' constants (rsx_vulkan_upscale.inc) */
 
 typedef struct {
     u32 vid[20];                      /* the views: 16 fragment units, 4 vertex ones; 0 the null texture */
@@ -443,13 +456,18 @@ static VkDescriptorSet eng_set_get(const EngSetKey* k, u64 hash, const VkImageVi
         return VK_NULL_HANDLE;
     }
     const EngStage* vs_st = NULL; const EngStage* fs_st = NULL;
+    const u32 vs_id = k->vs_id & ~ENG_CB_LONG;
     for (u32 c = 0, n = __atomic_load_n(&s_chain_enc, __ATOMIC_ACQUIRE); c < n; c++) {
         const EngStage* st = &s_stage[s_chain[c]];
-        if (st->id == k->vs_id) vs_st = st;
+        if (st->id == vs_id) vs_st = st;
         if (st->id == k->fs_id) fs_st = st;
     }
-    VkDescriptorBufferInfo bvs = { vs_st ? vs_st->buf : s_zero_buf, 0, ENG_UBO_RANGE };
-    VkDescriptorBufferInfo bfs = { k->fs_id == ENG_CB_HDR ? s_hdr_cb : fs_st ? fs_st->buf : s_zero_buf, 0, ENG_UBO_RANGE };
+    /* (an object-motion draw reads its vertex block's two halves through one
+     * binding: ENG_VEL_RANGE, within the chunk's slack) */
+    VkDescriptorBufferInfo bvs = { vs_st ? vs_st->buf : s_zero_buf, 0,
+                                   vs_st && (k->vs_id & ENG_CB_LONG) ? ENG_VEL_RANGE : ENG_UBO_RANGE };
+    VkDescriptorBufferInfo bfs = { k->fs_id == ENG_CB_HDR ? s_hdr_cb : k->fs_id == ENG_CB_UP ? s_up_cb
+                                   : fs_st ? fs_st->buf : s_zero_buf, 0, ENG_UBO_RANGE };
     VkDescriptorImageInfo tex[20], smp[20];
     for (u32 u = 0; u < 20; u++) {
         tex[u].sampler = VK_NULL_HANDLE;
@@ -484,24 +502,31 @@ static VkDescriptorSet eng_set_get(const EngSetKey* k, u64 hash, const VkImageVi
     return set;
 }
 
-/* A helper pass's set: up to two textures, one sampler for all the fragment
- * units, the zeroes for constants or the HDR pass's. Bound with the offset. */
-static int eng_helper_set(const EngObj* t0, const EngObj* t1, int smp, u32 fs_id, u32 fs_off)
+/* A helper pass's set: textures at the first n fragment units (up to four),
+ * one sampler for all of them, the zeroes for constants or the HDR pass's or
+ * the upscaler's. Bound with the offset. */
+static int eng_helper_set_n(const EngObj* const* t, u32 n, int smp, u32 fs_id, u32 fs_off)
 {
     EngSetKey k; memset(&k, 0, sizeof k);
     VkImageView view[20] = { VK_NULL_HANDLE };
     u64 h = 0x51ED270B9F8E4C21ull;
-    if (t0) { k.vid[0] = t0->vid; view[0] = t0->view; }
-    if (t1) { k.vid[1] = t1->vid; view[1] = t1->view; }
+    if (n > 4) n = 4;
+    for (u32 u = 0; u < n; u++) if (t[u]) { k.vid[u] = t[u]->vid; view[u] = t[u]->view; }
     for (u32 u = 0; u < 16; u++) k.smp[u] = (s16)smp;
     k.fs_id = fs_id;
     h = key_mix(h, ((u64)k.vid[1] << 32) | k.vid[0]);
+    if (n > 2) h = key_mix(h, ((u64)k.vid[3] << 32) | k.vid[2]);
     h = key_mix(h, ((u64)fs_id << 32) | (u32)smp);
     const VkDescriptorSet set = eng_set_get(&k, h, view);
     if (!set) return 0;
     st_set(set, 0, fs_off);
     s_st.has_bind = 0;
     return 1;
+}
+static int eng_helper_set(const EngObj* t0, const EngObj* t1, int smp, u32 fs_id, u32 fs_off)
+{
+    const EngObj* t[2] = { t0, t1 };
+    return eng_helper_set_n(t, 2, smp, fs_id, fs_off);
 }
 
 /* A view of a surface is of the image the surface has now. A target and its
@@ -537,15 +562,21 @@ static void eng_views_collect(void)
 
 /* ---- encoding ------------------------------------------------------------------------- */
 
+/* scaled: as eng_obj_scale_kind */
 static void eng_vp_sc(const EngRecord* r, int scaled, u32 tw, u32 th, VkViewport* vp, VkRect2D* sc)
 {
-    const float f = scaled ? s_scale : 1.0f;
+    const float f = scaled == 2 ? s_out_scale : scaled ? s_scale : 1.0f;
     float x = r->vp[0] * f, y = r->vp[1] * f, w = r->vp[2] * f, h = r->vp[3] * f;
     if (w <= 0.0f || h <= 0.0f) { x = 0.0f; y = 0.0f; w = (float)tw; h = (float)th; }
     /* D3D's clip space: y up, flipped by a negative height. */
     vp->x = x; vp->y = y + h; vp->width = w; vp->height = -h; vp->minDepth = 0.0f; vp->maxDepth = 1.0f;
     u32 sx = r->sc[0], sy = r->sc[1], sw = r->sc[2], sh = r->sc[3];
-    if (sw && sh && scaled) sc_rect(&sx, &sy, &sw, &sh);
+    if (sw && sh && scaled == 1) sc_rect(&sx, &sy, &sw, &sh);
+    else if (sw && sh && scaled) {   /* (at the frame's scale: sc_rect's rounding) */
+        const u32 x0 = (u32)((float)sx * f + 0.5f), y0 = (u32)((float)sy * f + 0.5f);
+        const u32 x1 = (u32)((float)(sx + sw) * f + 0.5f), y1 = (u32)((float)(sy + sh) * f + 0.5f);
+        sx = x0; sy = y0; sw = x1 - x0; sh = y1 - y0;
+    }
     if (sw && sh) { sc->offset.x = (int32_t)sx; sc->offset.y = (int32_t)sy; sc->extent.width = sw; sc->extent.height = sh; }
     else { sc->offset.x = 0; sc->offset.y = 0; sc->extent.width = tw; sc->extent.height = th; }
     /* Vulkan wants the scissor inside the render area. */
@@ -600,6 +631,7 @@ static VkPipeline eng_helper_pso(VkShaderModule ps, VkFormat rt);   /* below */
 static VkPipeline eng_helper_pso_n(VkShaderModule ps, VkFormat rt, VkSampleCountFlagBits samples);
 static int eng_ms_want(void)
 {
+    if (s_split) return 1;   /* "two sizes": no MSAA with an upscaler, as on Direct3D 12 and Metal */
     const int m = rsx_aa_mode();
     return m == 2 || m == 4 || m == 8 ? m : 1;
 }
@@ -869,9 +901,37 @@ static void eng_draw_call(const EngRecord* r, const EngDrawBuffers* b)
 typedef struct {
     EngObj* rto[RSX_BE_MAX_COLOR_TARGETS]; EngObj* z;
     u32 nrt, tw, th, depth, plane;
-    int scaled, ms;
+    int scaled, ms;                 /* scaled: as eng_obj_scale_kind */
+    int out;                        /* into a display buffer's frame-size image ("two sizes") */
     VkPipeline pso;
 } EngPassOf;
+
+/* The build for a draw into a display buffer's frame-size image: WPOS divided
+ * by the frame's scale. One of eng_pso_for's when that is the scene's scale,
+ * or 1, or the program does not read WPOS. */
+static VkPipeline eng_pso_out(u32 pipeline, int cls)
+{
+    if (!pipeline || pipeline > __atomic_load_n(&s_pipe_count, __ATOMIC_RELAXED)) return VK_NULL_HANDLE;
+    EngPipeline* p = &s_pipe[pipeline - 1];
+    if (!p->ps_plain || s_out_scale == s_scale) return eng_pso_for(pipeline, cls, 0);
+    if (s_out_scale == 1.0f) return eng_pso_for(pipeline, cls, 1);
+    { const VkPipeline have = __atomic_load_n(&p->pso2[cls], __ATOMIC_ACQUIRE);
+      if (have) return have; }
+    if (p->failed2[cls] || !p->vs) return VK_NULL_HANDLE;
+    const VkShaderModule fs2 = p->fs2 ? p->fs2 : eng_fp_module_at(p->ps_plain, s_out_scale);
+    VkPipeline pso = fs2 ? eng_build_pso(p, cls, fs2, VK_SAMPLE_COUNT_1_BIT, 0) : VK_NULL_HANDLE;
+    AcquireSRWLockExclusive(&s_pipe_lock);
+    if (!p->fs2) p->fs2 = fs2;
+    if (p->pso2[cls]) { if (pso) vkDestroyPipeline(s_dev, pso, NULL); pso = p->pso2[cls]; }
+    else if (!pso) p->failed2[cls] = 1;
+    else __atomic_store_n(&p->pso2[cls], pso, __ATOMIC_RELEASE);
+    ReleaseSRWLockExclusive(&s_pipe_lock);
+    return pso;
+}
+static VkPipeline eng_pso_pick(u32 pipeline, int cls, int scaled, int out)
+{
+    return out ? eng_pso_out(pipeline, cls) : eng_pso_for(pipeline, cls, !scaled);
+}
 /* ... its attachments, their size and the depth target. */
 static int eng_pass_targets(const EngRecord* r, EngPassOf* p)
 {
@@ -895,7 +955,8 @@ static int eng_pass_targets(const EngRecord* r, EngPassOf* p)
     if (!nrt) { tw = z->w; th = z->h; }
     else { if (z->w < tw) tw = z->w; if (z->h < th) th = z->h; }
     p->z = z; p->nrt = nrt; p->tw = tw; p->th = th; p->depth = depth;
-    p->scaled = eng_obj_scaled(nrt ? r->rt[0] : depth);
+    p->scaled = eng_obj_scale_kind(nrt ? r->rt[0] : depth);
+    p->out = nrt && p->rto[0]->is_out;
     p->ms = s_ms_n > 1 && real_depth && eng_ms_ok(z) && z->w == tw && z->h == th;
     return 1;
 }
@@ -914,14 +975,14 @@ static int eng_pass_of(const EngRecord* r, EngPassOf* p)
     }
     p->ms = ms;
     p->pso = ms ? eng_pso_ms(r->pipeline, topo_class(r->topology))
-                : eng_pso_for(r->pipeline, topo_class(r->topology), !scaled);
+                : eng_pso_pick(r->pipeline, topo_class(r->topology), scaled, p->out);
     if (!p->pso) return 0;
     /* A highlight-plane pipeline into one target while HDR is on: the plane
      * as its second attachment, in a rendering instance of its own. */
     p->plane = 0;
     if (!ms && nrt == 1 && s_hdr_on && s_hdr_highlights && s_pipe[r->pipeline - 1].hdr_plane) {
         EngObj* t0 = p->rto[0];
-        const VkPipeline ph = eng_pso_plane(r->pipeline, topo_class(r->topology), !scaled);
+        const VkPipeline ph = p->out ? VK_NULL_HANDLE : eng_pso_plane(r->pipeline, topo_class(r->topology), !scaled);
         if (ph && t0->w >= tw && t0->h >= th && eng_hdr_plane_ready((u32)(t0 - s_obj) + 1, t0->w, t0->h)) {
             p->pso = ph; p->plane = 1;
         }
@@ -958,8 +1019,9 @@ static void eng_encode_draw(const EngRecord* r)
         memcpy(p.rto, s_pass.rto, sizeof p.rto);
         p.z = s_pass.z; p.nrt = s_cur_nrt; p.tw = s_cur_tw; p.th = s_cur_th; p.depth = s_cur_depth;
         p.scaled = s_pass.scaled; p.ms = s_cur_ms; p.plane = 0;
+        p.out = s_pass.nrt && s_pass.rto[0] && s_pass.rto[0]->is_out;
         p.pso = p.ms ? eng_pso_ms(r->pipeline, topo_class(r->topology))
-                     : eng_pso_for(r->pipeline, topo_class(r->topology), !p.scaled);
+                     : eng_pso_pick(r->pipeline, topo_class(r->topology), p.scaled, p.out);
         if (!p.pso) return;
     } else if (!eng_pass_of(r, &p)) return;
     const u32 nrt = p.nrt;
@@ -1073,7 +1135,8 @@ static void eng_encode_draw(const EngRecord* r)
     if (query) {
         vkCmdEndQuery(s_cmd, s_qpool[s_slot], s_q_used);
         const u32 lg = !p.ms ? 0u : s_ms_n == 2 ? 1u : s_ms_n == 4 ? 2u : 3u;
-        s_q_vis[s_q_used++] = (r->vis - 1) | (p.scaled ? ENG_Q_SCALED : 0u) | (lg << ENG_Q_MS_SHIFT);
+        s_q_vis[s_q_used++] = (r->vis - 1) | (p.scaled == 2 ? ENG_Q_OUT : p.scaled ? ENG_Q_SCALED : 0u) |
+                              (lg << ENG_Q_MS_SHIFT);
     }
 }
 
@@ -1163,6 +1226,7 @@ static void eng_encode_depth_resolve(const EngRecord* r)
 }
 
 #include "rsx_vulkan_snapshot_swap.inc"
+#include "rsx_vulkan_upscale.inc"
 
 /* The targets made since the last of these, zeroed (eng_clear_new). */
 static u32 s_clear_done;
@@ -1381,6 +1445,16 @@ static void eng_encode_range(u32 from, u32 to, u32 clear_new)
         case ENG_REC_DEPTH_RESOLVE:
             eng_encode_depth_resolve(r);
             break;
+        /* "two sizes" and the temporal upscalers (rsx_vulkan_upscale.inc) */
+        case ENG_REC_RES_TO_OUT:
+            eng_encode_res_to_out(r->rt[0], r->resolve_dst);
+            break;
+        case ENG_REC_UPSCALE:
+            eng_encode_upscale(r);
+            break;
+        case ENG_REC_VELOCITY:
+            eng_encode_velocity(r);
+            break;
         }
     }
 }
@@ -1467,6 +1541,7 @@ static void eng_cmd_begin(void)
     vkResetCommandPool(s_dev, s_pool[s_slot], 0);
     s_cmd = s_cmdbuf[s_slot][0];
     s_part = s_part_recs = 0;
+    s_up_cb_used = 0;   /* (the upscaler's constants: this slot's areas, its last submit run) */
     VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     vkBeginCommandBuffer(s_cmd, &bi);
@@ -1622,11 +1697,13 @@ static void eng_submit(u32 present_surface, int wait)
     eng_encoder_join();
     eng_late_copies(s_late_made);
     if (!s_ready) {
+        s_vel_pend_n = 0;
         s_rec_count = 0; s_fed_base = s_fed; s_cmd_open = 0;
         s_copy_n = s_copied = s_copy_fed = 0; s_pre_open = 0;
         eng_stage_submitted(0); s_vis_npending = 0;
         return;
     }
+    if (s_vel_pend_n) eng_vel_flush(1);   /* (object motion: the records hold the draws they repeat) */
     if (!s_rec_count && !present_surface) return;
     if (present_surface) { eng_snap_stats_frame(); eng_stats_present(); }
     if (!s_cmd_open) eng_cmd_begin(); else eng_poll_submits();
@@ -1978,6 +2055,7 @@ static VkBuffer s_rb_buf; static MemAlloc s_rb_mem; static u32 s_rb_cap;
 static void eng_readback(void* user, u32 surface, u32 x, u32 y, u32 w, u32 h, void* out, u32 out_pitch)
 {
     (void)user;
+    surface = eng_frame_handle(surface);   /* "two sizes": a display buffer's frame may be its frame-size image */
     EngObj* o = eng_owner(surface);
     if (!o || !out || !out_pitch || !w || !h || !s_ready || o->kind == OBJ_DEPTH) return;
     if (s_cmd_open) eng_submit(0, 1);   /* what is encoded knows the target's layout */
@@ -2118,10 +2196,14 @@ static void eng_dump_frame(u32 surface)
 static void eng_present(void* user, u32 surface)
 {
     (void)user;
-    if (!eng_owner(surface)) { eng_submit(0, 0); return; }
-    eng_submit(surface, 0);
+    if (!eng_owner(surface)) { eng_submit(0, 0); eng_two_presented(surface); return; }
+    /* "two sizes": the frame may be the buffer's frame-size image */
+    eng_two_presenting(surface);
+    const u32 frame = eng_frame_handle(surface);
+    eng_submit(frame, 0);
     /* The frame grab shows what was presented: after FXAA when it is on. */
-    eng_dump_frame(rsx_aa_mode() == 1 && s_aa_obj && !s_headless ? s_aa_obj : surface);
+    eng_dump_frame(rsx_aa_mode() == 1 && s_aa_obj && !s_headless ? s_aa_obj : frame);
+    eng_two_presented(surface);
 }
 
 static int eng_init(void* user, u32 width, u32 height) { (void)user; (void)width; (void)height; return s_dev ? 0 : -1; }
@@ -2169,6 +2251,7 @@ static const rsx_draw_backend s_engine_backend = {
     .readback             = eng_readback,
     .hdr_plane_packed     = 1,
     .submit_fenced        = eng_submit_fenced,
+    .bind_vs_constants_prev = eng_bind_vs_constants_prev,   /* object motion (rsx_vulkan_upscale.inc) */
 };
 
 /* ---- device ---------------------------------------------------------------------------- */
@@ -2691,6 +2774,15 @@ static int eng_init_device(void)
     e2.features.independentBlend = f2.features.independentBlend;
     e2.features.samplerAnisotropy = f2.features.samplerAnisotropy;
     s_has_aniso = f2.features.samplerAnisotropy ? 1 : 0;
+#ifdef PS3RECOMP_VK_FSR3
+    /* FSR 3.1's shaders (rsx_vulkan_fsr3.cpp): stores to images whose format
+     * they do not declare; 16-bit floats and ints, and subgroup operations on
+     * them, where the device has them */
+    e2.features.shaderStorageImageWriteWithoutFormat = f2.features.shaderStorageImageWriteWithoutFormat;
+    e2.features.shaderInt16 = f2.features.shaderInt16;
+    e12.shaderFloat16 = f12.shaderFloat16;
+    e12.shaderSubgroupExtendedTypes = f12.shaderSubgroupExtendedTypes;
+#endif
     const float prio = 1.0f;
     VkDeviceQueueCreateInfo qi = { VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO };
     qi.queueFamilyIndex = s_qfam; qi.queueCount = 1; qi.pQueuePriorities = &prio;
@@ -2897,6 +2989,44 @@ static int eng_init_device(void)
         if (s_hdr_want && !s_present_hdr_ps) fprintf(stderr, "[rsx engine/vulkan] HDR: its present pass did not build; the picture stays SDR\n");
     }
 
+    /* "two sizes" and the temporal upscalers (rsx_vulkan_upscale.inc) */
+    eng_two_init();
+#ifdef PS3RECOMP_VK_FSR3
+    {   /* FSR 3.1's device: 16-bit shaders where enabled above, the pyramids
+         * with quad operations where compute has them -- never on a console:
+         * the PlayStation 5's RADV port reports subgroups it does not have
+         * (RSX_FSR3_WAVE=0|1 decides by hand; RSX_FSR3_FP16=0 keeps to the
+         * 32-bit shaders) */
+        VkPhysicalDeviceSubgroupProperties sp = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES };
+        VkPhysicalDeviceProperties2 p2 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2 };
+        p2.pNext = &sp;
+        const PFN_vkGetPhysicalDeviceProperties2 gp2 =
+            (PFN_vkGetPhysicalDeviceProperties2)vkGetInstanceProcAddr(s_inst, "vkGetPhysicalDeviceProperties2");
+        if (gp2) gp2(s_phys, &p2);
+        int wave = (sp.supportedOperations & VK_SUBGROUP_FEATURE_QUAD_BIT) && (sp.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT);
+#ifdef PS3RECOMP_VULKAN_ENGINE_CONSOLE
+        wave = 0;
+#endif
+        const char* we = getenv("RSX_FSR3_WAVE");
+        if (we && *we) wave = we[0] != '0';
+        rsx_vk_fsr3_device fd;
+        memset(&fd, 0, sizeof fd);
+        fd.instance = s_inst; fd.physical = s_phys; fd.device = s_dev;
+        fd.get_instance_proc = vkGetInstanceProcAddr; fd.get_device_proc = vkGetDeviceProcAddr;
+        fd.fp16 = e12.shaderFloat16 && e2.features.shaderInt16;
+        { const char* he = getenv("RSX_FSR3_FP16"); if (he && he[0] == '0') fd.fp16 = 0; }   /* (32-bit shaders: a test) */
+        fd.wave = wave;
+        fd.wave_fp16 = wave && fd.fp16 && e12.shaderSubgroupExtendedTypes;
+        fd.fence_done = eng_fsr3_fence_done;
+        fd.fence_wait = eng_fsr3_fence_wait;
+        rsx_vk_fsr3_set_device(&fd);
+        if (!e2.features.shaderStorageImageWriteWithoutFormat) {
+            eng_up_fsr3_failed = 1;
+            if (s_up_mode == RSX_UPSCALE_FSR3)
+                fprintf(stderr, "[rsx engine/vulkan] FSR 3.1 needs shaderStorageImageWriteWithoutFormat: the engine's own accumulation\n");
+        }
+    }
+#endif
     if (!s_headless && eng_swapchain_create() != 0) { fprintf(stderr, "[RSX vulkan] swap chain creation failed\n"); return -1; }
     return 0;
 }
@@ -2906,6 +3036,7 @@ static void eng_shutdown(void* user)
     (void)user;
     eng_encoder_stop();
     eng_copy_psos_stop();
+    eng_vel_stop();   /* (object motion's builds use the device) */
     s_fed_base = s_fed; s_cmd_open = 0;
     eng_late_copies(s_late_made);
     free(s_late_ring); s_late_ring = NULL; s_late_on = -1;
@@ -2920,11 +3051,13 @@ static void eng_shutdown(void* user)
             if (s_pipe[i].pso[k]) vkDestroyPipeline(s_dev, s_pipe[i].pso[k], NULL);
             if (s_pipe[i].pso1[k]) vkDestroyPipeline(s_dev, s_pipe[i].pso1[k], NULL);
             if (s_pipe[i].psoh[k]) vkDestroyPipeline(s_dev, s_pipe[i].psoh[k], NULL);
+            if (s_pipe[i].pso2[k]) vkDestroyPipeline(s_dev, s_pipe[i].pso2[k], NULL);
+            if (s_pipe[i].vel_pso[k]) vkDestroyPipeline(s_dev, s_pipe[i].vel_pso[k], NULL);
         }
         free(s_pipe[i].ps_plain);
     }
     s_pipe_count = 0;
-    for (u32 i = 0; i < s_mod_count; i++) vkDestroyShaderModule(s_dev, s_mod[i].mod, NULL);
+    for (u32 i = 0; i < s_mod_count; i++) { vkDestroyShaderModule(s_dev, s_mod[i].mod, NULL); free(s_mod[i].text); }
     s_mod_count = 0;
     for (u32 i = 0; i < s_samp_count; i++) vkDestroySampler(s_dev, s_samp[i].smp, NULL);
     s_samp_count = s_view_count = s_rec_count = 0;
@@ -2937,6 +3070,8 @@ static void eng_shutdown(void* user)
     s_chain_n = 0;
     for (int i = 0; i < ENG_MAX_SUBMITS; i++) { free(s_sub[i].q_vis); free(s_sub[i].reports); memset(&s_sub[i], 0, sizeof s_sub[i]); }
     s_vs_cb_seq = ~0u; s_vis_npending = 0; s_fallback_n = 0;
+    s_up_z_obj = s_mv_obj = s_hist_obj[0] = s_hist_obj[1] = s_up_in_obj = s_up_out_obj = s_om_obj = 0;   /* (destroyed above) */
+    s_vel_pend_n = 0;
     s_active = 0;
 }
 
@@ -3097,6 +3232,7 @@ static void eng_release_device(void)
         if (s_area_pso) vkDestroyPipeline(s_dev, s_area_pso, NULL);
         if (s_present_hdr_pso) vkDestroyPipeline(s_dev, s_present_hdr_pso, NULL);
         s_present_hdr_pso = VK_NULL_HANDLE; s_present_hdr_ps = VK_NULL_HANDLE;
+        eng_two_release_device();   /* the upscaler's passes, constants and FSR (rsx_vulkan_upscale.inc) */
         if (s_zero_buf) vkDestroyBuffer(s_dev, s_zero_buf, NULL);
         if (s_hdr_cb) vkDestroyBuffer(s_dev, s_hdr_cb, NULL);
         s_hdr_cb = VK_NULL_HANDLE;
@@ -3207,6 +3343,11 @@ int rsx_vulkan_engine_init(u32 width, u32 height, const char* title)
     fprintf(stderr, "[RSX vulkan] %s (%ux%u), register-file draw engine, vsync %d, internal resolution x%.2f (%ux%u)\n",
             s_headless ? "headless" : s_display == DISP_BORDERLESS ? "borderless" : "windowed",
             s_win_w, s_win_h, s_vsync, s_scale, sc_dim(s_width), sc_dim(s_height));
+    if (s_split)
+        fprintf(stderr, "[RSX vulkan] upscaling: %s, the scene at x%.3g, the frame at x%.3g%s\n",
+                s_up_mode == RSX_UPSCALE_FSR3 ? "FSR 3.1" : s_up_mode == RSX_UPSCALE_TAA ? "the engine's own accumulation"
+                : "a filtered enlargement", (double)s_scale, (double)s_out_scale,
+                g_rsx_motion_on ? ", each surface's own motion" : "");
     /* the listed pipelines, built while the game boots (rsx_vulkan_engine.c) */
     eng_warmup_start();
     eng_pc_saver_start();
@@ -3234,6 +3375,8 @@ int rsx_vulkan_engine_active(void) { return s_active; }
 static void eng_rescale(void)
 {
     vkDeviceWaitIdle(s_dev);
+    eng_two_drop();   /* "two sizes": the frame-size images, made again at the new size on use */
+    memset(s_samp_last, 0, sizeof s_samp_last);   /* (the mip bias may be another) */
     AcquireSRWLockExclusive(&s_pipe_lock);
     __atomic_add_fetch(&s_pipe_gen, 1u, __ATOMIC_RELEASE);   /* builds in progress are of the old resolution */
     u32 np = 0;
@@ -3248,7 +3391,10 @@ static void eng_rescale(void)
             p->pso[k] = VK_NULL_HANDLE; p->failed[k] = 0;
             if (p->psoh[k]) vkDestroyPipeline(s_dev, p->psoh[k], NULL);
             p->psoh[k] = VK_NULL_HANDLE; p->failedh[k] = 0;
+            if (p->pso2[k]) vkDestroyPipeline(s_dev, p->pso2[k], NULL);
+            p->pso2[k] = VK_NULL_HANDLE; p->failed2[k] = 0;
         }
+        p->fs2 = VK_NULL_HANDLE;   /* (a module of the table's) */
         np++;
     }
     ReleaseSRWLockExclusive(&s_pipe_lock);
@@ -3324,7 +3470,8 @@ static void eng_display_reload(void)
     const EngDisplayMode od = s_display;
     const u32 ow = s_win_w, oh = s_win_h;
     const int ov = s_vsync;
-    const float os = s_scale;
+    const float os = s_scale, oos = s_out_scale;
+    const int osplit = s_split, omode = s_up_mode;
     const int ohdr = s_hdr_want;
     eng_read_hdr();
     /* HDR switched, or the display's changed (eng_hdr_poll): a new swap
@@ -3349,7 +3496,9 @@ static void eng_display_reload(void)
 #ifdef PS3RECOMP_VULKAN_ENGINE_CONSOLE
     s_display = DISP_BORDERLESS; eng_screen_size(&s_win_w, &s_win_h);
 #endif
-    if (s_scale != os) eng_rescale();
+    if (s_props.limits.maxUniformBufferRange < ENG_VEL_RANGE) g_rsx_motion_on = 0;   /* (as at the start: eng_two_init) */
+    if (s_scale != os || s_out_scale != oos || s_split != osplit || s_up_mode != omode) eng_rescale();
+    if (s_split && s_up_mode >= RSX_UPSCALE_TAA) eng_up_passes_ready();
     if ((u32)eng_ms_want() != s_ms_n) eng_ms_apply(eng_ms_want());
     if (s_display == od && s_win_w == ow && s_win_h == oh && s_vsync == ov && !hdr_new) return;
     vkDeviceWaitIdle(s_dev);

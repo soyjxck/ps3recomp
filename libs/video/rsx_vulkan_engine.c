@@ -40,6 +40,9 @@
  * writes a descriptor set for each change, as the engine once did.
  * RSX_VK_ENCODER=0: no encoder thread, all of it encoded at the submit, as
  * with MSAA, HDR or the scene-feedback switches below that look ahead.
+ * RSX_UPSCALE=taa|fsr3 and RSX_UPSCALE_QUALITY: the scene drawn smaller than
+ * the frame and rebuilt at its size by the engine's own accumulation or by
+ * AMD's FSR 3.1, as on Direct3D 12 (rsx_vulkan_upscale.inc).
  *
  * The scene-feedback copies (a draw that samples the target it draws into
  * samples a snapshot of it; Drakengard 3's Chapter 5 bosses ask for 200 to
@@ -140,6 +143,9 @@
 #include "rsx_present_pace.h"
 #include "rsx_present_passes.h"
 #include "rsx_hdr_display.h"
+#ifdef PS3RECOMP_VK_FSR3
+#include "rsx_vulkan_fsr3.h"   /* RSX_UPSCALE=fsr3 (rsx_vulkan_upscale.inc) */
+#endif
 
 #define ENG_MAX_OBJECTS   4096
 #define ENG_MAX_PIPES     8192
@@ -224,6 +230,12 @@ static PFN_vkDestroyDebugUtilsMessengerEXT vkDestroyDebugUtilsMessengerEXT;
 /* ---- internal resolution (as rsx_d3d12_engine.c) ---------------------------- */
 
 static float s_scale = 1.0f;
+/* "two sizes" (rsx_vulkan_upscale.inc): with an upscaler on, RSX_SCALE is
+ * the frame's size (s_out_scale) and s_scale the scene's within it; s_split:
+ * any of this is in effect; s_up_mode: the upscaler, as this engine has it. */
+static float s_out_scale = 1.0f;
+static int s_split, s_up_mode;
+static int eng_object_motion_wanted(void);   /* rsx_vulkan_upscale.inc */
 extern volatile int g_rsx_display_reload;   /* rsx_draw_engine.c */
 /* Colour and depth targets made without a seed, zeroed before anything else
  * in the next list (eng_encode_records). A D3D12 committed resource arrives
@@ -256,6 +268,44 @@ static void eng_read_scale(void)
         if (f >= 0.5f && f <= 8.0f) s_scale = f;
         else fprintf(stderr, "[RSX vulkan] RSX_SCALE=%s ignored (0.5 to 8)\n", e);
     }
+    /* The frame's size, and the scene's within it (rsx_vulkan_upscale.inc):
+     * the temporal upscalers this engine has -- its own accumulation (taa)
+     * and FSR 3.1 where it is built in (fsr3; xess and dlss, the Direct3D 12
+     * engine's libraries, mean it too) -- or a scene fraction below 1 alone
+     * (RSX_UPSCALE_QUALITY), which the composite enlarges. HDR wins: its
+     * highlight plane is the composite's own size. */
+    s_out_scale = s_scale;
+    s_up_mode = rsx_upscale_mode();
+    { static int said_mode = -1;
+      const int asked = s_up_mode;
+      if (s_up_mode == RSX_UPSCALE_FSR1) s_up_mode = RSX_UPSCALE_OFF;
+      if (s_up_mode == RSX_UPSCALE_XESS || s_up_mode == RSX_UPSCALE_DLSS) s_up_mode = RSX_UPSCALE_FSR3;
+#ifndef PS3RECOMP_VK_FSR3
+      if (s_up_mode == RSX_UPSCALE_FSR3) s_up_mode = RSX_UPSCALE_TAA;
+#endif
+      if (asked != s_up_mode && said_mode != asked) {
+          said_mode = asked;
+          fprintf(stderr, "[RSX vulkan] RSX_UPSCALE: %s here\n",
+                  s_up_mode == RSX_UPSCALE_OFF ? "FSR 1.0 is the Direct3D 12 engine's; off"
+                  : s_up_mode == RSX_UPSCALE_FSR3 ? "XeSS and DLSS are the Direct3D 12 engine's; FSR 3.1"
+                  : "FSR 3.1 is not built in; the engine's own accumulation");
+      } }
+    const char* hdr = getenv("RSX_HDR");
+    const int hdr_on = hdr && *hdr && hdr[0] != '0';
+    const float frac = rsx_render_fraction();
+    s_split = 0;
+    if (frac < 0.999f || s_up_mode >= RSX_UPSCALE_TAA) {
+        if (hdr_on) {
+            static int said;
+            if (!said++) fprintf(stderr, "[RSX vulkan] upscaling stays off while HDR is on (RSX_HDR)\n");
+            s_up_mode = RSX_UPSCALE_OFF;
+        } else {
+            s_scale = s_out_scale * frac;
+            s_split = 1;
+        }
+    }
+    /* each surface's own motion (rsx_vulkan_upscale.inc, "object motion") */
+    g_rsx_motion_on = s_split && s_up_mode >= RSX_UPSCALE_TAA && eng_object_motion_wanted();
 }
 
 /* ---- types ------------------------------------------------------------------ */
@@ -303,6 +353,15 @@ typedef struct {
     u8 pend_clear_ds_flags;
     float pend_clear_d;
     u8 pend_clear_s;
+    /* "two sizes" (rsx_vulkan_upscale.inc), set as the records are made. A
+     * display buffer's frame-size image (`out`), and: disp, it has been
+     * presented; out_draw, this frame's draws go to `out`; out_cur, `out`
+     * holds the newest whole image; res_fresh, this image was drawn or
+     * cleared since the last present; res_full, by a draw with every channel
+     * enabled. A view's same view of its surface's `out` (view_out). is_out:
+     * the object is such a frame-size image. */
+    u32 out, view_out;
+    u8 disp, out_draw, out_cur, res_fresh, res_full, is_out;
 } EngObj;
 
 typedef struct {
@@ -327,15 +386,28 @@ typedef struct {
     VkPipeline psoh[3]; int failedh[3];
     u8 building[3], building1[3];          /* pso / pso1 being built by some thread (s_pipe_cond) */
     u16 copy_slot;                         /* its copy pipeline in s_cp, plus one (eng_copy_pso) */
+    /* "two sizes": the build for a draw into a display buffer's frame-size
+     * image, WPOS divided by the frame's scale (eng_pso_out). */
+    VkShaderModule fs2; VkPipeline pso2[3]; int failed2[3];
+    /* object motion (rsx_vulkan_upscale.inc): the vertex program's text (its
+     * module's, kept while object motion is on), and the build that draws
+     * the surface's own motion, per topology class (VEL_*). */
+    const char* vs_text;
+    VkPipeline vel_pso[3]; u8 vel_state[3];
 } EngPipeline;
 
-typedef struct { u64 hash; VkShaderModule mod; int building; } EngModule;
-typedef struct { u64 key; VkSampler smp; } EngSampler;
+/* text: a vertex program's HLSL, kept while object motion is on (eng_module) */
+typedef struct { u64 hash; VkShaderModule mod; int building; char* text; } EngModule;
+typedef struct { u64 key; float bias; VkSampler smp; } EngSampler;
 typedef struct { u32 surface, remap, format, view; } EngView;
 
 typedef enum {
     ENG_REC_DRAW, ENG_REC_CLEAR_COLOR, ENG_REC_CLEAR_DS, ENG_REC_DEPTH_RESOLVE,
-    ENG_REC_COLOR_COPY, ENG_REC_CLEAR_DS_RECT, ENG_REC_UPLOAD
+    ENG_REC_COLOR_COPY, ENG_REC_CLEAR_DS_RECT, ENG_REC_UPLOAD,
+    /* "two sizes" and the temporal upscalers (rsx_vulkan_upscale.inc) */
+    ENG_REC_RES_TO_OUT,         /* a display buffer (rt[0]) enlarged into its frame-size image (resolve_dst) */
+    ENG_REC_UPSCALE,            /* the same by the upscaler, from this frame's scene, depth and motion */
+    ENG_REC_VELOCITY            /* a draw again, into the surfaces' own motion (object motion) */
 } EngRecKind;
 
 typedef struct {
@@ -368,6 +440,10 @@ typedef struct {
     u32   up_off, up_layer, up_mip, up_w, up_h, up_row_texels, up_rows_texels;
     u32 bmask;         /* the units bound: bits 0..15 fragment, 16..19 vertex */
     u32 bind_seq;      /* another number whenever a unit's texture or sampler changed */
+    /* object motion: this frame's vertex constants and the last frame's,
+     * staged as one block (eng_bind_vs_constants_prev); vsp_bytes 0: none */
+    u32 vsp_off, vsp_bytes;
+    u8 view;           /* a draw of the title's view that writes depth (g_rsx_view_draw) */
 } EngRecord;
 
 typedef struct {
@@ -391,6 +467,14 @@ typedef struct {
     int waited;        /* a fence's: the walker waits for it */
     int live;
 } EngSubmit;
+
+/* rsx_vulkan_upscale.inc, as the records are made */
+static void eng_two_draw(void);
+static void eng_two_clear(void);
+static void eng_two_release(u32 handle);
+static void eng_vel_note(void);
+static void eng_vel_pass_check(const EngRecord* r, int is_draw);
+static float eng_mip_bias(void);
 
 /* ---- state ------------------------------------------------------------------ */
 
@@ -558,6 +642,7 @@ static EngVisReport s_vis_pending[ENG_MAX_REPORTS]; static u32 s_vis_npending;
 static u32 s_q_vis[ENG_QUERIES_PER_SLOT]; static u32 s_q_used;
 static u32 s_q_last[ENG_FRAMES];   /* the queries a slot's last submit used: reset before its next */
 #define ENG_Q_SCALED 0x80000000u
+#define ENG_Q_OUT    0x40000000u   /* a pass into a frame-size image ("two sizes"): counted at the frame's scale */
 #define ENG_Q_MS_SHIFT 28          /* log2 of an MSAA pass's samples: its count is of samples */
 #define ENG_Q_INDEX 0x0FFFFFFFu
 static u32 s_fallback_depth[8]; static u32 s_fallback_n;
@@ -566,6 +651,7 @@ static u32 s_retired[ENG_MAX_OBJECTS]; static u32 s_retired_count; static u64 s_
 static u64 eng_q_count(u32 qv, u64 c)
 {
     if ((qv & ENG_Q_SCALED) && s_scale != 1.0f) c = (u64)((double)c / ((double)s_scale * (double)s_scale) + 0.5);
+    if ((qv & ENG_Q_OUT) && s_out_scale != 1.0f) c = (u64)((double)c / ((double)s_out_scale * (double)s_out_scale) + 0.5);
     { const u32 ms = (qv >> ENG_Q_MS_SHIFT) & 3u; if (ms) c = (c + (1u << ms) / 2) >> ms; }
     return c;
 }
@@ -1205,6 +1291,7 @@ static void eng_obj_release(void* user, u32 handle)
             s_view[i] = s_view[--s_view_count];
             i--;
         }
+    eng_two_release(handle);   /* its frame-size image ("two sizes") */
     if (s_retired_count < ENG_MAX_OBJECTS) {
         s_retired[s_retired_count] = handle;
         s_retired_fence[s_retired_count] = eng_retire_fence();
@@ -1922,13 +2009,26 @@ static VkShaderModule eng_module(const char* hlsl, int stage, const char* what)
     if (e) e->building = 1;
     ReleaseSRWLockExclusive(&s_mod_lock);
     const VkShaderModule m = eng_module_build(hlsl, stage, what);
+    /* object motion's builds start from the vertex program's text (rsx_vulkan_upscale.inc) */
+    char* keep = m && e && stage == RSX_SPV_STAGE_VERTEX && g_rsx_motion_on && !e->text ? _strdup(hlsl) : NULL;
     if (e) {
         AcquireSRWLockExclusive(&s_mod_lock);
         e->mod = m; e->building = 0;
+        if (keep && !e->text) { e->text = keep; keep = NULL; }
         WakeAllConditionVariable(&s_mod_cond);
         ReleaseSRWLockExclusive(&s_mod_lock);
     }
+    free(keep);
     return m;
+}
+/* The text a vertex module was made from, when kept (object motion). */
+static const char* eng_module_text(VkShaderModule mod)
+{
+    const char* t = NULL;
+    AcquireSRWLockExclusive(&s_mod_lock);
+    for (u32 i = 0; i < s_mod_count && !t; i++) if (s_mod[i].mod == mod) t = s_mod[i].text;
+    ReleaseSRWLockExclusive(&s_mod_lock);
+    return t;
 }
 
 /* Which fragment units a program declares as TextureCube ("TextureCube
@@ -2066,14 +2166,16 @@ static VkPipeline eng_build_pso(const EngPipeline* p, int cls, VkShaderModule fs
     return pso;
 }
 
-/* A fragment program at the current internal resolution. */
-static VkShaderModule eng_fp_module(const char* ps_hlsl)
+/* A fragment program at an internal resolution: `scale`, s_scale for the
+ * scene's targets (eng_fp_module), s_out_scale for a display buffer's
+ * frame-size image (eng_pso_out). */
+static VkShaderModule eng_fp_module_at(const char* ps_hlsl, float scale)
 {
     /* WPOS (input.position) arrives in host pixels at a raised internal
      * resolution: divide it back, as the D3D12 backend does, and keep the
      * plain text for passes into a target kept at the guest size. */
     VkShaderModule fs = VK_NULL_HANDLE;
-    const char* wp = (s_scale != 1.0f) ? strstr(ps_hlsl, "input.position") : NULL;
+    const char* wp = (scale != 1.0f) ? strstr(ps_hlsl, "input.position") : NULL;
     if (wp) {
         const char* needle = "input.position";
         const char* repl = "(input.position*RSX_WPOS)";
@@ -2082,7 +2184,7 @@ static VkShaderModule eng_fp_module(const char* ps_hlsl)
         for (const char* q = wp; (q = strstr(q, needle)) != NULL; q += nl) n++;
         char head[96];
         snprintf(head, sizeof head, "static const float4 RSX_WPOS = float4(%.8f, %.8f, 1.0, 1.0);\n",
-                 1.0 / (double)s_scale, 1.0 / (double)s_scale);
+                 1.0 / (double)scale, 1.0 / (double)scale);
         char* text = (char*)malloc(src_len + n * (rl - nl) + strlen(head) + 1);
         if (text) {
             char* d = text + sprintf(text, "%s", head);
@@ -2100,6 +2202,7 @@ static VkShaderModule eng_fp_module(const char* ps_hlsl)
     if (!fs) fs = eng_module(ps_hlsl, RSX_SPV_STAGE_FRAGMENT, "fp");
     return fs;
 }
+static VkShaderModule eng_fp_module(const char* ps_hlsl) { return eng_fp_module_at(ps_hlsl, s_scale); }
 
 /* The programs the snapshot switches know are recognised by the text the
  * translator made of them when they were looked at (its length and FNV-1a).
@@ -2215,6 +2318,7 @@ static u32 eng_pipeline_entry(const char* vs_hlsl, const char* ps_hlsl, const rs
     p->rt_count = rt_count;
     p->cube_mask = eng_cube_mask(ps_hlsl);
     p->hdr_plane = strstr(ps_hlsl, "rsx_hdr_plane") != NULL;
+    p->vs_text = g_rsx_motion_on ? eng_module_text(vs) : NULL;   /* (object motion's builds: rsx_vulkan_upscale.inc) */
     size_t vs_len = 0;
     const u64 vs_hash = eng_snap_vs_hash(vs_hlsl, &vs_len);
     p->snapshot_linear_position = vertex_stride == 64 && layout->mask == 293 &&
@@ -2669,13 +2773,17 @@ static int eng_aniso_tex(u32 handle)
 }
 static int eng_sampler_slot(const rsx_be_sampler_desc* d, int aniso_ok)
 {
+    /* under a temporal upscaler the title's mipmapped textures are sharpened
+     * by a negative LOD bias (rsx_vulkan_upscale.inc, eng_mip_bias) */
+    float bias = aniso_ok && d->mip_present ? eng_mip_bias() : 0.0f;
+    if (bias < -s_props.limits.maxSamplerLodBias) bias = -s_props.limits.maxSamplerLodBias;
     aniso_ok = aniso_ok && eng_aniso() > 1 && d->min_linear && d->mag_linear && d->mip_present;
     const u64 key = ((u64)(aniso_ok ? eng_aniso() : 0) << 56) | (u64)d->min_linear | ((u64)d->mag_linear << 1)
                   | ((u64)d->mip_linear << 2) | ((u64)d->mip_present << 3)
                   | ((u64)d->wrap_s << 4) | ((u64)d->wrap_t << 8) | ((u64)d->wrap_r << 12)
                   | ((u64)(u32)(d->min_lod * 256.0f) << 16)
                   | ((u64)(u32)(d->max_lod * 256.0f) << 32);
-    for (u32 i = 0; i < s_samp_count; i++) if (s_samp[i].key == key) return (int)i;
+    for (u32 i = 0; i < s_samp_count; i++) if (s_samp[i].key == key && s_samp[i].bias == bias) return (int)i;
     if (s_samp_count >= ENG_MAX_SAMPLERS) return -1;
     VkSamplerCreateInfo si = { VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO };
     si.minFilter = d->min_linear ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
@@ -2684,6 +2792,7 @@ static int eng_sampler_slot(const rsx_be_sampler_desc* d, int aniso_ok)
     si.addressModeU = gcm_wrap(d->wrap_s); si.addressModeV = gcm_wrap(d->wrap_t); si.addressModeW = gcm_wrap(d->wrap_r);
     si.minLod = d->min_lod;
     si.maxLod = d->mip_present ? d->max_lod : 0.0f;
+    si.mipLodBias = bias;
     if (si.maxLod < si.minLod) si.maxLod = si.minLod;
     si.maxAnisotropy = 1.0f;
     if (s_has_aniso && aniso_ok) {
@@ -2694,7 +2803,7 @@ static int eng_sampler_slot(const rsx_be_sampler_desc* d, int aniso_ok)
     si.borderColor = VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK;
     VkSampler s = VK_NULL_HANDLE;
     if (vkCreateSampler(s_dev, &si, NULL, &s) != VK_SUCCESS) return -1;
-    s_samp[s_samp_count].key = key; s_samp[s_samp_count].smp = s;
+    s_samp[s_samp_count].key = key; s_samp[s_samp_count].bias = bias; s_samp[s_samp_count].smp = s;
     return (int)s_samp_count++;
 }
 
@@ -2862,9 +2971,13 @@ static u32 eng_fallback_depth(u32 w, u32 h)
     return d;
 }
 
+static u32 eng_read_handle(u32 h);   /* rsx_vulkan_upscale.inc */
 static u32 eng_color_snapshot(void* user, u32 surface)
 {
     (void)user;
+    /* "two sizes": a display buffer whose frame is in its frame-size image
+     * is copied from that image (rsx_vulkan_upscale.inc) */
+    if (s_split) surface = eng_read_handle(surface);
     EngObj* t = eng_obj(surface);
     if (!obj_made(t) || s_rec_count >= ENG_MAX_RECORDS) return 0;
     static struct { u32 surface, snap; } pool[32]; static u32 npool;
@@ -2980,9 +3093,11 @@ static void eng_bind_pipeline(void* user, u32 pipeline) { (void)user; s_pending.
  * block holds (0: all of them), which another program may reuse only when it
  * reads the same set or the block holds all. The Metal backend's the same. */
 static u64 s_vs_cb_sig;
+static const void* s_vs_data; static u32 s_vs_data_bytes;   /* what the last bind_vs_constants was given (object motion) */
 static void eng_bind_vs_constants(void* user, const void* data, u32 bytes)
 {
     (void)user;
+    s_vs_data = data; s_vs_data_bytes = bytes;
     if (bytes > ENG_UBO_RANGE) bytes = ENG_UBO_RANGE;
     const u32 body = RSX_DSP_NUM_CONSTANTS * 16u;
     const rsx_vs_rows* rows = &g_rsx_vs_rows;
@@ -3024,13 +3139,16 @@ static void eng_bind_ps_constants(void* user, const void* data, u32 bytes)
 }
 /* The sampler of a unit, from what the unit had last: most draws bind the
  * samplers of the one before. */
-static struct { rsx_be_sampler_desc d; int aniso, slot; } s_samp_last[RSX_BE_MAX_TEXTURES + RSX_BE_MAX_VERTEX_TEXTURES];
+static struct { rsx_be_sampler_desc d; int aniso, slot; float bias; } s_samp_last[RSX_BE_MAX_TEXTURES + RSX_BE_MAX_VERTEX_TEXTURES];
 static int eng_sampler_of(u32 unit, const rsx_be_sampler_desc* d, int aniso_ok)
 {
     const int aniso = aniso_ok ? eng_aniso() : -1;   /* (never 0, which is nothing had yet) */
-    if (s_samp_last[unit].aniso == aniso && !memcmp(&s_samp_last[unit].d, d, sizeof *d)) return s_samp_last[unit].slot;
+    const float bias = aniso_ok ? eng_mip_bias() : 0.0f;
+    if (s_samp_last[unit].aniso == aniso && s_samp_last[unit].bias == bias && !memcmp(&s_samp_last[unit].d, d, sizeof *d))
+        return s_samp_last[unit].slot;
     const int slot = eng_sampler_slot(d, aniso_ok);
     s_samp_last[unit].d = *d; s_samp_last[unit].aniso = slot >= 0 ? aniso : 0; s_samp_last[unit].slot = slot;
+    s_samp_last[unit].bias = bias;
     return slot;
 }
 /* Units first..first+n-1 from mask: what is not in it is bound to nothing. */
@@ -3077,10 +3195,14 @@ static void eng_draw(void* user, rsx_topology topology, const void* vertices, u3
     if (indices && index_count && !eng_stage_copy(indices, index_count * (u32)sizeof(u32), &ib_off)) return;
     EngRecord* r = &s_rec[s_rec_count++];
     *r = s_pending;
+    s_pending.vsp_bytes = 0;   /* (this draw's alone) */
     r->kind = ENG_REC_DRAW; r->topology = topology; r->vbuf = 0;
     r->vb_off = vb_off; r->stride = stride; r->vertex_count = vertex_count;
     r->ib_off = ib_off; r->index_count = indices ? index_count : 0;
     r->vis = s_vis_cur;
+    r->view = (u8)g_rsx_view_draw;
+    eng_vel_note();   /* (object motion; rsx_vulkan_upscale.inc) */
+    eng_two_draw();   /* ("two sizes") */
     eng_encoder_feed();
 }
 static void eng_draw_buffer(void* user, rsx_topology topology, u32 buffer, u32 vb_off,
@@ -3091,10 +3213,14 @@ static void eng_draw_buffer(void* user, rsx_topology topology, u32 buffer, u32 v
     if (s_rec_count >= ENG_MAX_RECORDS) { s_dropped++; return; }
     EngRecord* r = &s_rec[s_rec_count++];
     *r = s_pending;
+    s_pending.vsp_bytes = 0;   /* (this draw's alone) */
     r->kind = ENG_REC_DRAW; r->topology = topology; r->vbuf = buffer;
     r->vb_off = vb_off; r->stride = stride; r->vertex_count = vertex_count;
     r->ib_off = ib_off; r->index_count = index_count;
     r->vis = s_vis_cur;
+    r->view = (u8)g_rsx_view_draw;
+    eng_vel_note();   /* (object motion; rsx_vulkan_upscale.inc) */
+    eng_two_draw();   /* ("two sizes") */
     eng_encoder_feed();
 }
 static void eng_clear_color(void* user, u32 surface, const float rgba[4])
@@ -3105,6 +3231,8 @@ static void eng_clear_color(void* user, u32 surface, const float rgba[4])
     memset(r, 0, sizeof *r);
     r->kind = ENG_REC_CLEAR_COLOR; r->rt[0] = surface; r->nrt = 1;
     memcpy(r->clear_rgba, rgba, sizeof r->clear_rgba);
+    eng_vel_pass_check(r, 0);
+    eng_two_clear();
 }
 static void eng_clear_depth_stencil(void* user, u32 depth, u32 flags, float depth_value, u8 stencil)
 {
@@ -3114,6 +3242,8 @@ static void eng_clear_depth_stencil(void* user, u32 depth, u32 flags, float dept
     memset(r, 0, sizeof *r);
     r->kind = ENG_REC_CLEAR_DS; r->depth = depth; r->clear_flags = flags;
     r->clear_depth = depth_value; r->clear_stencil = stencil;
+    eng_vel_pass_check(r, 0);
+    eng_two_clear();
 }
 static void eng_clear_depth_stencil_rect(void* user, u32 depth, u32 flags, float depth_value, u8 stencil,
                                          u32 x, u32 y, u32 w, u32 h)
@@ -3127,6 +3257,8 @@ static void eng_clear_depth_stencil_rect(void* user, u32 depth, u32 flags, float
     r->kind = ENG_REC_CLEAR_DS_RECT; r->depth = depth; r->clear_flags = flags;
     r->clear_depth = depth_value; r->clear_stencil = stencil;
     r->clear_rect[0] = x; r->clear_rect[1] = y; r->clear_rect[2] = w; r->clear_rect[3] = h;
+    eng_vel_pass_check(r, 0);
+    eng_two_clear();
 }
 
 #include "rsx_vulkan_encode.inc"

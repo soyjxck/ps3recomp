@@ -56,7 +56,7 @@ static EngInterval snap_mul(EngInterval a, EngInterval b)
 }
 static int eng_snap_draw_bounds_mode(const EngRecord* r, const EngObj* o, VkRect2D* rect, int box)
 {
-    VkViewport vp; eng_vp_sc(r, eng_obj_scaled(r->rt[0]), o->w,o->h,&vp,rect);
+    VkViewport vp; eng_vp_sc(r, eng_obj_scale_kind(r->rt[0]), o->w,o->h,&vp,rect);
     /* A record with no viewport is drawn with a fallback of the target's
      * size cut to its depth target's (eng_encode_draw), not the one above:
      * its scissor stands, its vertices are not mapped. */
