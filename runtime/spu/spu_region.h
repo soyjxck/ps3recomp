@@ -28,6 +28,11 @@
  * the lifted code runs as before. Compile it with -frounding-math, so that no
  * operation is moved across a change of MXCSR or folded with the wrong
  * rounding.
+ *
+ * On AArch64 (clang, SPU_REGIONS_NEON from the build, with the same flags) the
+ * SSE operations below are spu_region_neon.h's, in NEON, and MXCSR is FPCR:
+ * RMode toward zero with FZ is the SPU's arithmetic as RC 3 with FTZ and DAZ
+ * is.
  */
 #ifndef SPU_REGION_H
 #define SPU_REGION_H
@@ -39,7 +44,15 @@
 #define SPU_REGIONS_OK 1
 #include <immintrin.h>
 #include <cpuid.h>
+#define SPR_VREG "+x"
+#elif defined(__aarch64__) && defined(__clang__) && defined(SPU_REGIONS_NEON) && !defined(SPU_SCALAR_HELPERS) && \
+      !defined(PS3RECOMP_NO_SPU_REGIONS)
+#define SPU_REGIONS_OK 1
+#include "spu_region_neon.h"
+#define SPR_VREG "+w"
+#endif
 
+#if SPU_REGIONS_OK
 typedef __m128i V;
 #define SPR_I  static inline __attribute__((always_inline))
 #define SPR_COLD static __attribute__((noinline, cold, unused))
@@ -135,7 +148,7 @@ SPR_I V spr_canon(V r) { return _mm_andnot_si128(_mm_cmpeq_epi32(_mm_add_epi32(r
  * compares leave alone. What it knows of a value comes from constants, from integer operations, from stores it
  * forwards to loads, through branches. So everything a floating point operation reads (spu_regions.py, fvec) and
  * everything it makes (here) goes through this, which is no instruction. */
-SPR_I V spr_k(V c) { __asm__("" : "+x"(c)); return c; }
+SPR_I V spr_k(V c) { __asm__("" : SPR_VREG(c)); return c; }
 SPR_I V spr_fa(V a, V b) { return spr_k(spr_i(_mm_add_ps(spr_f(a), spr_f(b)))); }
 SPR_I V spr_fs(V a, V b) { return spr_k(spr_i(_mm_sub_ps(spr_f(a), spr_f(b)))); }
 SPR_I V spr_fm(V a, V b) { return spr_k(spr_i(_mm_mul_ps(spr_f(a), spr_f(b)))); }
@@ -334,7 +347,7 @@ extern uint64_t spr_slow_n;
 
 #define SPR_TRAMP 0xFFFFFFFFu           /* a region function's result: a transfer is pending */
 
-#endif /* AVX2, FMA */
+#endif /* AVX2 and FMA, or AArch64 */
 
 /* PS3_SPU_REGIONS=0 turns every region off (the lifted code runs). One definition for the program, as spu_context.h's
  * gates are. */
@@ -342,7 +355,7 @@ SPU_GATE int g_spu_regions = -1;        /* -1 unread */
 static inline void spu_regions_init(void) {
     const char* e = getenv("PS3_SPU_REGIONS");
     int on = !(e && e[0] == '0' && !e[1]);
-#if SPU_REGIONS_OK
+#if SPU_REGIONS_OK && defined(__x86_64__)
     /* a build for newer processors on an older one: AVX2, FMA, and a system that saves the wide registers */
     unsigned a = 0, b = 0, c = 0, d = 0, b7 = 0, lo = 0, hi = 0;
     if (__get_cpuid(1, &a, &b, &c, &d) && (c >> 12 & 1) && (c >> 27 & 1) && __get_cpuid_count(7, 0, &a, &b7, &d, &d) && (b7 >> 5 & 1))

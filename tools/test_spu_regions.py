@@ -11,9 +11,11 @@ and the whole local store and the channel writes must come out the same.
 Every third program follows the SPU calling rules (arguments in 3 to 6, a result in 3, 80 to 85 preserved, nothing else
 kept over a call) and is compiled with --abi.
 
-    python tools/test_spu_regions.py [programs] [first seed]        (needs clang and an x86-64 host with AVX2 and FMA)
+    python tools/test_spu_regions.py [programs] [first seed]        (needs clang and an x86-64 host with AVX2 and FMA, or an
+                                                                     AArch64 one: spu_region_neon.h)
 """
 import os
+import platform
 import random
 import shutil
 import struct
@@ -448,7 +450,10 @@ def main():
     first = int(sys.argv[2]) if len(sys.argv) > 2 else 1
     check_encoder()
     inc = ["-I" + os.path.join(ROOT, "runtime", "spu"), "-I" + os.path.join(ROOT, "include")]
-    base = [clang, "-c", "-fno-strict-aliasing", "-w", "-D_CRT_SECURE_NO_WARNINGS", "-mavx2", "-mfma", "-DSPU_REGION_COVER", "-DPRE(x)=t_##x"] + inc
+    isa = ["-DSPU_REGIONS_NEON"] if platform.machine().lower() in ("arm64", "aarch64") else ["-mavx2", "-mfma"]
+    # the harness keeps the pending transfer in the thread's variable (spu_context.h), as Linux does
+    base = [clang, "-c", "-fno-strict-aliasing", "-w", "-D_CRT_SECURE_NO_WARNINGS", "-DPS3RECOMP_SPU_TLS_TRAMPOLINE=1"] + isa + \
+        ["-DSPU_REGION_COVER", "-DPRE(x)=t_##x"] + inc
     fails = 0
     tmp = tempfile.mkdtemp(prefix="spu_regions_")
     keep = False
