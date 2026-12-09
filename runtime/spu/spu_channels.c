@@ -691,7 +691,14 @@ static void spu_llar_poll_wait(spu_context* ctx, uint32_t ea)
 #ifdef _WIN32
     Sleep(ctx->llar_idle > 1024 ? 1 : 0);
 #else
+#ifdef __linux__
+    /* Past 4096 looks (about 0.6 s with nothing written) 1 ms, as Windows'
+     * Sleep(1): the Edge zlib task's idle poll was 4,900 wake-ups a second. */
+    { struct timespec d = { 0, ctx->llar_idle > 4096 ? 1000000 : ctx->llar_idle > 1024 ? 200000 : 50000 };
+      nanosleep(&d, NULL); }
+#else
     { struct timespec d = { 0, ctx->llar_idle > 1024 ? 200000 : 50000 }; nanosleep(&d, NULL); }
+#endif
 #endif
 }
 
