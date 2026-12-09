@@ -93,6 +93,11 @@ int ps3_console_vk_create_surface(void* instance_handle, uint64_t* surface_out)
     NWindow* window = nwindowGetDefault();
     uint32_t w, h;
     ps3_console_display_size(&w, &h);
+    /* A window an earlier swap chain let go of (ps3_switch_window_release) has
+     * its format at 0, where libnx's own start leaves ~0 (take the first
+     * buffer's): _nwindowDisconnect zeroes it, and nwindowConfigureBuffer
+     * then gives every buffer of the next swap chain format 0. */
+    if (!window->slots_configured && window->format == 0) window->format = ~0u;
     const Result rc = nwindowSetDimensions(window, w, h);
     if (R_FAILED(rc)) fprintf(stderr, "[display] the window did not take %ux%u (0x%x)\n", (unsigned)w, (unsigned)h, (unsigned)rc);
 
@@ -106,6 +111,28 @@ int ps3_console_vk_create_surface(void* instance_handle, uint64_t* surface_out)
     fprintf(stderr, "[display] %ux%u over the default window\n", (unsigned)w, (unsigned)h);
     *surface_out = (uint64_t)surface;
     return 0;
+}
+
+/* Before a swap chain on the default window is destroyed (the launcher's,
+ * when the game's renderer is to have the display): the window lets go of its
+ * buffers first. The driver's vkDestroySwapchainKHR (NVK for the Switch, Mesa
+ * 25.0.7 as built by nvk-switch) frees the images and only then releases the
+ * window, while the system's compositor may still be showing the last of
+ * them; on a Switch OLED the title then ended a second or two later with no
+ * crash report. Later Mesa ports release first ("the compositor may still
+ * reference the last presented image", mesa-switch's wsi_common_switch.c).
+ * Kept, the swap chain held the window, and the game's could not have it
+ * (nwindowSetDimensions: 0xf59, LibnxError_AlreadyInitialized). The caller
+ * has waited for the GPU and presents nothing more on that swap chain. */
+void ps3_switch_window_release(void)
+{
+    NWindow* window = nwindowGetDefault();
+    if (!nwindowIsValid(window) || !window->slots_configured) return;
+    const Result rc = nwindowReleaseBuffers(window);
+    /* a few frames for the compositor to take the layer's last buffer off the screen */
+    svcSleepThread(50000000);
+    fprintf(stderr, "[display] the window let go of its buffers%s (0x%x)\n", R_SUCCEEDED(rc) ? "" : ": FAILED",
+            (unsigned)rc);
 }
 
 #else

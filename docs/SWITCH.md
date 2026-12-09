@@ -54,9 +54,29 @@ shared layer); `runtime/platform/switch/` is the Switch behind it.
   threads and at most 96 threads. `switch_thread.c` wraps `pthread_create`
   and its relatives at link time: a desktop-sized stack request is cut down
   (`PS3_SWITCH_STACK_KB`, default 512; `PS3_SWITCH_STACK_MAX_KB`, default
-  8192) and a detached thread is joined once it has ended.
+  8192) and a detached thread is joined once it has ended. Each thread may
+  use every core of the process. Every 10 s the log names the busiest
+  threads (`PS3_SWITCH_CPU_REPORT=<s>`, 0 for none). The tasks of the SPU
+  images in `SPU_QOS_INTERACTIVE` run at priority 0x24, as the sound's
+  threads do.
+- **Profiling.** `PS3_SWITCH_PROFILE=<file>` samples the program 250 times a
+  second. Each thread that ran since the last look is paused
+  (`svcSetThreadActivity`), its pc and lr are read (`svcGetThreadContext3`),
+  and it is let go. `tools/switch_profile.py <file> <the build's ELF or nm
+  listing>` names the hottest functions per thread.
 - **Display.** `VK_NN_vi_surface` on the default window, 1280x720 unless
-  `PS3_CONSOLE_MODE=<w>x<h>` says otherwise.
+  `PS3_CONSOLE_MODE=<w>x<h>` says otherwise. NVK for the Switch (Mesa 25.0.7
+  as nvk-switch builds it) frees a swap chain's images in
+  `vkDestroySwapchainKHR` before the window lets go of them, while the
+  system's compositor may still show the last one: on a Switch OLED the
+  title ended a second or two later with no report. A title calls
+  `ps3_switch_window_release()` (`switch_display.c`) before destroying a
+  swap chain it hands the display on from, as a launcher does. Kept instead,
+  the swap chain holds the window: the next one's `nwindowSetDimensions`
+  fails (0xf59, `LibnxError_AlreadyInitialized`), Mesa falls back to copying
+  through the CPU, and that path crashed. A released window's format is
+  reset to 0 by libnx, not to the ~0 it starts with, so the next surface sets
+  it back.
 - **Pad and sound.** libnx's `pad` (B is Cross, A Circle, Y Square, X
   Triangle) and `audout` (`switch_io.c`). For a run with no hand on the pad
   (an emulator without a controller), `PS3_CONSOLE_PAD_FILE=<path>` presses
