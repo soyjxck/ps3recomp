@@ -83,10 +83,13 @@ shared layer); `runtime/platform/switch/` is the Switch behind it.
   call it makes, so on a console it keeps that in the guest context instead
   (`PS3RECOMP_CTX_TRAMPOLINE`, set for every console).
 - **SPU code.** The physics tasks' whole-function forms (`spu_regions.py`)
-  are x86-64 code with AVX2 and FMA, and compile to empty hooks here: the
-  lifted code runs them. Exact single precision on the A57 would need the
-  same work done for NEON under the FPCR's round-toward-zero and flush-to-zero
-  modes, and checked against the SPU, which has not been done. A title
+  build in NEON here (`spu_region_neon.h`, GCC 12 or later) when the title's
+  build gives their files `SPU_REGIONS_NEON` with `-frounding-math` and
+  `-ffp-contract=off`; without it they compile to empty hooks and the lifted
+  code runs them. FPCR's round-toward-zero and flush-to-zero stand in for
+  MXCSR's. `tools/test_spu_regions.py`'s programs, built by devkitA64 with
+  the console's flags and run under qemu-aarch64 -cpu cortex-a57, end as the
+  lifted code does; `PS3_SPU_REGIONS=0` runs the lifted code in a run. A title
   should compile its lifted SPU sources with `-ffp-contract=off`: otherwise
   GCC may fuse a multiply and an add into one step that rounds once, where
   the SPU rounds twice.

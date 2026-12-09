@@ -29,10 +29,10 @@
  * operation is moved across a change of MXCSR or folded with the wrong
  * rounding.
  *
- * On AArch64 (clang, SPU_REGIONS_NEON from the build, with the same flags) the
- * SSE operations below are spu_region_neon.h's, in NEON, and MXCSR is FPCR:
- * RMode toward zero with FZ is the SPU's arithmetic as RC 3 with FTZ and DAZ
- * is.
+ * On AArch64 (clang, or GCC 12 or later for its __builtin_shufflevector;
+ * SPU_REGIONS_NEON from the build, with the same flags) the SSE operations
+ * below are spu_region_neon.h's, in NEON, and MXCSR is FPCR: RMode toward zero
+ * with FZ is the SPU's arithmetic as RC 3 with FTZ and DAZ is.
  */
 #ifndef SPU_REGION_H
 #define SPU_REGION_H
@@ -45,8 +45,8 @@
 #include <immintrin.h>
 #include <cpuid.h>
 #define SPR_VREG "+x"
-#elif defined(__aarch64__) && defined(__clang__) && defined(SPU_REGIONS_NEON) && !defined(SPU_SCALAR_HELPERS) && \
-      !defined(PS3RECOMP_NO_SPU_REGIONS)
+#elif defined(__aarch64__) && (defined(__clang__) || __GNUC__ >= 12) && defined(SPU_REGIONS_NEON) && \
+      !defined(SPU_SCALAR_HELPERS) && !defined(PS3RECOMP_NO_SPU_REGIONS)
 #define SPU_REGIONS_OK 1
 #include "spu_region_neon.h"
 #define SPR_VREG "+w"

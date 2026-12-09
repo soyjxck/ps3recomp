@@ -19,7 +19,10 @@
  * Built only where CMake asks for it (SPU_REGIONS_NEON), with the same
  * -frounding-math and -ffp-contract=off as the x86 files: clang's NEON
  * arithmetic is its vector operators and fma, which that keeps on the right
- * side of each change of FPCR.
+ * side of each change of FPCR. GCC 12 and later build it too (the Switch's
+ * devkitA64): tools/test_spu_regions.py's programs, built by GCC 16 with the
+ * Switch's flags and run under qemu-aarch64 -cpu cortex-a57, end as the lifted
+ * code does.
  */
 #ifndef SPU_REGION_NEON_H
 #define SPU_REGION_NEON_H
