@@ -125,7 +125,7 @@ int main(int argc, char** argv)
 
 def extract():
     s = open(SRC, encoding='utf-8').read()
-    a = s.index('#if defined(_WIN32) || defined(__linux__)\n/* LWM_KERNEL=1')
+    a = s.index('#if defined(__linux__) || defined(__APPLE__)\n#define LWM_WORD')
     b = s.index('static void lwm_release(struct LwmSlot* sl)\n{')
     b = s.index('\n}\n', b) + 3
     return s[a:b]

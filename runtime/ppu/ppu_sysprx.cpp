@@ -261,14 +261,31 @@ static struct LwmSlot* lwm_slot(uint32_t addr)
  * rule), so no sleeper is left behind when a queued thread takes a free lock
  * as 1; with threads on the word the word stays 2 while anyone queues.
  *
+ * macOS does the same as Linux, sleeping with __ulock_wait (the call libc++'s
+ * atomic wait makes; os_sync_wait_on_address is 14.4 and up). On the queue
+ * alone, Drakengard 3's main thread spent ~17% of its time in lwm_acquire under
+ * the heap's malloc/realloc in a Branch C fight, and 4% more broadcasting.
+ *
  * Any thread may release, and releasing a free lock does nothing. */
 #ifdef _WIN32
 #pragma comment(lib, "synchronization.lib")
 #endif
-#if defined(_WIN32) || defined(__linux__)
+#if defined(__linux__) || defined(__APPLE__)
+#define LWM_WORD 1        /* on the word first, the queue after LWM_FAIR_US */
+#else
+#define LWM_WORD 0
+#endif
+#if defined(_WIN32) || LWM_WORD
 /* LWM_KERNEL=1: the queue alone. */
+static volatile int g_lwm_kernel = -1;
 static int lwm_kernel(void)
-{ static int k = -1; if (k < 0) k = getenv("LWM_KERNEL") ? 1 : 0; return k; }
+{ int k = g_lwm_kernel; if (k < 0) g_lwm_kernel = k = getenv("LWM_KERNEL") ? 1 : 0; return k; }
+#endif
+#if LWM_WORD
+/* An A/B inside one run (the title's DOD3_AB=lwmword). Safe to switch under load here: a thread on the word
+ * sleeps LWM_FAIR_US at most and then queues, and a release hands the lock to a queued thread either way.
+ * (Not on Windows, whose word sleeps are untimed.) */
+extern "C" void ppu_lwm_set_kernel(int on) { g_lwm_kernel = on ? 1 : 0; }
 #endif
 #ifdef __linux__
 #include <linux/futex.h>
@@ -286,6 +303,22 @@ static inline void lwm_futex_wait(struct LwmSlot* sl, long long us)
 static inline void lwm_futex_wake(struct LwmSlot* sl)
 {
     syscall(SYS_futex, (int*)&sl->state, FUTEX_WAKE_PRIVATE, 1, nullptr, nullptr, 0);
+}
+#elif defined(__APPLE__)
+enum { LWM_FAIR_US = 1000 };
+/* libsystem_kernel's, stable since macOS 10.12; the wait compares 32 bits: the word's low half. */
+extern "C" int __ulock_wait(uint32_t operation, void* addr, uint64_t value, uint32_t timeout_us);
+extern "C" int __ulock_wake(uint32_t operation, void* addr, uint64_t wake_value);
+enum : uint32_t { LWM_UL_COMPARE_AND_WAIT = 1, LWM_ULF_NO_ERRNO = 0x01000000 };
+static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__, "the wait is on the low half of the state word");
+static inline void lwm_futex_wait(struct LwmSlot* sl, long long us)
+{
+    if (us < 1) us = 1;                         /* 0 would be no timeout */
+    __ulock_wait(LWM_UL_COMPARE_AND_WAIT | LWM_ULF_NO_ERRNO, (void*)&sl->state, 2, (uint32_t)us);
+}
+static inline void lwm_futex_wake(struct LwmSlot* sl)
+{
+    __ulock_wake(LWM_UL_COMPARE_AND_WAIT | LWM_ULF_NO_ERRNO, (void*)&sl->state, 0);
 }
 #endif
 static inline void lwm_qlock(struct LwmSlot* sl)
@@ -309,7 +342,7 @@ static int lwm_try(struct LwmSlot* sl)
 static int lwm_acquire(struct LwmSlot* sl, uint64_t timeout_us)
 {
     if (lwm_try(sl)) return 1;
-#ifdef __linux__
+#if LWM_WORD
     const bool word = !lwm_kernel();
     long long deadline = 0;
     if (word) {
@@ -355,7 +388,7 @@ static int lwm_acquire(struct LwmSlot* sl, uint64_t timeout_us)
         return 1;
     }
 #endif
-#ifndef __linux__
+#if !LWM_WORD
     const bool word = false;
     const long long deadline = timeout_us ? lwm_now_us() + (long long)timeout_us : 0;
 #endif
@@ -406,7 +439,7 @@ static void lwm_release(struct LwmSlot* sl)
         return;
     }
 #endif
-#ifdef __linux__
+#if LWM_WORD
     const bool word = !lwm_kernel();
 #else
     const bool word = false;
@@ -417,7 +450,7 @@ static void lwm_release(struct LwmSlot* sl)
     if (!w) {                                   /* free already, or every waiter gave up */
         InterlockedExchange(&sl->state, 0);
         lwm_qunlock(sl);
-#ifdef __linux__
+#if LWM_WORD
         if (word) lwm_futex_wake(sl);           /* one on the word, if any */
 #endif
         return;
