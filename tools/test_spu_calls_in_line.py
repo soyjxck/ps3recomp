@@ -18,7 +18,7 @@ env = {k: v for k, v in os.environ.items()
        if not k.startswith(("SPU_", "SPURS_", "YDKJ_", "LBP_", "GH3_", "PS3"))}
 out = {}
 with tempfile.TemporaryDirectory(prefix="spu-calls-in-line-") as tmp:
-    for tramp in ([], ["-DPS3RECOMP_CTX_TRAMPOLINE=1"]):
+    for tramp in (["-DPS3RECOMP_SPU_TLS_TRAMPOLINE=1"], ["-DPS3RECOMP_CTX_TRAMPOLINE=1"]):
         for name, flags in (("calls", []), ("in line", ["-DSPU_CALLS_IN_LINE=1"])):
             binary = Path(tmp) / "fixture"
             base = [os.environ.get("CC", "cc"), "-std=gnu17", "-O2", "-UNDEBUG", "-w",
@@ -41,4 +41,4 @@ with tempfile.TemporaryDirectory(prefix="spu-calls-in-line-") as tmp:
         sums = [sum(int(l.split()[k]) for l in out["calls"]) for k in (2, 3, 4)]
         assert all(sums), sums     # every kind of transfer has been taken
         print("PASS: 400 rounds the same (%s; %d tail calls, %d trampolines, %d returns by branch)"
-              % ("the context's trampoline" if tramp else "the thread's trampoline", *sums))
+              % ("the context's trampoline" if "CTX" in tramp[0] else "the thread's trampoline", *sums))

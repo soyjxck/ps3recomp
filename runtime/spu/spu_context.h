@@ -962,12 +962,14 @@ void spu_indirect_branch(spu_context* ctx);
 
 /* Pending cross-function transfer target; NULL when none. Thread-local: each
  * spu_context is pinned to one host thread for its lifetime. */
-#if defined(PS3RECOMP_CTX_TRAMPOLINE) || (defined(_WIN32) && !defined(PS3RECOMP_SPU_TLS_TRAMPOLINE))
-/* Where thread-locals are emulated (a call each) it is the context's, and on
+#if defined(PS3RECOMP_CTX_TRAMPOLINE) || \
+    ((defined(_WIN32) || defined(__APPLE__)) && !defined(PS3RECOMP_SPU_TLS_TRAMPOLINE))
+/* Where thread-locals are emulated (a call each) it is the context's; on
  * Windows, where each access is four loads and, from clang-cl, a test of the
- * thread's initialisation. The context is called ctx wherever this is used,
- * lifted code included; a program that has a variable of its own by this name
- * asks for PS3RECOMP_SPU_TLS_TRAMPOLINE. */
+ * thread's initialisation; and on macOS, where each is a call (tlv_get_addr)
+ * -- the in-line return check after every SPU call was one. The context is
+ * called ctx wherever this is used, lifted code included; a program that has a
+ * variable of its own by this name asks for PS3RECOMP_SPU_TLS_TRAMPOLINE. */
 #define g_spu_trampoline_fn (ctx->trampoline_fn)
 #else
 extern SPU_THREAD_LOCAL void (*g_spu_trampoline_fn)(spu_context*);

@@ -553,10 +553,10 @@ void spu_drain_call(spu_context* ctx, uint32_t return_pc)
      * loop exits, whichever first. */
     spu_irq_frame f;
     f.prev = 0; f.depth = 0; f.image_id = 0;
-    /* The pending-transfer slot is thread-local, and on Darwin every access
-     * to a thread-local is a call to the TLV resolver. The slot's address is
-     * fixed for the life of this host thread, and a drain never leaves its
-     * thread, so resolve it once per drain instead of once per access. */
+    /* Where the pending-transfer slot is a thread-local (spu_context.h), each
+     * access may be more than a load. The slot's address is fixed for the
+     * life of this host thread, and a drain never leaves its thread, so
+     * resolve it once per drain instead of once per access. */
     void (**const tramp)(spu_context*) = &g_spu_trampoline_fn;
 
 #define SPU_DRAIN_POP_IRQ() do { if (ctx->irq_frame == &f) ctx->irq_frame = f.prev; ctx->drain_ret_pc = outer_ret_pc; } while (0)
