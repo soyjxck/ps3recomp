@@ -1354,7 +1354,15 @@ static void eng_cmd_begin(void)
  * touches nothing. s_fed_base is s_fed as this submit's first record found
  * it; the walker moves it while they are equal. */
 #define ENG_FEED       48u
-#define ENG_FEED_SPIN  2000u          /* turns an idle encoder looks for more before it sleeps */
+/* Turns an idle encoder looks for more before it sleeps. Linux: 200 (some
+ * 5 us on a Steam Deck); 2000 there was 2% of a core spent looking, at 60 fps
+ * in a Chapter 5 fight, and the walker's feed wakes a sleeping encoder at
+ * once. RSX_VK_FEED_SPIN sets it. */
+#ifdef __linux__
+#define ENG_FEED_SPIN  200u
+#else
+#define ENG_FEED_SPIN  2000u
+#endif
 
 static int s_enc_run = -1;            /* the thread is there (-1: not looked at yet, 0: not used) */
 static HANDLE s_enc_thread;
@@ -1366,7 +1374,8 @@ static CONDITION_VARIABLE s_enc_cond = CONDITION_VARIABLE_INIT;
 static DWORD WINAPI eng_encoder_main(LPVOID arg)
 {
     SetThreadPriority(GetCurrentThread(), (int)(intptr_t)arg);   /* the walker's, which waits for it */
-    u32 spins = 0;
+    u32 spins = 0, spin_max = ENG_FEED_SPIN;
+    { const char* e = getenv("RSX_VK_FEED_SPIN"); if (e && *e) spin_max = (u32)atoi(e); }
     for (;;) {
         const u32 done = s_encoded;
         const u32 fed = __atomic_load_n(&s_fed, __ATOMIC_ACQUIRE);
@@ -1388,7 +1397,7 @@ static DWORD WINAPI eng_encoder_main(LPVOID arg)
             continue;
         }
         if (s_enc_quit) return 0;
-        if (++spins < ENG_FEED_SPIN) { eng_pause(); continue; }
+        if (++spins < spin_max) { eng_pause(); continue; }
         spins = 0;
         AcquireSRWLockExclusive(&s_enc_lock);
         __atomic_store_n(&s_enc_sleeps, 1, __ATOMIC_SEQ_CST);
