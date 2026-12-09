@@ -225,6 +225,19 @@ void ps3_switch_thread_boost(const char* who)
             R_SUCCEEDED(rc) ? "" : " (refused)");
 }
 
+/* The same for a while (an SPU pool thread running the sound's task): the
+ * thread's priority before, for ps3_switch_thread_unboost; -1 if unchanged. */
+int ps3_switch_thread_boost_quiet(void)
+{
+    s32 was = -1;
+    if (R_FAILED(svcGetThreadPriority(&was, CUR_THREAD_HANDLE)) || was <= 0x24) return -1;
+    return R_SUCCEEDED(svcSetThreadPriority(CUR_THREAD_HANDLE, 0x24)) ? (int)was : -1;
+}
+void ps3_switch_thread_unboost(int was)
+{
+    if (was >= 0) svcSetThreadPriority(CUR_THREAD_HANDLE, (u32)was);
+}
+
 int pthread_setname_np(pthread_t pt, const char* name)
 {
     mutexLock(&s_mu);

@@ -1454,7 +1454,7 @@ static void spu_async_run(spu_async_job* j)
     free(j);
 }
 
-#if defined(_WIN32) || defined(__APPLE__) || defined(__PROSPERO__)
+#if defined(_WIN32) || defined(__APPLE__) || defined(__PROSPERO__) || defined(__SWITCH__)
 static int spu_image_interactive(int image_id);   /* below */
 #endif
 #ifdef _WIN32
@@ -1686,11 +1686,12 @@ static spu_async_job* spu_pool_next(spu_pool_worker* w, int just_ran)
 }
 
 /* SPU_QOS_INTERACTIVE=<image id>[,...]: those images' tasks run at
- * THREAD_PRIORITY_HIGHEST, or user-interactive QoS -- an audio mixer, which
- * must finish each block in time however busy the rest of the machine is (see
- * PPU_QOS_INTERACTIVE in sys_ppu_thread.c). On the PlayStation 5, HIGHEST of
- * its real-time priorities (runtime/platform/ps5/ps5_host.c). */
-#if defined(_WIN32) || defined(__APPLE__) || defined(__PROSPERO__)
+ * THREAD_PRIORITY_HIGHEST, user-interactive QoS, or the Switch's 0x24 (as its
+ * sound threads) -- an audio mixer, which must finish each block in time
+ * however busy the rest of the machine is (see PPU_QOS_INTERACTIVE in
+ * sys_ppu_thread.c). On the PlayStation 5, HIGHEST of its real-time
+ * priorities (runtime/platform/ps5/ps5_host.c). */
+#if defined(_WIN32) || defined(__APPLE__) || defined(__PROSPERO__) || defined(__SWITCH__)
 static int spu_image_interactive(int image_id)
 {
     const char* list = getenv("SPU_QOS_INTERACTIVE");
@@ -1783,6 +1784,15 @@ static void* spu_pool_thread(void* p)
         }
         spu_async_run(j);
         if (qos_raised) pthread_set_qos_class_self_np(qos_was, 0);
+#elif defined(__SWITCH__)
+        extern int ps3_switch_thread_boost_quiet(void);
+        extern void ps3_switch_thread_unboost(int was);
+        const int prio_was = spu_image_interactive(j->image_id) ? ps3_switch_thread_boost_quiet() : -1;
+        { static int said;
+          if (prio_was >= 0 && !__atomic_exchange_n(&said, 1, __ATOMIC_RELAXED))
+              fprintf(stderr, "[switch-thread] SPU image %d's tasks run at priority 0x24 (SPU_QOS_INTERACTIVE)\n", j->image_id); }
+        spu_async_run(j);
+        ps3_switch_thread_unboost(prio_was);
 #else
         spu_async_run(j);
 #endif
