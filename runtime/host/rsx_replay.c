@@ -90,6 +90,9 @@ static int unsetenv(const char* k) { return _putenv_s(k, "") ? -1 : 0; }
 #include "../platform/win32_compat.h"
 #include "../../libs/video/rsx_vulkan_engine.h"
 #define REPLAY_COMMITS_PAGES 1
+#elif defined(__linux__)
+/* Linux: the Vulkan draw engine, in a window of its own. */
+#include "../../libs/video/rsx_vulkan_engine.h"
 #endif
 #endif
 #ifdef _WIN32
@@ -668,7 +671,7 @@ int main(int argc, char** argv)
                    : rsx_d3d12_engine_init(1280, 720, "rsx_replay") != 0) {
         fprintf(stderr, "%s engine backend init failed\n", use_vulkan ? "Vulkan" : "D3D12"); return 1;
     }
-#elif defined(PS3RECOMP_HOST_CONSOLE)
+#elif defined(PS3RECOMP_HOST_CONSOLE) || defined(__linux__)
     if (rsx_vulkan_engine_init(1280, 720, "rsx_replay") != 0) {
         fprintf(stderr, "Vulkan engine backend init failed\n"); return 1;
     }
@@ -863,6 +866,8 @@ int main(int argc, char** argv)
 #ifdef PS3RECOMP_HOST_CONSOLE
     rsx_vulkan_engine_shutdown();
     ps3_console_exit(0);
+#elif defined(__linux__)
+    rsx_vulkan_engine_shutdown();
 #endif
     return 0;
 }
