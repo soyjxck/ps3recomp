@@ -1365,10 +1365,28 @@ static MTLCompileOptions* guest_compile_options(void)
     if (@available(macOS 11.0, *)) o.preserveInvariance = YES;
     /* IEEE comparisons. The decompilers flush a NaN result to zero with
      * `x == x`, and the alpha test compares with isunordered; Metal's default
-     * fast math is free to fold both away. */
-#if defined(MAC_OS_VERSION_15_0) && MAC_OS_X_VERSION_MAX_ALLOWED >= MAC_OS_VERSION_15_0
+     * fast math is free to fold both away. macOS 15's safe mode keeps them
+     * and leaves the library functions (powr, exp2, log2, rsqrt, sqrt, sin,
+     * cos) at their fast, hardware precision, as the D3D12 and Vulkan
+     * engines have them. The older switch, fastMathEnabled = NO, makes those
+     * precise as well: powr alone some eight times the cost, and every
+     * texel the translator decodes from sRGB takes one per channel. That
+     * was most of the fragment cost of the sRGB-textured draws: the story
+     * book's 3D pass 2.3 ms a frame against 0.8, the dragon fight's
+     * effects 24 ms against 7. The difference is a few units in the last
+     * place: in the replays a few hundred bytes of a frame a level or so
+     * off, and foliage edges, where a wind's sin moves a leaf by part of a
+     * pixel (sin and cos lose about 8e-8 times the argument: 2.5e-5 up to
+     * 100 pi, inside Direct3D's own bound for its sin).
+     *
+     * The SDK test is __MAC_OS_X_VERSION_MAX_ALLOWED, the SDK's own
+     * version: AvailabilityMacros.h holds MAC_OS_X_VERSION_MAX_ALLOWED at
+     * 14.0 below a 14.0 deployment target, so a test of that one compiled
+     * this out of every build. */
+#if defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
     if (@available(macOS 15.0, *)) {
         o.mathMode = MTLMathModeSafe;
+        o.mathFloatingPointFunctions = MTLMathFloatingPointFunctionsFast;
         return o;
     }
 #endif
