@@ -1664,7 +1664,18 @@ static void eng_submit(u32 present_surface, int wait)
         pi.swapchainCount = 1; pi.pSwapchains = &s_swap; pi.pImageIndices = &img_index;
         rsx_present_pace();   /* shown when its turn comes (rsx_present_pace.h) */
         const VkResult pr = vkQueuePresentKHR(s_queue, &pi);
-        if (pr == VK_ERROR_OUT_OF_DATE_KHR || pr == VK_SUBOPTIMAL_KHR) {
+        int remake = pr == VK_ERROR_OUT_OF_DATE_KHR || pr == VK_SUBOPTIMAL_KHR;
+#if defined(__ANDROID__)
+        /* An unturned chain (eng_swapchain_create) is "suboptimal" on every
+         * present while the surface is turned: remade only when the window's
+         * size has moved off the one it was made for. */
+        if (pr == VK_SUBOPTIMAL_KHR && s_swap_unturned) {
+            int w = 0, h = 0;
+            if (s_hwnd) SDL_GetWindowSizeInPixels(s_hwnd, &w, &h);
+            remake = w > 0 && h > 0 && (w != s_swap_win_w || h != s_swap_win_h);
+        }
+#endif
+        if (remake) {
             vkDeviceWaitIdle(s_dev);
             eng_swapchain_create();
         }
@@ -1961,6 +1972,39 @@ static int eng_swapchain_create(void)
         if (h > (int)caps.maxImageExtent.height) h = (int)caps.maxImageExtent.height;
         caps.currentExtent.width = (u32)w; caps.currentExtent.height = (u32)h;
     }
+    VkSurfaceTransformFlagBitsKHR pre = caps.currentTransform;
+#if defined(__ANDROID__)
+    /* Android: currentTransform is the turn that puts a frame upright on the
+     * panel: 90 or 270 on a phone held sideways, and on handhelds whose
+     * panel is mounted portrait. Passing it as preTransform says the frame
+     * was drawn turned already. It is not, so on those screens the game
+     * showed on its side, stretched to 9:16. The chain is made unturned
+     * instead, at the window's size, and the compositor turns it. */
+    s_swap_unturned = 0;
+    if (pre != VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR &&
+        (caps.supportedTransforms & VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR)) {
+        const VkExtent2D surf = caps.currentExtent;
+        int w = 0, h = 0;
+        if (s_hwnd) SDL_GetWindowSizeInPixels(s_hwnd, &w, &h);
+        s_swap_win_w = w; s_swap_win_h = h;
+        if (w > 0 && h > 0) {
+            if (w < (int)caps.minImageExtent.width) w = (int)caps.minImageExtent.width;
+            if (h < (int)caps.minImageExtent.height) h = (int)caps.minImageExtent.height;
+            if (w > (int)caps.maxImageExtent.width) w = (int)caps.maxImageExtent.width;
+            if (h > (int)caps.maxImageExtent.height) h = (int)caps.maxImageExtent.height;
+            caps.currentExtent.width = (u32)w; caps.currentExtent.height = (u32)h;
+        }
+        static u32 logged_t, logged_w, logged_h;
+        if (logged_t != (u32)pre || logged_w != caps.currentExtent.width || logged_h != caps.currentExtent.height) {
+            logged_t = (u32)pre; logged_w = caps.currentExtent.width; logged_h = caps.currentExtent.height;
+            fprintf(stderr, "[RSX vulkan] the surface is turned (transform 0x%x, %ux%u); the swap chain is %ux%u, "
+                            "unturned, for the compositor to turn\n",
+                    (unsigned)pre, surf.width, surf.height, caps.currentExtent.width, caps.currentExtent.height);
+        }
+        pre = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
+        s_swap_unturned = 1;
+    }
+#endif
     if (caps.currentExtent.width == 0 || caps.currentExtent.height == 0) return -1;   /* minimised */
     u32 nf = 0; vkGetPhysicalDeviceSurfaceFormatsKHR(s_phys, s_surface, &nf, NULL);
     VkSurfaceFormatKHR fmts[64]; if (nf > 64) nf = 64;
@@ -2021,7 +2065,7 @@ static int eng_swapchain_create(void)
     ci.imageArrayLayers = 1;
     ci.imageUsage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
     ci.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
-    ci.preTransform = caps.currentTransform;
+    ci.preTransform = pre;
     ci.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
     ci.presentMode = pm; ci.clipped = VK_TRUE;
     ci.oldSwapchain = s_swap;

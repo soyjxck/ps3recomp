@@ -409,6 +409,9 @@ static VkSwapchainKHR s_swap;
 static VkImage s_swap_img[8]; static u32 s_swap_n;
 static VkImageView s_swap_view[8];   /* for the port's overlay (rsx_overlay_set) to draw into */
 static VkFormat s_swap_fmt; static VkExtent2D s_swap_ext;
+#if defined(__ANDROID__)   /* the chain left for the compositor to turn, and the window size it was made for (eng_swapchain_create) */
+static int s_swap_unturned, s_swap_win_w, s_swap_win_h;
+#endif
 static VkImageLayout s_swap_layout[8];
 static VkSemaphore s_sem_acq[ENG_FRAMES], s_sem_done[8];
 static VkSemaphore s_timeline; static u64 s_fence_value;
