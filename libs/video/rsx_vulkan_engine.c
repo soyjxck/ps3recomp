@@ -1596,6 +1596,7 @@ static void* eng_create_window(u32 width, u32 height, const char* title)
 int rsx_vulkan_engine_key_down(unsigned scancode) { (void)scancode; return 0; }
 int rsx_vulkan_engine_mouse_button_down(unsigned button) { (void)button; return 0; }
 int rsx_vulkan_engine_window_focused(void) { return 1; }
+int rsx_vulkan_engine_cursor(float* x, float* y, unsigned* buttons) { (void)x; (void)y; (void)buttons; return 0; }
 
 #else   /* Linux: an SDL3 window */
 
@@ -1615,6 +1616,10 @@ static volatile LONG s_m_want, s_m_held, s_m_dx, s_m_dy, s_m_wheel;
  * count yet waits here for the next event (the pump's own). */
 static float s_m_frac_x, s_m_frac_y, s_m_frac_wheel;
 static volatile LONG s_escape_closes = 1;
+/* Where the cursor is over the window, in millionths of its width and
+ * height from the top left, and whether it is over it at all
+ * (rsx_vulkan_engine_cursor): from the motion while the cursor is free. */
+static volatile LONG s_cur_x, s_cur_y, s_cur_in;
 
 static int eng_sdl_video(void)
 {
@@ -1734,8 +1739,18 @@ static void eng_sdl_event(const SDL_Event* e)
         if (s_m_held) {
             InterlockedExchangeAdd(&s_m_dx, eng_whole(&s_m_frac_x, e->motion.xrel));
             InterlockedExchangeAdd(&s_m_dy, eng_whole(&s_m_frac_y, e->motion.yrel));
+        } else if (s_hwnd) {   /* the cursor, free, over the window (motion comes only then) */
+            int ww = 0, wh = 0;
+            SDL_GetWindowSize(s_hwnd, &ww, &wh);
+            if (ww > 0 && wh > 0) {
+                InterlockedExchange(&s_cur_x, (LONG)(e->motion.x / (float)ww * 1e6f));
+                InterlockedExchange(&s_cur_y, (LONG)(e->motion.y / (float)wh * 1e6f));
+                InterlockedExchange(&s_cur_in, 1);
+            }
         }
         break;
+    case SDL_EVENT_WINDOW_MOUSE_ENTER: InterlockedExchange(&s_cur_in, 1); break;
+    case SDL_EVENT_WINDOW_MOUSE_LEAVE: InterlockedExchange(&s_cur_in, 0); break;
     case SDL_EVENT_MOUSE_WHEEL:
         if (s_m_held) {
             const float y = e->wheel.direction == SDL_MOUSEWHEEL_FLIPPED ? -e->wheel.y : e->wheel.y;
@@ -1751,6 +1766,14 @@ int rsx_vulkan_engine_key_down(unsigned scancode)
 }
 int rsx_vulkan_engine_mouse_button_down(unsigned button) { return button < 5 && (s_mouse_buttons >> button) & 1; }
 int rsx_vulkan_engine_window_focused(void) { return s_hwnd && s_focused; }
+int rsx_vulkan_engine_cursor(float* x, float* y, unsigned* buttons)
+{
+    if (!s_hwnd || !s_focused || s_m_held || !s_cur_in) return 0;
+    *x = (float)s_cur_x / 1e6f;
+    *y = (float)s_cur_y / 1e6f;
+    *buttons = (unsigned)s_mouse_buttons;
+    return 1;
+}
 
 /* rsx_host_mouse.h: the engine's window has them on Linux (rsx_host_mouse.c
  * leaves them to it). Requests are applied at the next pump. */

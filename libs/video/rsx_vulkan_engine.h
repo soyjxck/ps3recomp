@@ -34,6 +34,11 @@ int  rsx_vulkan_engine_wanted(void);
 int  rsx_vulkan_engine_key_down(unsigned scancode);
 int  rsx_vulkan_engine_mouse_button_down(unsigned button);   /* 0 left, 1 right, 2 middle, 3, 4 */
 int  rsx_vulkan_engine_window_focused(void);
+/* While the cursor is free (not captured): where it is over the window,
+ * 0..1 from its top left, and the buttons down (bit n: button n, as above),
+ * for a port's own panel, as rsx_metal_backend_cursor. 0 when the window is
+ * not in front, the cursor is not over it, or there is no window (a console). */
+int  rsx_vulkan_engine_cursor(float* x, float* y, unsigned* buttons);
 
 #ifdef __cplusplus
 }
