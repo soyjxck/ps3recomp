@@ -88,7 +88,9 @@ const sl::ViewportHandle kViewport{ 0 };
 
 void sl_log(sl::LogType type, const char* msg)
 {
-    if (type == sl::LogType::eInfo) return;
+    static int all = -1;   /* RSX_SL_LOG=1: its information lines too */
+    if (all < 0) { const char* e = getenv("RSX_SL_LOG"); all = e && e[0] == '1'; }
+    if (type == sl::LogType::eInfo && !all) return;
     fprintf(stderr, "[streamline] %s%s", type == sl::LogType::eError ? "error: " : "", msg);
     const size_t n = strlen(msg);
     if (!n || msg[n - 1] != '\n') fputc('\n', stderr);
