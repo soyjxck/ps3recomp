@@ -5825,6 +5825,7 @@ static int eng_taa(u32 dh, const EngTemporal* t, u32 hdr_in)
     static float sharp = -1.0f;   /* RSX_TAA_SHARPNESS: 0 none to 1 the most (default 0.5) */
     if (sharp < 0.0f) {
         const char* e = getenv("RSX_TAA_SHARPNESS");
+        if (!e || !*e) e = getenv("RSX_UPSCALE_SHARPNESS");   /* the one Sharpness setting for every upscaler */
         sharp = e && *e ? (float)atof(e) : 0.5f;
         if (!(sharp >= 0.0f && sharp <= 1.0f)) sharp = 0.5f;
     }
