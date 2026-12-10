@@ -1765,7 +1765,8 @@ int rsx_framegen_mode(void)
 {
     if (g_rsx_framegen < 0) {
         const char* e = getenv("RSX_FRAMEGEN");
-        g_rsx_framegen = e && (!strcmp(e, "fsr") || !strcmp(e, "fsr3") || !strcmp(e, "1")) ? 1 : 0;
+        g_rsx_framegen = !e ? 0 : (!strcmp(e, "fsr") || !strcmp(e, "fsr3") || !strcmp(e, "1")) ? 1
+                       : (!strcmp(e, "dlss") || !strcmp(e, "dlssg") || !strcmp(e, "2")) ? 2 : 0;
     }
     return g_rsx_framegen;
 }

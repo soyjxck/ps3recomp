@@ -63,7 +63,7 @@ void rsx_up_close(void);
  * a successful open, else the library's plain name. */
 const char* rsx_up_name(int mode);
 
-/* ---- frame generation (RSX_FRAMEGEN=fsr) ------------------------------------
+/* ---- frame generation (RSX_FRAMEGEN=fsr; =dlss: Streamline, below) ----------
  * AMD's, through the FidelityFX API: amd_fidelityfx_framegeneration_dx12.dll
  * beside the loader. The library owns the window's swap chain: a proxy that
  * the engine presents into as into any other, and that shows a frame of its
@@ -100,6 +100,33 @@ int  rsx_fg_frame_begin(const rsx_fg_frame* f);
 /* Its contexts destroyed: before the swap chain's last reference is released,
  * with the GPU idle. */
 void rsx_fg_close(void);
+
+/* ---- NVIDIA Streamline: DLSS Frame Generation (RSX_FRAMEGEN=dlss) and Reflex
+ * (RSX_REFLEX=on|boost), rsx_streamline_d3d12.cpp ------------------------------
+ * NVIDIA's sl.interposer.dll and its plugins beside the executable, on an
+ * NVIDIA GPU: DLSS Frame Generation needs a GeForce RTX 40 or 50 (more than
+ * one frame between two on a 50: RSX_FRAMEGEN_MULT=2..6, or auto for the
+ * display's refresh rate), Windows 10 2004 or later and hardware-accelerated
+ * GPU scheduling; Reflex runs on any GeForce. While Streamline runs, the
+ * queue the frames are presented from and the swap chain are its proxies.
+ *
+ * rsx_sl_start: after the device is made, before its queue (device: the
+ * native ID3D12Device*). 1 when Streamline runs: the queue and the swap chain
+ * then come from rsx_sl_queue and rsx_sl_swapchain, and every present is
+ * marked with rsx_sl_present(0) before and (1) after.
+ * rsx_sl_swapchain: the proxy swap chain (desc: DXGI_SWAP_CHAIN_DESC1*,
+ * fullscreen_desc: DXGI_SWAP_CHAIN_FULLSCREEN_DESC* or NULL); frames are
+ * generated on it when rsx_sl_fg_on says so (not with an scRGB picture).
+ * rsx_sl_frame: as rsx_fg_frame_begin, before each present.
+ * rsx_sl_stop: before the swap chain and the device are released. */
+int  rsx_sl_start(void* device, int want_fg);
+int  rsx_sl_queue(const void* desc, void** queue);
+int  rsx_sl_swapchain(void* queue, void* factory, void* hwnd, const void* desc, const void* fullscreen_desc, void** swapchain);
+int  rsx_sl_fg_on(void);
+int  rsx_sl_frame(const rsx_fg_frame* f);
+void rsx_sl_present(int end);
+void rsx_sl_stop(void);
+const char* rsx_sl_name(void);
 
 #ifdef __cplusplus
 }

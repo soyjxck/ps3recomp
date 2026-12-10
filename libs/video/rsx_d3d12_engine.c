@@ -215,6 +215,12 @@ float rsx_render_fraction(void);                 /* rsx_draw_engine.c */
  * in exclusive full screen, nor headless. */
 int rsx_framegen_mode(void);                     /* rsx_draw_engine.c */
 static int s_fg_want, s_fg_on;
+/* RSX_FRAMEGEN=dlss: NVIDIA's DLSS Frame Generation through Streamline
+ * (rsx_upscalers.h) where it runs, else FSR's as above. s_sl_on: Streamline
+ * runs (also for RSX_REFLEX alone): the queue and the swap chain are its
+ * proxies, and each present is marked for it. s_fg_kind: whose frames the
+ * swap chain makes (1 FSR, 2 DLSS). */
+static int s_fg_dlss_want, s_sl_on, s_fg_kind;
 static int eng_reshade_on(void);                 /* RSX_RESHADE: see "ReShade" below */
 int g_rsx_reshade_depth = 1;                     /* its depth passes, while it is on; a host's A/B may switch them */
 extern volatile int g_rsx_display_reload;   /* rsx_draw_engine.c */
@@ -246,7 +252,8 @@ static void eng_read_scale(void)
     /* The frame's size, and the scene's within it. */
     s_out_scale = s_scale;
     s_up_mode = rsx_upscale_mode();
-    s_fg_want = rsx_framegen_mode() == 1;
+    s_fg_want = rsx_framegen_mode() != 0;
+    s_fg_dlss_want = rsx_framegen_mode() == 2;
     /* ReShade cannot see into the frame generation library's swap chain: it
      * is DXGI's own while ReShade is there. */
     if (s_fg_want && eng_reshade_on()) {
@@ -2498,17 +2505,28 @@ static int eng_swapchain_create(IDXGIFactory4* factory)
     }
     /* RSX_FRAMEGEN: the library's swap chain where it can be had (a window
      * or a borderless one), else DXGI's as ever. */
-    s_fg_on = 0;
+    s_fg_on = 0; s_fg_kind = 0;
     hr = E_FAIL;
-    if (s_fg_want && s_display != DISP_FULLSCREEN) {
+    if (s_sl_on) {
+        /* Streamline's proxy swap chain, in any display mode: its DLSS frames
+         * where they run (not with an scRGB picture), Reflex either way */
+        void* sl_swap = NULL;
+        if (rsx_sl_swapchain(s_queue, factory, s_hwnd, &sd, s_display == DISP_FULLSCREEN ? &fsd : NULL, &sl_swap) && sl_swap) {
+            sc1 = (IDXGISwapChain1*)sl_swap;
+            hr = S_OK;
+            if (rsx_sl_fg_on()) { s_fg_on = 1; s_fg_kind = 2; }
+        } else fprintf(stderr, "[rsx engine/d3d12] Streamline made no swap chain: DXGI's, without its frames\n");
+    }
+    if (FAILED(hr) && s_fg_want && !s_sl_on && s_display != DISP_FULLSCREEN) {
+        /* FSR's (asked for, or DLSS's stand-in where Streamline does not run) */
         void* fg_swap = NULL;
         if (rsx_fg_swapchain(s_dev, s_queue, factory, s_hwnd, &sd, &fg_swap) && fg_swap) {
             sc1 = (IDXGISwapChain1*)fg_swap;
-            s_fg_on = 1;
+            s_fg_on = 1; s_fg_kind = 1;
             hr = S_OK;
         }
     }
-    if (!s_fg_on)
+    if (FAILED(hr))
         hr = CALL(factory, CreateSwapChainForHwnd, (IUnknown*)s_queue, s_hwnd, &sd, &fsd, NULL, &sc1);
     if (FAILED(hr) && s_display == DISP_FULLSCREEN) {
         /* The output refused the mode: fall back to a borderless window
@@ -2666,7 +2684,21 @@ static int eng_init_device(u32 width, u32 height)
     }
     eng_where_init();
     D3D12_COMMAND_QUEUE_DESC qd = {0}; qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
-    if (FAILED(CALL(s_dev, CreateCommandQueue, &qd, &IID_ID3D12CommandQueue, (void**)&s_queue))) { RELEASE(factory); return -1; }
+    /* Streamline (DLSS Frame Generation, Reflex): started before the queue,
+     * which it must see made (its proxy device's). Not with ReShade, which
+     * needs the game's own swap chain, nor headless; not for Reflex alone
+     * while FSR makes the frames (each needs the swap chain to be its own). */
+    s_sl_on = 0;
+    {   const char* rf = getenv("RSX_REFLEX");
+        int reflex = rf && *rf && strcmp(rf, "0") && _stricmp(rf, "off");
+        if (reflex && s_fg_want && !s_fg_dlss_want) {
+            fprintf(stderr, "[rsx engine/d3d12] Reflex: off while FSR generates the frames (RSX_FRAMEGEN=fsr)\n");
+            reflex = 0;
+        }
+        if (!s_headless && !eng_reshade_on() && ((s_fg_want && s_fg_dlss_want) || reflex))
+            s_sl_on = rsx_sl_start(s_dev, s_fg_want && s_fg_dlss_want); }
+    if (!(s_sl_on && rsx_sl_queue(&qd, (void**)&s_queue)) &&
+        FAILED(CALL(s_dev, CreateCommandQueue, &qd, &IID_ID3D12CommandQueue, (void**)&s_queue))) { RELEASE(factory); return -1; }
 
     if (!s_headless && eng_swapchain_create(factory) != 0) { RELEASE(factory); return -1; }
     RELEASE(factory);
@@ -5652,7 +5684,8 @@ static void eng_framegen_frame(const int rect[4], DXGI_FORMAT fmt)
         memcpy(f.cam_pos, t->cam_pos, sizeof f.cam_pos); memcpy(f.cam_right, t->cam_right, sizeof f.cam_right);
         memcpy(f.cam_up, t->cam_up, sizeof f.cam_up); memcpy(f.cam_fwd, t->cam_fwd, sizeof f.cam_fwd);
     }
-    rsx_fg_frame_begin(&f);
+    if (s_fg_kind == 2) rsx_sl_frame(&f);
+    else rsx_fg_frame_begin(&f);
     /* the library's own heaps and pipeline are on the list now */
     ID3D12DescriptorHeap* heaps[2] = { s_srv_gpu, s_smp_gpu[s_slot] };
     CALL(s_list, SetDescriptorHeaps, 2, heaps);
@@ -7104,7 +7137,9 @@ static DWORD WINAPI eng_present_thread(LPVOID arg)
         WaitForSingleObject(s_pres_go, INFINITE);
         if (s_pres_quit) break;
         rsx_present_pace();
+        if (s_sl_on) rsx_sl_present(0);
         const HRESULT hr = CALL(s_swap, Present, s_pres_interval, s_pres_flags);
+        if (s_sl_on) rsx_sl_present(1);
         if (FAILED(hr)) {
             static int n = 0;
             if (n < 8 && ++n) fprintf(stderr, "[rsx engine/d3d12] Present failed: 0x%08lX (removed 0x%08lX)\n",
@@ -7181,7 +7216,8 @@ static void eng_swapchain_release(void)
     if (s_display == DISP_FULLSCREEN) CALL(s_swap, SetFullscreenState, FALSE, NULL);
     for (u32 i = 0; i < 3; i++) RELEASE(s_backbuf[i]);
     /* the library's: its contexts first, then the proxy's last reference */
-    if (s_fg_on) { rsx_fg_close(); s_fg_on = 0; }
+    if (s_fg_on && s_fg_kind == 1) rsx_fg_close();
+    s_fg_on = 0; s_fg_kind = 0;
     RELEASE(s_swap);
 }
 
@@ -7774,7 +7810,9 @@ static void eng_submit(u32 present_surface, int wait)
         if (!(rsx_present_pace_on() && s_display != DISP_FULLSCREEN && eng_present_async((UINT)s_vsync, pflags))) {
             eng_present_join();
             rsx_present_pace();
+            if (s_sl_on) rsx_sl_present(0);
             HRESULT hr = CALL(s_swap, Present, (UINT)s_vsync, pflags);
+            if (s_sl_on) rsx_sl_present(1);
             if (FAILED(hr)) {
                 static int n = 0;
                 if (n < 8 && ++n) fprintf(stderr, "[rsx engine/d3d12] Present failed: 0x%08lX (removed 0x%08lX)\n",
@@ -8079,7 +8117,9 @@ static void eng_release_device(void)
     RELEASE(s_fence); s_fence_value = s_fence_exec = 0; s_fence_sub = 0;
     for (u32 i = 0; i < 3; i++) RELEASE(s_backbuf[i]);
     RELEASE(s_backbuf_rtv_heap); RELEASE(s_offscreen); RELEASE(s_swap);
-    RELEASE(s_queue); RELEASE(s_dev);
+    RELEASE(s_queue);
+    if (s_sl_on) { rsx_sl_stop(); s_sl_on = 0; }
+    RELEASE(s_dev);
     if (s_hwnd) { DestroyWindow(s_hwnd); s_hwnd = NULL; }
     s_ready = 0;
 }

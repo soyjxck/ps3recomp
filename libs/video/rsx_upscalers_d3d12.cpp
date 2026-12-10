@@ -620,6 +620,33 @@ bool dlss_run(const rsx_up_frame* f)
         /* the frame's own 8-bit colour, or linear light past 1 (hdr); motion at the scene's size */
         cp.InFeatureCreateFlags = NVSDK_NGX_DLSS_Feature_Flags_MVLowRes |
                                   (g_dlss.want.hdr ? NVSDK_NGX_DLSS_Feature_Flags_IsHDR : 0);
+        /* RSX_DLSS_PRESET: the model, for every quality level -- k (the
+         * transformer), m or l (its second generation, NVIDIA's own picks
+         * for Performance and Ultra Performance), j, or e (the older CNN,
+         * lighter on an RTX 20 or 30; NVIDIA has it deprecated). Unset:
+         * NVIDIA's choice for each level, which a driver update may change. */
+        {
+            static int preset = -1;
+            if (preset < 0) {
+                const char* e = getenv("RSX_DLSS_PRESET");
+                const char c = e && *e ? (char)(e[0] | 0x20) : 0;
+                preset = c == 'k' ? NVSDK_NGX_DLSS_Hint_Render_Preset_K
+                       : c == 'm' ? NVSDK_NGX_DLSS_Hint_Render_Preset_M
+                       : c == 'l' ? NVSDK_NGX_DLSS_Hint_Render_Preset_L
+                       : c == 'j' ? NVSDK_NGX_DLSS_Hint_Render_Preset_J
+                       : c == 'e' ? NVSDK_NGX_DLSS_Hint_Render_Preset_E
+                                  : NVSDK_NGX_DLSS_Hint_Render_Preset_Default;
+                if (preset != NVSDK_NGX_DLSS_Hint_Render_Preset_Default)
+                    fprintf(stderr, "[upscaler] DLSS: preset %c (RSX_DLSS_PRESET)\n", c - 0x20);
+            }
+            const char* const hints[] = { NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_DLAA,
+                                          NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_UltraQuality,
+                                          NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_Quality,
+                                          NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_Balanced,
+                                          NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_Performance,
+                                          NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_UltraPerformance };
+            for (const char* h : hints) NVSDK_NGX_Parameter_SetUI(g_dlss.params, h, (unsigned)preset);
+        }
         const NVSDK_NGX_Result r = NGX_D3D12_CREATE_DLSS_EXT(list, 1, 1, &g_dlss.feature, g_dlss.params, &cp);
         if (!NVSDK_NGX_SUCCEED(r) || !g_dlss.feature) {
             static int said = 0;

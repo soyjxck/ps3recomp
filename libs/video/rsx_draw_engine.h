@@ -492,9 +492,10 @@ int   rsx_upscale_mode(void);
 /* The scene's size as a fraction of the frame's, each way (RSX_UPSCALE_QUALITY). */
 float rsx_render_fraction(void);
 /* RSX_FRAMEGEN: 1 (fsr) -- a frame made between each two the title draws, by
- * the FidelityFX library's own swap chain (rsx_upscalers.h; Direct3D 12). It
- * needs what a temporal upscaler is given, so with none chosen FSR is used
- * at the frame's own size. 0 off. */
+ * the FidelityFX library's own swap chain (rsx_upscalers.h; Direct3D 12); 2
+ * (dlss) -- NVIDIA's DLSS Frame Generation through Streamline, one or more
+ * frames between two (RSX_FRAMEGEN_MULT). It needs what a temporal upscaler
+ * is given, so with none chosen FSR is used at the frame's own size. 0 off. */
 int   rsx_framegen_mode(void);
 
 /* What a temporal upscaler needs of the title's view, for the backend.

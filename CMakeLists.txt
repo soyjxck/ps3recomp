@@ -149,6 +149,9 @@ list(APPEND HLE_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/rsx_shader_spirv
 # The vendors' temporal upscalers for the Direct3D 12 engine (FSR, XeSS, DLSS:
 # libs/video/rsx_upscalers.h); empty off Windows. See "Upscalers" below.
 list(APPEND HLE_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/rsx_upscalers_d3d12.cpp")
+# NVIDIA Streamline for it: DLSS Frame Generation and Reflex (rsx_upscalers.h); a stub
+# without its headers. See "Upscalers" below.
+list(APPEND HLE_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/rsx_streamline_d3d12.cpp")
 # This fork holds no ATRAC3plus decoder. cellAtrac parses the file and keeps its bookkeeping, and calls the
 # decoder through third_party/at3_stub/at3_bridge.h; the stub beside it fails every open, so a title that
 # calls cellAtrac sees an ATRAC error.
@@ -353,6 +356,22 @@ if(WIN32 AND PS3RECOMP_DLSS_SDK AND EXISTS "${PS3RECOMP_DLSS_SDK}/include/nvsdk_
     message(STATUS "  DLSS:         SDK at ${PS3RECOMP_DLSS_SDK}")
 elseif(WIN32)
     message(STATUS "  DLSS:         not built (PS3RECOMP_DLSS_SDK is not set)")
+endif()
+# DLSS Frame Generation and Reflex: NVIDIA Streamline, whose headers are MIT but
+# kept out of this repository with the rest of its SDK:
+# PS3RECOMP_STREAMLINE_SDK=<the Streamline SDK, github.com/NVIDIA-RTX/Streamline>
+# compiles libs/video/rsx_streamline_d3d12.cpp against its include folder.
+# Nothing is linked: sl.interposer.dll is loaded at run time from beside the
+# executable, its signature checked first.
+set(PS3RECOMP_STREAMLINE_SDK "" CACHE PATH "The NVIDIA Streamline SDK (Windows): builds DLSS Frame Generation and Reflex")
+if(WIN32 AND PS3RECOMP_STREAMLINE_SDK AND EXISTS "${PS3RECOMP_STREAMLINE_SDK}/include/sl.h")
+    set_property(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/rsx_streamline_d3d12.cpp"
+                 APPEND PROPERTY COMPILE_DEFINITIONS PS3RECOMP_STREAMLINE=1)
+    set_property(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/rsx_streamline_d3d12.cpp"
+                 APPEND PROPERTY INCLUDE_DIRECTORIES "${PS3RECOMP_STREAMLINE_SDK}/include")
+    message(STATUS "  Streamline:   SDK at ${PS3RECOMP_STREAMLINE_SDK}")
+elseif(WIN32)
+    message(STATUS "  Streamline:   not built (PS3RECOMP_STREAMLINE_SDK is not set)")
 endif()
 
 if(APPLE)
