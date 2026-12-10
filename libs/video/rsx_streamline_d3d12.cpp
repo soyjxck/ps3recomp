@@ -80,7 +80,7 @@ struct Sl {
     int sim_started = 0, sim_ended = 0, submit_started = 0;
     sl::float4x4 prev_view_to_world{}, prev_view_to_clip{};
     int have_prev = 0;
-    int last_on = -1;
+    int last_on = -1, frame_on = 0;
     char name[64] = "DLSS Frame Generation";
 } g_sl;
 
@@ -273,7 +273,9 @@ extern "C" int rsx_sl_start(void* device, int want_fg)
     pref.logMessageCallback = sl_log;
     pref.pathsToPlugins = paths;
     pref.numPathsToPlugins = 1;
-    pref.flags = sl::PreferenceFlags::eDisableCLStateTracking | sl::PreferenceFlags::eUseManualHooking;
+    /* (slSetTagForFrame: tags per frame token, which needs eUseFrameBasedResourceTagging) */
+    pref.flags = sl::PreferenceFlags::eDisableCLStateTracking | sl::PreferenceFlags::eUseManualHooking |
+                 sl::PreferenceFlags::eUseFrameBasedResourceTagging;
     pref.featuresToLoad = features;
     pref.numFeaturesToLoad = nf;
     const char* project = getenv("RSX_DLSS_PROJECT_ID");   /* the same GUID as the DLSS upscaler's */
@@ -378,7 +380,6 @@ extern "C" int rsx_sl_frame(const rsx_fg_frame* f)
     if (!g_sl.started || !f) return 0;
     frame_token();
     if (!g_sl.token || !g_sl.fg_active) return 0;
-    read_state();
     const bool on = f->enabled && f->depth && f->motion;
     if (on) {
         sl::Constants c{};
@@ -407,15 +408,17 @@ extern "C" int rsx_sl_frame(const rsx_fg_frame* f)
     sl::Resource hud(sl::ResourceType::eTex2d, on ? f->hudless : nullptr, ss);
     const sl::Extent scene{ 0, 0, f->render_w, f->render_h };
     const sl::Extent full{ 0, 0, f->display_w, f->display_h };
-    sl::Extent pic = full;
-    if (f->rect[2] > 0 && f->rect[3] > 0) pic = sl::Extent{ (uint32_t)f->rect[1], (uint32_t)f->rect[0], (uint32_t)f->rect[2], (uint32_t)f->rect[3] };
+    /* the picture's place in the window, only where it does not fill it (bars) */
+    const bool sub = on && f->rect[2] > 0 && f->rect[3] > 0 &&
+                     ((uint32_t)f->rect[2] != f->display_w || (uint32_t)f->rect[3] != f->display_h);
+    const sl::Extent pic = sub ? sl::Extent{ (uint32_t)f->rect[1], (uint32_t)f->rect[0], (uint32_t)f->rect[2], (uint32_t)f->rect[3] } : full;
     sl::ResourceTag tags[4] = {
         sl::ResourceTag(on ? &depth : nullptr, sl::kBufferTypeDepth, sl::ResourceLifecycle::eValidUntilPresent, &scene),
         sl::ResourceTag(on ? &motion : nullptr, sl::kBufferTypeMotionVectors, sl::ResourceLifecycle::eValidUntilPresent, &scene),
         sl::ResourceTag(on && f->hudless ? &hud : nullptr, sl::kBufferTypeHUDLessColor, sl::ResourceLifecycle::eValidUntilPresent, &full),
         sl::ResourceTag(nullptr, sl::kBufferTypeBackbuffer, sl::ResourceLifecycle{}, &pic),
     };
-    g_sl.set_tags(*g_sl.token, kViewport, tags, 4, (sl::CommandBuffer*)f->list);
+    g_sl.set_tags(*g_sl.token, kViewport, tags, sub ? 4u : 3u, (sl::CommandBuffer*)f->list);
     sl::DLSSGOptions o{};
     o.mode = !on ? sl::DLSSGMode::eOff : g_sl.dynamic && g_sl.dyn_ok ? sl::DLSSGMode::eDynamic : sl::DLSSGMode::eOn;
     const int frames = g_sl.dynamic ? g_sl.max_frames : g_sl.mult - 1;
@@ -441,19 +444,7 @@ extern "C" int rsx_sl_frame(const rsx_fg_frame* f)
                     on ? (o.mode == sl::DLSSGMode::eDynamic ? ", dynamic" : "") : "");
         g_sl.last_on = on;
     }
-    /* RSX_FRAMEGEN_LOG=1, and once in a while anyway: what the library says
-     * it did -- its status and the frames it presented for the last one */
-    {
-        static unsigned n = 0;
-        static int lg = -1;
-        if (lg < 0) lg = getenv("RSX_FRAMEGEN_LOG") ? 1 : 0;
-        if (on && g_sl.dlssg_state && (++n == 120 || (lg && n % 60 == 0) || n % 3600 == 0)) {
-            sl::DLSSGState st{};
-            if (g_sl.dlssg_state(kViewport, st, nullptr) == sl::Result::eOk)
-                fprintf(stderr, "[framegen] DLSS: status 0x%X, %u frame(s) presented for the last one, %.0f MB\n",
-                        (unsigned)st.status, st.numFramesActuallyPresented, (double)st.estimatedVRAMUsageInBytes / 1048576.0);
-        }
-    }
+    g_sl.frame_on = on;
     return 1;
 }
 
@@ -469,6 +460,21 @@ extern "C" void rsx_sl_present(int end)
         return;
     }
     if (g_sl.token && g_sl.marker) g_sl.marker(sl::PCLMarker::ePresentEnd, *g_sl.token);
+    /* On the presenting thread (ProgrammingGuideDLSS_G.md, 14.0): what the
+     * library can do, once; and with RSX_FRAMEGEN_LOG=1, and once in a while
+     * anyway, what it did -- its status and the frames it presented. */
+    if (g_sl.fg_active && g_sl.dlssg_state) {
+        read_state();
+        static unsigned n = 0;
+        static int lg = -1;
+        if (lg < 0) lg = getenv("RSX_FRAMEGEN_LOG") ? 1 : 0;
+        if (g_sl.frame_on && (++n == 120 || (lg && n % 60 == 0) || n % 3600 == 0)) {
+            sl::DLSSGState st{};
+            if (g_sl.dlssg_state(kViewport, st, nullptr) == sl::Result::eOk)
+                fprintf(stderr, "[framegen] DLSS: status 0x%X, %u frame(s) presented for the last one, %.0f MB\n",
+                        (unsigned)st.status, st.numFramesActuallyPresented, (double)st.estimatedVRAMUsageInBytes / 1048576.0);
+        }
+    }
     /* the next frame's: Reflex's sleep, then its simulation begins */
     g_sl.token = nullptr;
     if (g_sl.new_token(g_sl.token, nullptr) != sl::Result::eOk) g_sl.token = nullptr;
