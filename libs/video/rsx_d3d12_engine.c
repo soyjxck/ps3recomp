@@ -514,6 +514,9 @@ static ID3D12Resource* s_buf[ENG_MAX_BUFS]; static u32 s_buf_bytes[ENG_MAX_BUFS]
 static u32 s_buf_count, s_buf_free[ENG_MAX_BUFS], s_buf_free_count; static u8 s_buf_retired[ENG_MAX_BUFS];
 static EngStage s_stage[ENG_STAGE_POOL];
 static EngSubmit s_sub[ENG_MAX_SUBMITS];
+/* Taken to look for a free record, to set one live, and to deliver: the walker
+ * delivers, and so does the query fence's thread (eng_qa_main). */
+static SRWLOCK s_sub_lock = SRWLOCK_INIT;
 static u32 s_submit_seq;
 /* What one submit is made of: its records, and the stage chunks they point
  * into. The walker records one batch at a time (s_wb); the encoder's is s_eb.
@@ -2936,11 +2939,13 @@ static int eng_init(void* user, u32 width, u32 height)
 }
 
 static void eng_enc_stop(void);
+static void eng_qa_stop(void);
 static void eng_shutdown(void* user)
 {
     (void)user;
     eng_enc_stop();
     if (s_queue && s_fence) fence_wait(fence_signal());
+    eng_qa_stop();   /* the GPU is idle: what it holds lands, then it ends */
     eng_pso_list_shutdown();
     for (u32 i = 0; i < s_obj_count; i++) { RELEASE(s_obj[i].res); memset(&s_obj[i], 0, sizeof s_obj[i]); }
     s_obj_count = s_obj_free_count = s_retired_count = 0;
@@ -7083,9 +7088,12 @@ static EngRecord* eng_rec_new(void)
     return &s_wb->rec[s_rec_count++];
 }
 
-/* A completed submit: its query counts and the reports waiting on them. */
+/* A completed submit: its query counts and the reports waiting on them.
+ * Under s_sub_lock: whoever comes second finds them delivered, and a record
+ * is free only once its delivery is over. */
 static void eng_poll_submits(void)
 {
+    AcquireSRWLockExclusive(&s_sub_lock);
     for (;;) {
         /* Oldest first: a report rides on the submit open when the walker met
          * it, and the queries it counts may be in an earlier one, whose counts
@@ -7111,6 +7119,37 @@ static void eng_poll_submits(void)
         free(s->q_vis); free(s->reports);
         memset(s, 0, sizeof *s);
     }
+    ReleaseSRWLockExclusive(&s_sub_lock);
+}
+
+/* A free record for the next submit; with every one in flight, the oldest
+ * once it is done. Nobody else touches a record that is not live, so the
+ * walker fills it unlocked and sets it live with eng_sub_live. */
+static EngSubmit* eng_sub_take(void)
+{
+    for (int pass = 0;; pass++) {
+        int oldest = 0;
+        AcquireSRWLockExclusive(&s_sub_lock);
+        for (int i = 0; i < ENG_MAX_SUBMITS; i++) {
+            if (!s_sub[i].live) { ReleaseSRWLockExclusive(&s_sub_lock); return &s_sub[i]; }
+            if (s_sub[i].fence < s_sub[oldest].fence) oldest = i;
+        }
+        const u64 f = s_sub[oldest].fence;
+        if (pass) {   /* still in flight after its wait: a lost device; it is let go */
+            s_sub[oldest].live = 0;
+            ReleaseSRWLockExclusive(&s_sub_lock);
+            return &s_sub[oldest];
+        }
+        ReleaseSRWLockExclusive(&s_sub_lock);
+        fence_wait(f);
+        eng_poll_submits();
+    }
+}
+static void eng_sub_live(EngSubmit* sub)
+{
+    AcquireSRWLockExclusive(&s_sub_lock);
+    sub->live = 1;
+    ReleaseSRWLockExclusive(&s_sub_lock);
 }
 
 static void eng_dump_frame(u32 surface);
@@ -7585,15 +7624,7 @@ static void eng_submit(u32 present_surface, int wait)
     eng_poll_submits();
 
     /* The submit record: what completion has to deliver. */
-    EngSubmit* sub = NULL;
-    for (int i = 0; i < ENG_MAX_SUBMITS && !sub; i++) if (!s_sub[i].live) sub = &s_sub[i];
-    if (!sub) {   /* every slot in flight: wait for the oldest */
-        int oldest = 0;
-        for (int i = 1; i < ENG_MAX_SUBMITS; i++) if (s_sub[i].fence < s_sub[oldest].fence) oldest = i;
-        fence_wait(s_sub[oldest].fence);
-        eng_poll_submits();
-        sub = &s_sub[oldest];
-    }
+    EngSubmit* sub = eng_sub_take();
     memset(sub, 0, sizeof *sub);
     if (s_vis_npending) {
         sub->reports = (EngVisReport*)malloc(s_vis_npending * sizeof(EngVisReport));
@@ -7606,7 +7637,7 @@ static void eng_submit(u32 present_surface, int wait)
 
     if (s_enc_on && !present_surface && eng_enc_wanted()) {
         /* The encoder's to submit. */
-        sub->live = 1;
+        eng_sub_live(sub);
         s_pub_at = s_rec_count;
         WriteRelease(&s_wb->pub, (LONG)s_rec_count);
         WriteRelease(&s_wb->closed, 1);
@@ -7781,7 +7812,7 @@ static void eng_submit(u32 present_surface, int wait)
     }
 
     eng_batch_submit();
-    sub->live = 1;
+    eng_sub_live(sub);
     eng_stage_submitted(f);
     s_fence_value = f;
     s_rec_count = s_pub_at = 0;
@@ -7855,6 +7886,105 @@ static void eng_submit_and_wait(void* user, u32 reason)
 {
     (void)user; (void)reason;
     eng_submit(0, 1);
+}
+
+/* ---- the query fence without the wait (RSX_QUERY_ASYNC) --------------------
+ * rsx_draw_backend.submit_fenced: the query fence's submit goes to the GPU
+ * and the walker goes on. A thread of the engine's waits for it on an event
+ * of its own, delivers its reports and every earlier submit's
+ * (eng_poll_submits), then calls the draw engine back, which lands the
+ * title's label -- one job after another, in the order they came. Without
+ * that thread the wait is the walker's, as in submit_and_wait. */
+#define ENG_QA_JOBS 8
+typedef struct { u64 fence; void (*done)(void*); void* arg; } EngQaJob;
+static EngQaJob s_qa_job[ENG_QA_JOBS];
+static u32 s_qa_head, s_qa_tail;                 /* under s_qa_lock */
+static SRWLOCK s_qa_lock = SRWLOCK_INIT;
+static CONDITION_VARIABLE s_qa_cond = CONDITION_VARIABLE_INIT;   /* a job in, a job out, the end */
+static HANDLE s_qa_thread, s_qa_event;
+static volatile LONG s_qa_quit;
+static int s_qa_state;                           /* 0 not tried, 1 running, -1 could not start */
+
+/* Until the GPU is past v -- or the device is gone, or the end is asked for
+ * with work that will not finish: what is owed then lands as it stands. */
+static void eng_qa_wait(u64 v)
+{
+    while (!fence_done(v)) {
+        if (s_qa_event && SUCCEEDED(CALL(s_fence, SetEventOnCompletion, v, s_qa_event))) {
+            /* (an event a wait given up on set late: looked at again) */
+            if (WaitForSingleObject(s_qa_event, 2000) == WAIT_OBJECT_0) continue;
+        } else {
+            Sleep(1);
+        }
+        if (ReadAcquire(&s_qa_quit) || !s_ready || CALL0(s_dev, GetDeviceRemovedReason) != S_OK) return;
+    }
+}
+static DWORD WINAPI eng_qa_main(LPVOID arg)
+{
+    (void)arg;
+    AcquireSRWLockExclusive(&s_qa_lock);
+    for (;;) {
+        while (s_qa_head == s_qa_tail && !s_qa_quit)
+            SleepConditionVariableSRW(&s_qa_cond, &s_qa_lock, INFINITE, 0);
+        if (s_qa_head == s_qa_tail) break;       /* the end, with nothing owed */
+        const EngQaJob j = s_qa_job[s_qa_head % ENG_QA_JOBS];
+        ReleaseSRWLockExclusive(&s_qa_lock);
+        eng_qa_wait(j.fence);
+        eng_poll_submits();                      /* its reports, after every earlier submit's */
+        j.done(j.arg);
+        AcquireSRWLockExclusive(&s_qa_lock);
+        s_qa_head++;
+        WakeAllConditionVariable(&s_qa_cond);    /* a walker waiting for room */
+    }
+    ReleaseSRWLockExclusive(&s_qa_lock);
+    return 0;
+}
+static int eng_qa_start(void)
+{
+    if (s_qa_state) return s_qa_state > 0;
+    s_qa_state = -1;
+    s_qa_event = CreateEventA(NULL, FALSE, FALSE, NULL);
+    if (!s_qa_event) return 0;
+    s_qa_quit = 0; s_qa_head = s_qa_tail = 0;
+    s_qa_thread = CreateThread(NULL, 0, eng_qa_main, NULL, 0, NULL);
+    if (!s_qa_thread) { CloseHandle(s_qa_event); s_qa_event = NULL; return 0; }
+    SetThreadPriority(s_qa_thread, THREAD_PRIORITY_HIGHEST);   /* asleep but for a moment a fence */
+    s_qa_state = 1;
+    return 1;
+}
+/* After the GPU is idle: every job lands, then the thread ends. */
+static void eng_qa_stop(void)
+{
+    if (s_qa_thread) {
+        AcquireSRWLockExclusive(&s_qa_lock);
+        InterlockedExchange(&s_qa_quit, 1);
+        ReleaseSRWLockExclusive(&s_qa_lock);
+        WakeAllConditionVariable(&s_qa_cond);
+        WaitForSingleObject(s_qa_thread, INFINITE);
+        CloseHandle(s_qa_thread); s_qa_thread = NULL;
+    }
+    if (s_qa_event) { CloseHandle(s_qa_event); s_qa_event = NULL; }
+    s_qa_head = s_qa_tail = 0; s_qa_quit = 0; s_qa_state = 0;
+}
+static void eng_submit_fenced(void* user, void (*done)(void* arg), void* arg)
+{
+    (void)user;
+    if (!eng_qa_start()) { eng_submit(0, 1); done(arg); return; }
+    eng_submit(0, 0);
+    const u64 f = s_fence_value;                 /* this submit's; with nothing to submit, the last one's */
+    AcquireSRWLockExclusive(&s_qa_lock);
+    if (s_qa_head == s_qa_tail && fence_done(f)) {   /* nothing owed before it, and done: it lands now */
+        ReleaseSRWLockExclusive(&s_qa_lock);
+        eng_poll_submits();
+        done(arg);
+        return;
+    }
+    while (s_qa_tail - s_qa_head >= ENG_QA_JOBS) SleepConditionVariableSRW(&s_qa_cond, &s_qa_lock, INFINITE, 0);
+    EngQaJob* j = &s_qa_job[s_qa_tail % ENG_QA_JOBS];
+    j->fence = f; j->done = done; j->arg = arg;
+    s_qa_tail++;
+    ReleaseSRWLockExclusive(&s_qa_lock);
+    WakeAllConditionVariable(&s_qa_cond);
 }
 
 /* ---- readback and present -------------------------------------------------- */
@@ -8080,6 +8210,7 @@ static const rsx_draw_backend s_engine_backend = {
     .readback             = eng_readback,
     .hdr_plane_packed     = 1,
     .bind_vs_constants_prev = eng_bind_vs_constants_prev,
+    .submit_fenced        = eng_submit_fenced,
 };
 
 /* ---- public API -------------------------------------------------------------- */
@@ -8087,6 +8218,7 @@ static const rsx_draw_backend s_engine_backend = {
 static void eng_release_device(void)
 {
     eng_enc_stop();
+    eng_qa_stop();
     eng_present_thread_stop();
     if (s_swap && s_display == DISP_FULLSCREEN) CALL(s_swap, SetFullscreenState, FALSE, NULL);
     RELEASE(s_zero_cb); RELEASE(s_readback); s_readback_cap = 0; RELEASE(s_aux_alloc);

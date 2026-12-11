@@ -548,6 +548,9 @@ static EngStage s_stage[ENG_STAGE_POOL];
 static int s_chain[ENG_STAGE_POOL]; static u32 s_chain_n;   /* the chunks of the submit being built */
 static u32 s_chain_enc;             /* ... as many as what is being encoded names */
 static EngSubmit s_sub[ENG_MAX_SUBMITS];
+/* Taken to look for a free record, to set one live, and to deliver: the walker
+ * delivers, and so does the query fence's thread (eng_qa_main). */
+static SRWLOCK s_sub_lock = SRWLOCK_INIT;
 static u32 s_submit_seq;
 static u32 s_vs_cb_seq = ~0u, s_vs_cb_off, s_vs_cb_bytes;
 static u64 s_vis_count[ENG_VIS_SLOTS]; static u32 s_vis_next, s_vis_cur;
