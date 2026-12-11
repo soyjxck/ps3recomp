@@ -110,6 +110,11 @@ static void sys_process_is_stack(ppu_context* ctx)
  * unregistered context (bug); stamp a sentinel that matches no real thread. */
 #define LWM_SELF(ctx) ((uint32_t)(ctx)->thread_id ? (uint32_t)(ctx)->thread_id : 0x7FFFFFFEu)
 
+/* LWM_COUNT=1: the first 24 creates and destroys, then one in 50,000.
+ * Looked up once, as the other switches here are: a title makes and
+ * destroys lwmutexes by the thousand, and getenv walks the environment
+ * (the Windows CRT under its lock). */
+static int lwm_count_log(void) { static int v = -1; if (v < 0) v = getenv("LWM_COUNT") ? 1 : 0; return v; }
 struct LwmSlot;
 static struct LwmSlot* lwm_slot(uint32_t addr);   /* fwd (defined below) */
 static void lwm_release(struct LwmSlot* sl);
@@ -118,7 +123,7 @@ static void sys_lwmutex_create(ppu_context* ctx)
     uint32_t lwm  = (uint32_t)ctx->gpr[3];
     uint32_t attr = (uint32_t)ctx->gpr[4];
     { static long long _n=0; _n++;
-      if (getenv("LWM_COUNT") && (_n<=24 || (_n%50000)==0))
+      if (lwm_count_log() && (_n<=24 || (_n%50000)==0))
         fprintf(stderr, "[LWM] create #%lld lwm=0x%08X attr=0x%08X\n", _n, lwm, attr); }
     uint32_t protocol = attr ? vm_read32(attr + 0) : 0;
     /* sys_lwmutex_t.attribute is protocol | recursive (the two words of
@@ -266,11 +271,21 @@ static struct LwmSlot* lwm_slot(uint32_t addr)
  * alone, Drakengard 3's main thread spent ~17% of its time in lwm_acquire under
  * the heap's malloc/realloc in a Branch C fight, and 4% more broadcasting.
  *
+ * The consoles do the same. On the queue alone every contended lock sleeps on
+ * its thread's event, and on a console those are the Win32 shim's, every one
+ * of them under one process-wide mutex (runtime/platform/win32_compat.c):
+ * each sleep and each wake-up there takes that lock, which every other
+ * thread's events take too. The PlayStation 5 sleeps with
+ * _umtx_op(UMTX_OP_WAIT_UINT_PRIVATE), FreeBSD's futex (what its thread
+ * library builds mutexes on; the console's libkernel exports it); the Switch
+ * with svcWaitForAddress (WaitIfEqual) and svcSignalToAddress, the kernel's
+ * address arbiter (4.0.0 and up).
+ *
  * Any thread may release, and releasing a free lock does nothing. */
 #ifdef _WIN32
 #pragma comment(lib, "synchronization.lib")
 #endif
-#if defined(__linux__) || defined(__APPLE__)
+#if defined(__linux__) || defined(__APPLE__) || defined(__PROSPERO__) || defined(__SWITCH__)
 #define LWM_WORD 1        /* on the word first, the queue after LWM_FAIR_US */
 #else
 #define LWM_WORD 0
@@ -319,6 +334,45 @@ static inline void lwm_futex_wait(struct LwmSlot* sl, long long us)
 static inline void lwm_futex_wake(struct LwmSlot* sl)
 {
     __ulock_wake(LWM_UL_COMPARE_AND_WAIT | LWM_ULF_NO_ERRNO, (void*)&sl->state, 0);
+}
+#elif defined(__PROSPERO__)
+#include <sys/types.h>
+#include <sys/umtx.h>
+#include <time.h>
+enum { LWM_FAIR_US = 1000 };
+/* The wait compares an unsigned int: the word's low half, as on Linux. A
+ * relative timeout on the monotonic clock (the _umtx_time form: its size in
+ * uaddr, the time in uaddr2). */
+static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__, "the wait is on the low half of the state word");
+static inline void lwm_futex_wait(struct LwmSlot* sl, long long us)
+{
+    struct _umtx_time t;
+    t._timeout.tv_sec = (time_t)(us / 1000000);
+    t._timeout.tv_nsec = (long)(us % 1000000) * 1000;
+    t._flags = 0;
+    t._clockid = CLOCK_MONOTONIC;
+    _umtx_op((void*)&sl->state, UMTX_OP_WAIT_UINT_PRIVATE, 2, (void*)(uintptr_t)sizeof t, &t);
+}
+static inline void lwm_futex_wake(struct LwmSlot* sl)
+{
+    _umtx_op((void*)&sl->state, UMTX_OP_WAKE_PRIVATE, 1, nullptr, nullptr);
+}
+#elif defined(__SWITCH__)
+enum { LWM_FAIR_US = 1000 };
+/* libnx's (switch/kernel/svc.h), declared here so that this file does not
+ * take in its whole namespace (Mutex, Thread, Event...). The wait compares 32
+ * bits: the word's low half. */
+extern "C" uint32_t svcWaitForAddress(void* address, uint32_t arb_type, int64_t value, int64_t timeout);
+extern "C" uint32_t svcSignalToAddress(void* address, uint32_t signal_type, int32_t value, int32_t count);
+enum : uint32_t { LWM_ARB_WAIT_IF_EQUAL = 2, LWM_SIGNAL = 0 };
+static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__, "the wait is on the low half of the state word");
+static inline void lwm_futex_wait(struct LwmSlot* sl, long long us)
+{
+    svcWaitForAddress((void*)&sl->state, LWM_ARB_WAIT_IF_EQUAL, 2, (int64_t)us * 1000);   /* nanoseconds */
+}
+static inline void lwm_futex_wake(struct LwmSlot* sl)
+{
+    svcSignalToAddress((void*)&sl->state, LWM_SIGNAL, 0, 1);
 }
 #endif
 static inline void lwm_qlock(struct LwmSlot* sl)
@@ -761,6 +815,9 @@ extern "C" uint32_t ps3_mmapper_block_size(uint32_t mem_id)
     return (i < 256) ? s_mm_sizes[i] : 0;
 }
 
+/* PS3_MEMTRACE=1: each allocation in the log. Looked up once. */
+static int mm_trace(void) { static int v = -1; if (v < 0) v = getenv("PS3_MEMTRACE") ? 1 : 0; return v; }
+
 static uint32_t mmapper_new_id(uint32_t size)
 {
     uint32_t id = s_mmapper_next_id++;
@@ -773,7 +830,7 @@ static void sys_mmapper_allocate_memory(ppu_context* ctx)
     uint32_t size       = (uint32_t)ctx->gpr[3];
     uint32_t mem_id_ptr = (uint32_t)ctx->gpr[5];
     uint32_t id         = mmapper_new_id(size);
-    if (getenv("PS3_MEMTRACE"))
+    if (mm_trace())
         fprintf(stderr, "[mmapper] allocate_memory(size=0x%X flags=0x%llX id_ptr=0x%X) -> id 0x%X\n",
                 size, (unsigned long long)ctx->gpr[4], mem_id_ptr, id);
     if (mem_id_ptr) vm_write32(mem_id_ptr, id);
@@ -787,7 +844,7 @@ static void sys_mmapper_allocate_memory_from_container(ppu_context* ctx)
     uint32_t size = (uint32_t)ctx->gpr[3];
     uint32_t mem_id_ptr = (uint32_t)ctx->gpr[6];
     uint32_t id = mmapper_new_id(size);
-    if (getenv("PS3_MEMTRACE"))
+    if (mm_trace())
         fprintf(stderr, "[mmapper] alloc_from_container(size=0x%X cid=0x%X flags=0x%llX id_ptr=0x%X) -> id 0x%X\n",
                 size, (uint32_t)ctx->gpr[4], (unsigned long long)ctx->gpr[5], mem_id_ptr, id);
     if (mem_id_ptr) vm_write32(mem_id_ptr, id);
@@ -799,7 +856,7 @@ static void crt_ok(ppu_context* ctx) { ctx->gpr[3] = 0; }
 static void sys_lwmutex_destroy_counted(ppu_context* ctx)
 {
     { static long long _n=0; _n++;
-      if (getenv("LWM_COUNT") && (_n<=24 || (_n%50000)==0))
+      if (lwm_count_log() && (_n<=24 || (_n%50000)==0))
         fprintf(stderr, "[LWM] destroy #%lld lwm=0x%08X r4=0x%08X r5=0x%08X\n", _n,
                 (uint32_t)ctx->gpr[3], (uint32_t)ctx->gpr[4], (uint32_t)ctx->gpr[5]); }
     ctx->gpr[3] = 0;
