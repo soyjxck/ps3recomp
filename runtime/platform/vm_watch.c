@@ -6,9 +6,28 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* How long a page the guest wrote stays unwatched before it is armed again:
+ * 2 s, or, adaptive, longer for a page written again soon after (2, 10, 30,
+ * 60 s by its streak), which saves faults where a fault costs much (an
+ * Android phone). PS3RECOMP_WATCH_QUARANTINE = adaptive | fixed; adaptive by
+ * default on Android only: on a Steam Deck the longer quarantines cost about 6%
+ * in a heavy scene, the pages' textures and vertices being hashed at every use
+ * instead of watched, more than the faults saved. Read at vm_watch_init. */
+static int s_quar_adaptive;
+
+static void wp_quar_mode(void)
+{
+    const char* e = getenv("PS3RECOMP_WATCH_QUARANTINE");
+#ifdef __ANDROID__
+    s_quar_adaptive = !(e && !strcmp(e, "fixed"));
+#else
+    s_quar_adaptive = e && !strcmp(e, "adaptive");
+#endif
+}
+
 static uint32_t wp_quar_ms(uint8_t streak)
 {
-    if (streak <= 1) return 2000u;
+    if (streak <= 1 || !s_quar_adaptive) return 2000u;
     if (streak == 2) return 10000u;
     if (streak == 3) return 30000u;
     return 60000u;
@@ -42,6 +61,7 @@ void vm_watch_init(uint8_t* base, uint64_t size)
     if (!s_gen || !s_prot || !s_quar || !s_streak) return;
     s_base = base; s_size = size;
     { const char* e = getenv("RSX_TEX_WATCH"); s_on = !(e && *e == '0'); }
+    wp_quar_mode();
 }
 
 int vm_watch_available(void) { return s_on; }
@@ -303,6 +323,7 @@ void vm_watch_init(uint8_t* base, uint64_t size)
     if (!s_gen || !s_prot || !s_quar || !s_streak) return;
     s_base = base; s_size = size;
     { const char* e = getenv("RSX_TEX_WATCH"); s_on = !(e && *e == '0'); }
+    wp_quar_mode();
 }
 
 int vm_watch_available(void) { return s_on; }
