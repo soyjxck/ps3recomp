@@ -2088,14 +2088,19 @@ static int eng_hdr_format_ok(VkFormat f)
     return (fp.optimalTilingFeatures & need) == need;
 }
 
+/* The window's surface made again (an SDL window: Linux, Android, after a
+ * resume or a lost surface). Only SDL can make one again: on Windows' own
+ * window and a console's display the surface is kept, and the swap chain is
+ * made again on it (0), as it always was -- destroying it there would leave
+ * nothing to present to for the rest of the run. */
 static int eng_recreate_surface(void)
 {
+#if !defined(_WIN32) && !defined(PS3RECOMP_VULKAN_ENGINE_CONSOLE)
     for (u32 i = 0; i < 8; i++)
         if (s_swap_view[i]) { vkDestroyImageView(s_dev, s_swap_view[i], NULL); s_swap_view[i] = VK_NULL_HANDLE; }
     if (s_swap) { vkDestroySwapchainKHR(s_dev, s_swap, NULL); s_swap = VK_NULL_HANDLE; }
     s_swap_n = 0;
     if (s_surface) { vkDestroySurfaceKHR(s_inst, s_surface, NULL); s_surface = VK_NULL_HANDLE; }
-#if !defined(_WIN32) && !defined(PS3RECOMP_VULKAN_ENGINE_CONSOLE)
     if (!s_hwnd || !SDL_Vulkan_CreateSurface(s_hwnd, s_inst, NULL, &s_surface)) {
         static int logged = 0;
         if (!logged) {
@@ -2108,7 +2113,7 @@ static int eng_recreate_surface(void)
     }
     return 0;
 #else
-    return -1;
+    return s_surface ? 0 : -1;
 #endif
 }
 
