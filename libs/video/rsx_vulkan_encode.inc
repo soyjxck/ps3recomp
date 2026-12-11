@@ -1615,7 +1615,6 @@ static void eng_submit(u32 present_surface, int wait)
     /* Present: the surface blitted to the swap chain image. */
     u32 img_index = 0; int presenting = 0;
     VkResult ar = VK_SUCCESS;
-    int tried_swap = 0;
     if (present_surface && !s_headless) {
         EngObj* src = eng_owner(present_surface);
         if (src) {
@@ -1624,16 +1623,42 @@ static void eng_submit(u32 present_surface, int wait)
 #if !defined(_WIN32) && !defined(PS3RECOMP_VULKAN_ENGINE_CONSOLE)
             fg_resume = __atomic_exchange_n(&s_fg_resume, 0, __ATOMIC_ACQ_REL);
 #endif
-            if (!s_swap || !s_surface || fg_resume) {
-                vkDeviceWaitIdle(s_dev);
-                eng_swapchain_create_ex(!s_surface || fg_resume);
-                tried_swap = 1;
+            if (fg_resume) {
+                /* Back from the background: the window's surface is (or is
+                 * about to be) a new one, and SDL may not have it yet. The
+                 * old chain stays up until a chain over the new surface exists;
+                 * the first try waits a moment for SDL to see it. */
+                s_surface_lost = 1;
+                s_surface_next_try = eng_now_ms() + 150.0;
+            }
+            if ((s_surface_lost || s_chain_stale || !s_swap || !s_surface) &&
+                eng_now_ms() >= s_surface_next_try) {
+                /* Nothing here waits for the queue: a present the window no
+                 * longer consumes never signals, and the walker would park in
+                 * vkDeviceWaitIdle for good (a frozen picture, sound playing
+                 * on). Our own timeline fences drain GPU work instead, and a
+                 * surface that is not there yet costs only this try. */
+                const int anew = s_surface_lost || !s_surface;
+                if (eng_swapchain_create_ex(anew) == 0) {
+                    s_surface_lost = s_chain_stale = 0;
+                } else {
+                    if (anew) s_surface_lost = 1;
+                    s_chain_stale = 1;
+                    s_surface_next_try = eng_now_ms() + 250.0;
+                }
             }
         }
-        if (src && s_swap) {
-            ar = vkAcquireNextImageKHR(s_dev, s_swap, 2000000000ull, s_sem_acq[s_slot], VK_NULL_HANDLE, &img_index);
-            if (ar < 0) {
-                /* Leave this frame unpresented; the chain is rebuilt below. */
+        if (src && s_swap && !s_surface_lost && !s_chain_stale) {
+            /* A quarter of a second, not two: a surface the compositor is not
+             * consuming must not hold the walker, and with no image this frame
+             * is left unpresented and the next one asks again. */
+            ar = vkAcquireNextImageKHR(s_dev, s_swap, 250000000ull, s_sem_acq[s_slot], VK_NULL_HANDLE, &img_index);
+            if (ar == VK_ERROR_SURFACE_LOST_KHR) {
+                s_surface_lost = 1;
+            } else if (ar == VK_ERROR_OUT_OF_DATE_KHR) {
+                s_chain_stale = 1;
+            } else if (ar < 0) {
+                s_chain_stale = 1;
             } else if (ar == VK_SUCCESS || ar == VK_SUBOPTIMAL_KHR) {
                 presenting = 1;
                 /* RSX_AA=fxaa first, at the frame's size; then, scaling
@@ -1798,22 +1823,15 @@ static void eng_submit(u32 present_surface, int wait)
             remake = w > 0 && h > 0 && (w != s_swap_win_w || h != s_swap_win_h);
         }
 #endif
-        const int recreate_surface =
-            ar == VK_ERROR_SURFACE_LOST_KHR || pr == VK_ERROR_SURFACE_LOST_KHR ||
-            (ar < 0 && ar != VK_ERROR_OUT_OF_DATE_KHR) ||
-            (pr < 0 && pr != VK_ERROR_OUT_OF_DATE_KHR);
-        if (remake || recreate_surface) {
-            vkDeviceWaitIdle(s_dev);
-            eng_swapchain_create_ex(recreate_surface);
+        if (pr == VK_ERROR_SURFACE_LOST_KHR) {
+            s_surface_lost = 1;   /* a new surface, then a chain over it */
+        } else if (remake) {
+            /* Out of date, suboptimal, or a present that failed: remake the
+             * chain at the next present (over the same surface when that one
+             * is still good). No wait here: see the acquire above. */
+            s_chain_stale = 1;
         }
         if (f > ENG_INFLIGHT) fence_wait(f - ENG_INFLIGHT);
-    } else if (present_surface && !s_headless && !tried_swap && (s_swap || ar < 0 || !s_surface)) {
-        const int recreate_surface =
-            ar == VK_ERROR_SURFACE_LOST_KHR ||
-            (ar < 0 && ar != VK_ERROR_OUT_OF_DATE_KHR) ||
-            !s_surface;
-        vkDeviceWaitIdle(s_dev);
-        eng_swapchain_create_ex(recreate_surface);
     }
     if (wait || (present_surface && s_headless)) fence_wait(f);
     if (s_dropped) {
@@ -2088,27 +2106,23 @@ static int eng_hdr_format_ok(VkFormat f)
     return (fp.optimalTilingFeatures & need) == need;
 }
 
-/* The window's surface made again (an SDL window: Linux, Android, after a
- * resume or a lost surface). Only SDL can make one again: on Windows' own
- * window and a console's display the surface is kept, and the swap chain is
- * made again on it (0), as it always was -- destroying it there would leave
- * nothing to present to for the rest of the run. */
+/* Make the window's surface into s_surface_new, leaving the chain's own
+ * surface and images alone until a new chain is made from it. A window that is
+ * not there yet (the app in the background, or its surface not made again)
+ * must not cost the chain that is still up: this is tried again from the next
+ * present, and the old chain presents in the meantime. */
 static int eng_recreate_surface(void)
 {
+    if (s_surface_new) { vkDestroySurfaceKHR(s_inst, s_surface_new, NULL); s_surface_new = VK_NULL_HANDLE; }
 #if !defined(_WIN32) && !defined(PS3RECOMP_VULKAN_ENGINE_CONSOLE)
-    for (u32 i = 0; i < 8; i++)
-        if (s_swap_view[i]) { vkDestroyImageView(s_dev, s_swap_view[i], NULL); s_swap_view[i] = VK_NULL_HANDLE; }
-    if (s_swap) { vkDestroySwapchainKHR(s_dev, s_swap, NULL); s_swap = VK_NULL_HANDLE; }
-    s_swap_n = 0;
-    if (s_surface) { vkDestroySurfaceKHR(s_inst, s_surface, NULL); s_surface = VK_NULL_HANDLE; }
-    if (!s_hwnd || !SDL_Vulkan_CreateSurface(s_hwnd, s_inst, NULL, &s_surface)) {
+    if (!s_hwnd || !SDL_Vulkan_CreateSurface(s_hwnd, s_inst, NULL, &s_surface_new)) {
         static int logged = 0;
         if (!logged) {
             logged = 1;
             fprintf(stderr, "[RSX vulkan] SDL_Vulkan_CreateSurface on resume: %s\n",
                     s_hwnd ? SDL_GetError() : "no window");
         }
-        s_surface = VK_NULL_HANDLE;
+        s_surface_new = VK_NULL_HANDLE;
         return -1;
     }
     return 0;
@@ -2117,24 +2131,47 @@ static int eng_recreate_surface(void)
 #endif
 }
 
+static void eng_swapchain_discard_new_surface(int made_surface)
+{
+    if (made_surface && s_surface_new) {
+        vkDestroySurfaceKHR(s_inst, s_surface_new, NULL);
+        s_surface_new = VK_NULL_HANDLE;
+    }
+}
+
+static void eng_swapchain_destroy_old(void)
+{
+    for (u32 i = 0; i < 8; i++)
+        if (s_swap_view[i]) { vkDestroyImageView(s_dev, s_swap_view[i], NULL); s_swap_view[i] = VK_NULL_HANDLE; }
+    if (s_swap) { vkDestroySwapchainKHR(s_dev, s_swap, NULL); s_swap = VK_NULL_HANDLE; }
+    s_swap_n = 0;
+}
+
 static int eng_swapchain_create_ex(int recreate_surface)
 {
-    if (recreate_surface) {
+    VkSurfaceKHR surf = s_surface;
+    int made_surface = 0;
+    if (recreate_surface || !surf) {
         if (eng_recreate_surface() != 0) return -1;
+        surf = s_surface_new;
+        made_surface = 1;
     }
-    if (!s_surface) return -1;
+    if (!surf) return -1;
     VkSurfaceCapabilitiesKHR caps;
-    if (vkGetPhysicalDeviceSurfaceCapabilitiesKHR(s_phys, s_surface, &caps) != VK_SUCCESS) {
-#if defined(__ANDROID__)
-        if (!recreate_surface && eng_recreate_surface() == 0 &&
-            vkGetPhysicalDeviceSurfaceCapabilitiesKHR(s_phys, s_surface, &caps) == VK_SUCCESS)
-            goto have_caps;
-#endif
-        return -1;
+    if (vkGetPhysicalDeviceSurfaceCapabilitiesKHR(s_phys, surf, &caps) != VK_SUCCESS) {
+        /* The surface we had is gone (Android destroyed it while the app was
+         * away): make the window's, and try that one. */
+        if (made_surface || eng_recreate_surface() != 0) {
+            eng_swapchain_discard_new_surface(made_surface);
+            return -1;
+        }
+        surf = s_surface_new;
+        made_surface = 1;
+        if (vkGetPhysicalDeviceSurfaceCapabilitiesKHR(s_phys, surf, &caps) != VK_SUCCESS) {
+            eng_swapchain_discard_new_surface(made_surface);
+            return -1;
+        }
     }
-#if defined(__ANDROID__)
-have_caps:
-#endif
     if (caps.currentExtent.width == 0xFFFFFFFFu) {
         /* The surface leaves the size to the swap chain (Wayland): the window's, in pixels. */
         int w = (int)s_win_w, h = (int)s_win_h;
@@ -2158,7 +2195,7 @@ have_caps:
     s_swap_unturned = 0;
     if (pre != VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR &&
         (caps.supportedTransforms & VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR)) {
-        const VkExtent2D surf = caps.currentExtent;
+        const VkExtent2D turned_ext = caps.currentExtent;
         int w = 0, h = 0;
         if (s_hwnd) SDL_GetWindowSizeInPixels(s_hwnd, &w, &h);
         s_swap_win_w = w; s_swap_win_h = h;
@@ -2174,17 +2211,23 @@ have_caps:
             logged_t = (u32)pre; logged_w = caps.currentExtent.width; logged_h = caps.currentExtent.height;
             fprintf(stderr, "[RSX vulkan] the surface is turned (transform 0x%x, %ux%u); the swap chain is %ux%u, "
                             "unturned, for the compositor to turn\n",
-                    (unsigned)pre, surf.width, surf.height, caps.currentExtent.width, caps.currentExtent.height);
+                    (unsigned)pre, turned_ext.width, turned_ext.height, caps.currentExtent.width, caps.currentExtent.height);
         }
         pre = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
         s_swap_unturned = 1;
     }
 #endif
-    if (caps.currentExtent.width == 0 || caps.currentExtent.height == 0) return -1;   /* minimised */
-    u32 nf = 0; vkGetPhysicalDeviceSurfaceFormatsKHR(s_phys, s_surface, &nf, NULL);
-    if (!nf) return -1;
+    if (caps.currentExtent.width == 0 || caps.currentExtent.height == 0) {   /* minimised */
+        eng_swapchain_discard_new_surface(made_surface);
+        return -1;
+    }
+    u32 nf = 0; vkGetPhysicalDeviceSurfaceFormatsKHR(s_phys, surf, &nf, NULL);
+    if (!nf) {
+        eng_swapchain_discard_new_surface(made_surface);
+        return -1;
+    }
     VkSurfaceFormatKHR fmts[64]; if (nf > 64) nf = 64;
-    vkGetPhysicalDeviceSurfaceFormatsKHR(s_phys, s_surface, &nf, fmts);
+    vkGetPhysicalDeviceSurfaceFormatsKHR(s_phys, surf, &nf, fmts);
     VkSurfaceFormatKHR sf = fmts[0];
     for (u32 i = 0; i < nf; i++)
         if ((fmts[i].format == VK_FORMAT_B8G8R8A8_UNORM || fmts[i].format == VK_FORMAT_R8G8B8A8_UNORM) &&
@@ -2220,9 +2263,9 @@ have_caps:
                                         : "the driver offers no HDR swap chain here");
         }
     }
-    u32 npm = 0; vkGetPhysicalDeviceSurfacePresentModesKHR(s_phys, s_surface, &npm, NULL);
+    u32 npm = 0; vkGetPhysicalDeviceSurfacePresentModesKHR(s_phys, surf, &npm, NULL);
     VkPresentModeKHR pms[16]; if (npm > 16) npm = 16;
-    vkGetPhysicalDeviceSurfacePresentModesKHR(s_phys, s_surface, &npm, pms);
+    vkGetPhysicalDeviceSurfacePresentModesKHR(s_phys, surf, &npm, pms);
     VkPresentModeKHR pm = VK_PRESENT_MODE_FIFO_KHR;
     if (!s_vsync) {
         for (u32 i = 0; i < npm; i++) if (pms[i] == VK_PRESENT_MODE_IMMEDIATE_KHR) pm = pms[i];
@@ -2230,10 +2273,17 @@ have_caps:
     }
     if (!(caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_DST_BIT)) {
         fprintf(stderr, "[RSX vulkan] the swap chain cannot be a blit destination\n");
+        eng_swapchain_discard_new_surface(made_surface);
         return -1;
     }
+    /* The chain being replaced may still have a blit of this GPU's in flight.
+     * Drain our own timeline fences (they signal when the GPU work finishes)
+     * rather than vkDeviceWaitIdle: vkDeviceWaitIdle also waits for presents,
+     * and a present the window no longer consumes never finishes. */
+    if (s_swap) fence_wait(s_fence_value);
+
     VkSwapchainCreateInfoKHR ci = { VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR };
-    ci.surface = s_surface;
+    ci.surface = surf;
     ci.minImageCount = caps.minImageCount < 3 ? 3 : caps.minImageCount;
     if (caps.maxImageCount && ci.minImageCount > caps.maxImageCount) ci.minImageCount = caps.maxImageCount;
     ci.imageFormat = sf.format; ci.imageColorSpace = sf.colorSpace;
@@ -2244,12 +2294,35 @@ have_caps:
     ci.preTransform = pre;
     ci.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
     ci.presentMode = pm; ci.clipped = VK_TRUE;
-    ci.oldSwapchain = s_swap;
+
     VkSwapchainKHR sw = VK_NULL_HANDLE;
-    if (vkCreateSwapchainKHR(s_dev, &ci, NULL, &sw) != VK_SUCCESS) return -1;
-    for (u32 i = 0; i < 8; i++)
-        if (s_swap_view[i]) { vkDestroyImageView(s_dev, s_swap_view[i], NULL); s_swap_view[i] = VK_NULL_HANDLE; }
-    if (s_swap) vkDestroySwapchainKHR(s_dev, s_swap, NULL);
+    VkResult cr = VK_SUCCESS;
+    if (made_surface) {
+        /* surf is a new VkSurfaceKHR (s_surface_new != s_surface). Destroy the
+         * old views, old swapchain, and old surface (in that order) after
+         * draining GPU fences, then create the new chain with oldSwapchain =
+         * VK_NULL_HANDLE. */
+        eng_swapchain_destroy_old();
+        if (s_surface) { vkDestroySurfaceKHR(s_inst, s_surface, NULL); s_surface = VK_NULL_HANDLE; }
+        ci.oldSwapchain = VK_NULL_HANDLE;
+        cr = vkCreateSwapchainKHR(s_dev, &ci, NULL, &sw);
+        if (cr != VK_SUCCESS) {
+            eng_swapchain_discard_new_surface(1);
+            return -1;
+        }
+        s_surface = s_surface_new;
+        s_surface_new = VK_NULL_HANDLE;
+    } else {
+        ci.oldSwapchain = s_swap;
+        cr = vkCreateSwapchainKHR(s_dev, &ci, NULL, &sw);
+        if (cr != VK_SUCCESS && ci.oldSwapchain) {
+            eng_swapchain_destroy_old();
+            ci.oldSwapchain = VK_NULL_HANDLE;
+            cr = vkCreateSwapchainKHR(s_dev, &ci, NULL, &sw);
+        }
+        if (cr != VK_SUCCESS) return -1;
+        eng_swapchain_destroy_old();
+    }
     s_swap = sw;
     s_swap_fmt = sf.format; s_swap_ext = caps.currentExtent;
     s_swap_n = 8;
@@ -2734,10 +2807,20 @@ static void eng_pc_save(u32* saved_gen)
     const u32 dirty = __atomic_load_n(&s_pc_dirty, __ATOMIC_ACQUIRE);
     if (dirty == *saved_gen || !s_pipeline_cache || !s_pc_path[0]) return;
     size_t sz = 0;
-    if (vkGetPipelineCacheData(s_dev, s_pipeline_cache, &sz, NULL) != VK_SUCCESS || !sz) return;
+    AcquireSRWLockShared(&s_pc_lock);
+    if (!s_pipeline_cache ||
+        vkGetPipelineCacheData(s_dev, s_pipeline_cache, &sz, NULL) != VK_SUCCESS || !sz) {
+        ReleaseSRWLockShared(&s_pc_lock);
+        return;
+    }
     void* buf = malloc(sz);
-    if (!buf) return;
-    if (vkGetPipelineCacheData(s_dev, s_pipeline_cache, &sz, buf) == VK_SUCCESS && sz) {
+    if (!buf) {
+        ReleaseSRWLockShared(&s_pc_lock);
+        return;
+    }
+    const VkResult gr = vkGetPipelineCacheData(s_dev, s_pipeline_cache, &sz, buf);
+    ReleaseSRWLockShared(&s_pc_lock);
+    if (gr == VK_SUCCESS && sz) {
         char tmp[1120];
         snprintf(tmp, sizeof tmp, "%s.tmp", s_pc_path);
         FILE* f = fopen(tmp, "wb");
@@ -2816,7 +2899,12 @@ static void eng_release_device(void)
         eng_warmup_stop();
         vkDeviceWaitIdle(s_dev);
         eng_pc_saver_stop();
-        if (s_pipeline_cache) { vkDestroyPipelineCache(s_dev, s_pipeline_cache, NULL); s_pipeline_cache = VK_NULL_HANDLE; }
+        if (s_pipeline_cache) {
+            AcquireSRWLockExclusive(&s_pc_lock);
+            vkDestroyPipelineCache(s_dev, s_pipeline_cache, NULL);
+            s_pipeline_cache = VK_NULL_HANDLE;
+            ReleaseSRWLockExclusive(&s_pc_lock);
+        }
         if (s_depth_pso) vkDestroyPipeline(s_dev, s_depth_pso, NULL);
         if (s_depth_pack_pso) vkDestroyPipeline(s_dev, s_depth_pack_pso, NULL);
         if (s_point_sampler) vkDestroySampler(s_dev, s_point_sampler, NULL);
@@ -2851,9 +2939,15 @@ static void eng_release_device(void)
         vkDestroyDevice(s_dev, NULL);
     }
     if (s_surface) vkDestroySurfaceKHR(s_inst, s_surface, NULL);
+    if (s_surface_new) { vkDestroySurfaceKHR(s_inst, s_surface_new, NULL); s_surface_new = VK_NULL_HANDLE; }
     if (s_dbg && vkDestroyDebugUtilsMessengerEXT) vkDestroyDebugUtilsMessengerEXT(s_inst, s_dbg, NULL);
     vkDestroyInstance(s_inst, NULL);
     s_inst = VK_NULL_HANDLE; s_dev = VK_NULL_HANDLE; s_surface = VK_NULL_HANDLE; s_swap = VK_NULL_HANDLE;
+    s_swap_n = 0;
+    s_surface_lost = s_chain_stale = 0; s_surface_next_try = 0.0;
+#if !defined(_WIN32) && !defined(PS3RECOMP_VULKAN_ENGINE_CONSOLE)
+    s_fg_resume = 0;
+#endif
     rsx_hdr_display_release();
 #ifdef _WIN32
     if (s_hwnd) { DestroyWindow(s_hwnd); s_hwnd = NULL; }

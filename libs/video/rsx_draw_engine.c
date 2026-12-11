@@ -1967,6 +1967,41 @@ static int eng_tex_watch_arm(u32 location, u32 offset, u32 span, u64* stamp)
     return unwatched == 0;
 }
 
+static int eng_tex_guest_range(const eng_texture* t, u32* ea_out, u32* span_out)
+{
+    if (!t || !t->span) return 0;
+    u32 offset = t->offset;
+    u32 span = t->span;
+    if (rsx_tiling_active())
+        rsx_tiling_footprint(t->location, offset, span, &offset, &span);
+    if (!span) return 0;
+    const u32 ea = cellGcmResolveLocated(t->location == RSX_LOCATION_LOCAL, offset);
+    if (!ea) return 0;
+    *ea_out = ea;
+    *span_out = span;
+    return 1;
+}
+
+static void eng_tex_watch_unarm_evicted(const eng_texture* old)
+{
+    if (s_guest_reader || !eng_tex_watch_on()) return;
+    u32 old_ea = 0, old_span = 0;
+    if (!eng_tex_guest_range(old, &old_ea, &old_span)) return;
+    const u64 pg = (u64)vm_watch_page_size();
+    const u64 old_p0 = (u64)old_ea / pg;
+    const u64 old_p1 = ((u64)old_ea + old_span - 1u) / pg;
+    for (u32 i = 0; i < g.n_textures; i++) {
+        const eng_texture* c = &g.textures[i];
+        if (!c->handle) continue;
+        u32 c_ea = 0, c_span = 0;
+        if (!eng_tex_guest_range(c, &c_ea, &c_span)) continue;
+        const u64 c_p0 = (u64)c_ea / pg;
+        const u64 c_p1 = ((u64)c_ea + c_span - 1u) / pg;
+        if (old_p0 <= c_p1 && c_p0 <= old_p1) return;
+    }
+    vm_watch_unarm(old_ea, old_span);
+}
+
 /* A texture of which some pages cannot be protected.
  *
  * Its memory rarely starts or ends at a page's edge, and what lies beside it
@@ -2188,6 +2223,8 @@ static u32 eng_texture_slot(u32 location, u32 offset, u32 fmt, u32 w, u32 h,
 
     u32 index;
     u32 evicted = 0;
+    eng_texture old_tex;
+    int had_old = 0;
     if (g.n_textures < ENG_MAX_TEXTURES) {
         index = g.n_textures++;
     } else {
@@ -2195,7 +2232,9 @@ static u32 eng_texture_slot(u32 location, u32 offset, u32 fmt, u32 w, u32 h,
         for (u32 i = 1; i < g.n_textures; i++)
             if (g.textures[i].last_use_serial < g.textures[index].last_use_serial)
                 index = i;
-        evicted = g.textures[index].handle;
+        old_tex = g.textures[index];
+        had_old = 1;
+        evicted = old_tex.handle;
     }
 
     {   /* the new entry: its own block, the hit's pointer above is NULL here */
@@ -2220,6 +2259,7 @@ static u32 eng_texture_slot(u32 location, u32 offset, u32 fmt, u32 w, u32 h,
         s_tex_open[index].n = 0;
         s_tex_gen++;
         if (evicted) eng_tex_index_rebuild(); else eng_tex_index_add(index);
+        if (had_old) eng_tex_watch_unarm_evicted(&old_tex);
     }
     return e.handle;
     }
@@ -6880,8 +6920,14 @@ void rsx_draw_engine_shutdown(void)
     s_churn_on = 0;
     if (g.ready && g.be->submit_and_wait)
         g.be->submit_and_wait(g.be->user, RSX_BE_FLUSH_SHUTDOWN);
-    for (u32 i = 0; i < g.n_textures; i++)
+    for (u32 i = 0; i < g.n_textures; i++) {
         if (g.textures[i].handle) g.be->texture_release(g.be->user, g.textures[i].handle);
+        if (!s_guest_reader && eng_tex_watch_on()) {
+            u32 ea = 0, span = 0;
+            if (eng_tex_guest_range(&g.textures[i], &ea, &span))
+                vm_watch_unarm(ea, span);
+        }
+    }
     for (u32 i = 0; i < g.n_pipelines; i++)
         if (g.pipelines[i].handle) g.be->pipeline_release(g.be->user, g.pipelines[i].handle);
     for (u32 i = 0; i < g.n_surfaces; i++)

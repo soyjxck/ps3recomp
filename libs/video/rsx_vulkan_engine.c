@@ -424,9 +424,23 @@ static int s_swap_unturned, s_swap_win_w, s_swap_win_h;
 #if !defined(_WIN32) && !defined(PS3RECOMP_VULKAN_ENGINE_CONSOLE)
 static int s_fg_resume;
 #endif
+/* The swap chain's surface: a new one is made beside the one in use, and the
+ * old chain is handed over as oldSwapchain (on the same surface) or destroyed
+ * after draining our timeline fences via fence_wait(s_fence_value)
+ * (rsx_vulkan_encode.inc, eng_swapchain_create_ex). s_surface_lost and
+ * s_chain_stale say which of the two a present has to remake; frames are
+ * still rendered and submitted while they are set. */
+static VkSurfaceKHR s_surface_new;
+static int s_surface_lost, s_chain_stale;
+static double s_surface_next_try;
 static VkPipelineCache s_pipeline_cache;
 static u32 s_pc_dirty;
 static char s_pc_path[1100];
+/* Pipeline cache reader-writer lock (SRWLOCK on Windows; pthread_rwlock_t on
+ * POSIX/Android via win32_compat.h): shared around vkCreateGraphicsPipelines
+ * and vkGetPipelineCacheData so warmup threads and background saves run in
+ * parallel; exclusive around vkDestroyPipelineCache. */
+static SRWLOCK s_pc_lock = SRWLOCK_INIT;
 static VkImageLayout s_swap_layout[8];
 static VkSemaphore s_sem_acq[ENG_FRAMES], s_sem_done[8];
 static VkSemaphore s_timeline; static u64 s_fence_value;
@@ -1987,7 +2001,9 @@ static VkPipeline eng_build_pso(const EngPipeline* p, int cls, VkShaderModule fs
     gi.pRasterizationState = &rz; gi.pMultisampleState = &ms; gi.pDepthStencilState = &ds;
     gi.pColorBlendState = &cb; gi.pDynamicState = &dy; gi.layout = s_pl;
     VkPipeline pso = VK_NULL_HANDLE;
+    AcquireSRWLockShared(&s_pc_lock);
     const VkResult r = vkCreateGraphicsPipelines(s_dev, s_pipeline_cache, 1, &gi, NULL, &pso);
+    ReleaseSRWLockShared(&s_pc_lock);
     if (r != VK_SUCCESS) {
         static int n = 0;
         if (n < 16 && ++n) fprintf(stderr, "[rsx engine/vulkan] pipeline failed: %d\n", (int)r);
