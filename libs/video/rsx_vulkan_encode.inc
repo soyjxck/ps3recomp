@@ -2153,15 +2153,21 @@ static int eng_swapchain_create_ex(int recreate_surface)
     int made_surface = 0;
     if (recreate_surface || !surf) {
         if (eng_recreate_surface() != 0) return -1;
-        surf = s_surface_new;
-        made_surface = 1;
+        /* Windows' own window and a console's display keep their surface
+         * (eng_recreate_surface: 0, no new one): the chain is made again on it */
+        if (s_surface_new) {
+            surf = s_surface_new;
+            made_surface = 1;
+        } else {
+            surf = s_surface;
+        }
     }
     if (!surf) return -1;
     VkSurfaceCapabilitiesKHR caps;
     if (vkGetPhysicalDeviceSurfaceCapabilitiesKHR(s_phys, surf, &caps) != VK_SUCCESS) {
         /* The surface we had is gone (Android destroyed it while the app was
          * away): make the window's, and try that one. */
-        if (made_surface || eng_recreate_surface() != 0) {
+        if (made_surface || eng_recreate_surface() != 0 || !s_surface_new) {   /* (none new: nothing else to try) */
             eng_swapchain_discard_new_surface(made_surface);
             return -1;
         }
