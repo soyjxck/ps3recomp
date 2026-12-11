@@ -1454,7 +1454,7 @@ static void spu_async_run(spu_async_job* j)
     free(j);
 }
 
-#if defined(_WIN32) || defined(__APPLE__)
+#if defined(_WIN32) || defined(__APPLE__) || defined(__PROSPERO__)
 static int spu_image_interactive(int image_id);   /* below */
 #endif
 #ifdef _WIN32
@@ -1688,8 +1688,9 @@ static spu_async_job* spu_pool_next(spu_pool_worker* w, int just_ran)
 /* SPU_QOS_INTERACTIVE=<image id>[,...]: those images' tasks run at
  * THREAD_PRIORITY_HIGHEST, or user-interactive QoS -- an audio mixer, which
  * must finish each block in time however busy the rest of the machine is (see
- * PPU_QOS_INTERACTIVE in sys_ppu_thread.c). */
-#if defined(_WIN32) || defined(__APPLE__)
+ * PPU_QOS_INTERACTIVE in sys_ppu_thread.c). On the PlayStation 5, HIGHEST of
+ * its real-time priorities (runtime/platform/ps5/ps5_host.c). */
+#if defined(_WIN32) || defined(__APPLE__) || defined(__PROSPERO__)
 static int spu_image_interactive(int image_id)
 {
     const char* list = getenv("SPU_QOS_INTERACTIVE");
@@ -1767,6 +1768,11 @@ static void* spu_pool_thread(void* p)
                            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) != 0;
         spu_async_run(j);
         if (raised) SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
+#elif defined(__PROSPERO__)
+        extern int ps3_ps5_thread_priority(int level);
+        const int raised = spu_image_interactive(j->image_id) && ps3_ps5_thread_priority(THREAD_PRIORITY_HIGHEST) >= 0;
+        spu_async_run(j);
+        if (raised) (void)ps3_ps5_thread_priority(THREAD_PRIORITY_NORMAL);
 #elif defined(__APPLE__)
         qos_class_t qos_was = QOS_CLASS_DEFAULT;
         int qos_raised = 0;

@@ -42,6 +42,7 @@
 
 #include "../host_console.h"
 #include "../console_prof.h"
+#include "../ps3_stdio.h"
 
 #include <ps5platform/fp.h>
 #include <ps5platform/kernel.h>
@@ -50,6 +51,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <sched.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -88,7 +90,6 @@ void ps3_console_init(const char* title)
     snprintf(before, sizeof before, "%s%s.before.log", ps3_console_data_dir(), title && *title ? title : "ps3recomp");
     (void)rename(path, before);
     if (freopen(path, "w", stdout)) {
-        setvbuf(stdout, NULL, _IOLBF, 0);
         chmod(path, 0666);   /* the FTP server is another process: it has to be let in */
         s_log_open = 1;
     }
@@ -97,13 +98,20 @@ void ps3_console_init(const char* title)
     fprintf(stderr, "content %s, data %s: %s\n", ps3_console_content_dir(), ps3_console_data_dir(),
             s_data_why ? s_data_why : "");
     fflush(stderr);
+    /* Buffered from here, as a desktop's log is from its main: 64 KiB a
+     * stream, written out every 50 ms by a thread of its own, on abort and
+     * on a crash (runtime/platform/ps3_stdio.c), and when the title ends
+     * (ps3_console_exit). ppu_run's call used to be the first, and until then
+     * the log went out a line at a time, a system call for each on the thread
+     * that printed it; that call now applies the settings read since. */
+    ps3_stdio_init();
 }
 
 /* host_console.h. The kernel log is read with a debugger's tools; the log
  * file is fetched with what copied the title over. From here both streams are
- * the one that writes the file, a line at a time, so their lines stay in the
- * order they were written (two streams on one file would each write at its
- * own place). The kernel log keeps what was said before this. */
+ * the one that writes the file, so their lines stay in the order they were
+ * written (two streams on one file would each write at its own place). The
+ * kernel log keeps what was said before this. */
 void ps3_console_log_stderr(void)
 {
     if (!s_log_open) return;
@@ -224,7 +232,82 @@ size_t ps3_console_thread_stack(size_t requested)
     return requested > cap ? cap : requested;
 }
 
-void ps3_console_thread_enter(void) { ps5_fp_ieee(); }
+/* A thread's priority, for the THREAD_PRIORITY_* levels of the Win32 shim
+ * (win32_compat.c's SetThreadPriority comes here) and the sound's threads.
+ * The console's numbers: 256 the highest, 767 the lowest, 700 what a PS4
+ * title's threads get (scePthreadSetprio, rtprio_thread under it). A
+ * title's threads are real-time: a ready thread runs before every lower one
+ * on its processor, with no aging, so only threads that sleep between short
+ * bursts are raised (the sound's: PPU_QOS_INTERACTIVE, SPU_QOS_INTERACTIVE,
+ * the mixer and the output's feeder). The levels are steps from the priority
+ * the title's threads start at, read from the first thread that asks before
+ * it changes its own: ABOVE_NORMAL 25 above it, HIGHEST 50 (700 -> 650,
+ * where PS4 homebrew ports put their busiest threads), TIME_CRITICAL 300
+ * (-> 400, their sound's); below normal the same steps down, IDLE the
+ * lowest. Nothing has measured the console's own threads in a title (the
+ * driver's, the sound service's): the first line this writes says where a
+ * title's threads start, which is what the steps are taken from. Only the
+ * calling thread: libkernel takes the target's lock to change another
+ * thread's, and a target that starves while holding it stalls the caller.
+ * PS3_PS5_PRIORITIES=0 leaves every thread where it started, to compare.
+ * A new thread takes its creator's priority, so once a thread has been
+ * raised every thread the runtime starts is put back to the others' first
+ * (ps3_console_thread_enter): a sound thread that starts a worker does not
+ * give it its own place.
+ * Returns the priority the thread runs at now, or -1 when nothing changed. */
+int scePthreadGetprio(pthread_t thread, int* prio);
+int scePthreadSetprio(pthread_t thread, int prio);
+
+#define PS5_PRIO_HIGHEST  256
+#define PS5_PRIO_LOWEST   767
+
+static int s_prio_on = -1;   /* PS3_PS5_PRIORITIES, read at the first call */
+static int s_prio_base;      /* the threads' own priority, 0 until a thread has asked for one */
+
+int ps3_ps5_thread_priority(int level)
+{
+    if (s_prio_on < 0) {
+        const char* e = getenv("PS3_PS5_PRIORITIES");
+        s_prio_on = (e && e[0] == '0') ? 0 : 1;
+    }
+    if (!s_prio_on) return -1;
+    pthread_t self = pthread_self();
+    int base = __atomic_load_n(&s_prio_base, __ATOMIC_ACQUIRE);
+    if (!base) {
+        int now = 0;
+        if (scePthreadGetprio(self, &now) != 0 || now < PS5_PRIO_HIGHEST || now > PS5_PRIO_LOWEST) {
+            fprintf(stderr, "[ps5-thread] the thread's priority cannot be read: priorities left alone\n");
+            s_prio_on = 0;
+            return -1;
+        }
+        int expect = 0;
+        if (__atomic_compare_exchange_n(&s_prio_base, &expect, now, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+            fprintf(stderr, "[ps5-thread] threads start at priority %d (256 highest, 767 lowest)\n", now);
+        base = __atomic_load_n(&s_prio_base, __ATOMIC_ACQUIRE);
+    }
+    int prio;
+    if      (level >= 15) prio = base - 300;   /* THREAD_PRIORITY_TIME_CRITICAL */
+    else if (level >= 2)  prio = base - 50;    /* HIGHEST */
+    else if (level == 1)  prio = base - 25;    /* ABOVE_NORMAL */
+    else if (level == 0)  prio = base;
+    else if (level == -1) prio = base + 25;    /* BELOW_NORMAL */
+    else if (level > -15) prio = base + 50;    /* LOWEST */
+    else                  prio = PS5_PRIO_LOWEST;   /* IDLE */
+    if (prio < PS5_PRIO_HIGHEST) prio = PS5_PRIO_HIGHEST;
+    if (prio > PS5_PRIO_LOWEST) prio = PS5_PRIO_LOWEST;
+    return scePthreadSetprio(self, prio) == 0 ? prio : -1;
+}
+
+void ps3_console_thread_enter(void)
+{
+    ps5_fp_ieee();
+    /* back to the threads' own priority, should its creator have been raised
+     * (nothing to do, and no call, before any thread has been) */
+    const int base = __atomic_load_n(&s_prio_base, __ATOMIC_ACQUIRE);
+    int now = 0;
+    if (base && s_prio_on > 0 && scePthreadGetprio(pthread_self(), &now) == 0 && now != base)
+        (void)scePthreadSetprio(pthread_self(), base);
+}
 
 /* The stacks themselves. The C library takes a stack it is asked to size from
  * flexible memory, which a few dozen guest threads would use up: these are

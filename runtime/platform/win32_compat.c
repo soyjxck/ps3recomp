@@ -457,6 +457,13 @@ static void apply_priority(pthread_t pt, DWORD tid, int level, int is_self)
     if (is_self) tid = (DWORD)syscall(SYS_gettid);
     if (tid) setpriority(PRIO_PROCESS, (id_t)tid, nice);
     (void)pt;
+#elif defined(__PROSPERO__)
+    /* The console's real-time priorities, the calling thread's only
+     * (runtime/platform/ps5/ps5_host.c says why and how the levels map). A
+     * thread made suspended gets its level from the trampoline, on itself. */
+    extern int ps3_ps5_thread_priority(int level);
+    if (is_self) (void)ps3_ps5_thread_priority(level);
+    (void)pt; (void)tid;
 #else
     (void)pt; (void)tid; (void)level; (void)is_self;
 #endif
@@ -519,11 +526,13 @@ static void* thread_trampoline(void* p)
     int prio = t->priority; DWORD_PTR aff = t->affinity;
     pthread_mutex_unlock(&s_lock);
 
+#ifdef PS3RECOMP_HOST_CONSOLE
+    /* the floating-point state lifted code expects; before the priority, which
+     * a console may put back to its threads' own here (ps5_host.c) */
+    ps3_console_thread_enter();
+#endif
     if (prio != THREAD_PRIORITY_NORMAL) apply_priority(pthread_self(), t->tid, prio, 1);
     if (aff) apply_affinity(pthread_self(), t->tid, aff);
-#ifdef PS3RECOMP_HOST_CONSOLE
-    ps3_console_thread_enter();   /* the floating-point state lifted code expects */
-#endif
 
     DWORD rc = t->fn ? t->fn(t->arg) : (DWORD)t->fn_crt(t->arg);
     t_current_thread = NULL;

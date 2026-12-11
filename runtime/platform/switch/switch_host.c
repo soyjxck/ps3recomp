@@ -28,6 +28,7 @@
 #if defined(__SWITCH__)
 
 #include "../host_console.h"
+#include "../ps3_stdio.h"
 #include "../win32_compat.h"
 #include "../../../include/ps3emu/vm_watch.h"   /* vm_commit_reserved */
 #include "switch_vm.h"
@@ -114,8 +115,14 @@ void ps3_console_init(const char* title)
     s_log_fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0666);
     devoptab_list[STD_OUT] = &s_log_dev;
     devoptab_list[STD_ERR] = &s_log_dev;
-    setvbuf(stdout, NULL, _IOLBF, 0);
-    setvbuf(stderr, NULL, _IOLBF, 0);
+    /* Buffered from here, as a desktop's log is from its main: 64 KiB a
+     * stream, written out every 50 ms by a thread of its own, on abort and on
+     * a crash (runtime/platform/ps3_stdio.c; switch_posix.c passes a fault on
+     * to the handlers that flush), on svcBreak and at exit (below). ppu_run's
+     * call used to be the first, and until then every line was a write (and
+     * a debug-output call) of its own. log_write's sync to the card stays: at
+     * most every 250 ms, now once for many lines. */
+    ps3_stdio_init();
 
     u64 total = 0, used = 0;
     svcGetInfo(&total, InfoType_TotalMemorySize, CUR_PROCESS_HANDLE, 0);
@@ -210,6 +217,12 @@ Result __wrap_svcBreak(u32 reason, uintptr_t address, uintptr_t size)
             n += snprintf(line + n, sizeof line - (size_t)n, " +0x%lx", (unsigned long)(bt.pc[i] - base));
         if (n < (int)sizeof line - 1) line[n++] = '\n';
         sw_say(line, n);
+        if (s_log_fd >= 0) fsync(s_log_fd);
+        /* Then what the streams still hold, by the flush thread. After the
+         * report is on the card: the broken lock may be one the flush takes
+         * (a stream's, or the Win32 shim's that wakes the thread). The thread
+         * is given a second. */
+        ps3_stdio_flush_crash();
         if (s_log_fd >= 0) fsync(s_log_fd);
     }
     return __real_svcBreak(reason, address, size);

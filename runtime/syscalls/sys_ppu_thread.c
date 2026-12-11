@@ -308,6 +308,26 @@ static void* ppu_host_thread_proc(void* param)
           }
           list = end ? end + 1 : NULL;
       } }
+#elif defined(__PROSPERO__)
+    /* The same on the PlayStation 5, whose threads are real-time: HIGHEST is
+     * 50 steps above the others (runtime/platform/ps5/ps5_host.c). */
+    { extern int ps3_ps5_thread_priority(int level);
+      const char* list = getenv("PPU_QOS_INTERACTIVE");
+      while (list && *list) {
+          const char* end = strchr(list, ',');
+          const size_t n = end ? (size_t)(end - list) : strlen(list);
+          if (n && strncmp(info->name, list, n) == 0) {
+              const int prio = ps3_ps5_thread_priority(THREAD_PRIORITY_HIGHEST);
+              if (prio >= 0)
+                  fprintf(stderr, "[THREAD %llu] \"%s\" runs at priority %d\n",
+                          (unsigned long long)info->ctx.thread_id, info->name, prio);
+              else
+                  fprintf(stderr, "[THREAD %llu] \"%s\" keeps its priority\n",
+                          (unsigned long long)info->ctx.thread_id, info->name);
+              break;
+          }
+          list = end ? end + 1 : NULL;
+      } }
 #endif
 
     fprintf(stderr, "[THREAD %llu] host thread started, entry=0x%08llX hosttid=%lu\n",
