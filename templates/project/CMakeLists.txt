@@ -285,8 +285,16 @@ endif()
 #   - /bigobj on MSVC. A single lifted file routinely passes the 65,536-section
 #     limit of the default object format.
 if(MSVC)
-    set_source_files_properties(${RECOMP_SOURCES} PROPERTIES
-        COMPILE_OPTIONS "/w;/bigobj")
+    # clang-cl: contraction off by name (/clang:), as it ignores a bare
+    # -ffp-contract=off and fuses wherever the target has FMA; cl.exe never
+    # contracts.
+    if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+        set_source_files_properties(${RECOMP_SOURCES} PROPERTIES
+            COMPILE_OPTIONS "/w;/bigobj;/clang:-ffp-contract=off")
+    else()
+        set_source_files_properties(${RECOMP_SOURCES} PROPERTIES
+            COMPILE_OPTIONS "/w;/bigobj")
+    endif()
 else()
     set_source_files_properties(${RECOMP_SOURCES} PROPERTIES
         COMPILE_OPTIONS "-w;-ffp-contract=off")

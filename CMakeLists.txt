@@ -634,6 +634,15 @@ endif()
 # Compiler flags
 # ---------------------------------------------------------------------------
 if(CMAKE_C_COMPILER_ID MATCHES "Clang|GNU")
+    # clang-cl (MSVC set, the id Clang) takes clang's own -f options only
+    # through /clang:. A bare -ffp-contract=off is "unknown argument ignored"
+    # there, and clang-cl fuses a*b+c into one instruction by default wherever
+    # the target has FMA.
+    if(MSVC)
+        set(_ps3_fp_contract_off "/clang:-ffp-contract=off")
+    else()
+        set(_ps3_fp_contract_off "-ffp-contract=off")
+    endif()
     target_compile_options(ps3recomp_runtime PRIVATE
         -Wall -Wextra -Wno-unused-parameter
         -fno-strict-aliasing
@@ -642,7 +651,7 @@ if(CMAKE_C_COMPILER_ID MATCHES "Clang|GNU")
         # result came from separate multiplies and adds; arm64 has FMA in
         # the base ISA and Clang fuses by default there. A PPC fmadd is
         # spelt as one where the lifter means one.
-        -ffp-contract=off
+        ${_ps3_fp_contract_off}
         # Explicit, because the per-config defaults cannot be trusted: this
         # tree's caches carry CMAKE_C_FLAGS_RELEASE="" and CMAKE_CXX_FLAGS_RELEASE="",
         # and clang-cl with no /O flag compiles at /Od -- a "Release" runtime
