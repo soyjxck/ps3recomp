@@ -1393,8 +1393,12 @@ static void eng_encode_end(void)
 
 /* ---- submit ------------------------------------------------------------------------- */
 
+/* A completed submit: its query counts and the reports waiting on them.
+ * Under s_sub_lock: whoever comes second finds them delivered, and a record
+ * is free only once its delivery is over. */
 static void eng_poll_submits(void)
 {
+    AcquireSRWLockExclusive(&s_sub_lock);
     for (;;) {
         EngSubmit* s = NULL;
         for (int i = 0; i < ENG_MAX_SUBMITS; i++)
@@ -1418,6 +1422,37 @@ static void eng_poll_submits(void)
         free(s->q_vis); free(s->reports);
         memset(s, 0, sizeof *s);
     }
+    ReleaseSRWLockExclusive(&s_sub_lock);
+}
+
+/* A free record for the next submit; with every one in flight, the oldest
+ * once it is done. Nobody else touches a record that is not live, so the
+ * walker fills it unlocked and sets it live with eng_sub_live. */
+static EngSubmit* eng_sub_take(void)
+{
+    for (int pass = 0;; pass++) {
+        int oldest = 0;
+        AcquireSRWLockExclusive(&s_sub_lock);
+        for (int i = 0; i < ENG_MAX_SUBMITS; i++) {
+            if (!s_sub[i].live) { ReleaseSRWLockExclusive(&s_sub_lock); return &s_sub[i]; }
+            if (s_sub[i].fence < s_sub[oldest].fence) oldest = i;
+        }
+        const u64 f = s_sub[oldest].fence;
+        if (pass) {   /* still in flight after its wait: a lost device; it is let go */
+            s_sub[oldest].live = 0;
+            ReleaseSRWLockExclusive(&s_sub_lock);
+            return &s_sub[oldest];
+        }
+        ReleaseSRWLockExclusive(&s_sub_lock);
+        fence_wait(f);
+        eng_poll_submits();
+    }
+}
+static void eng_sub_live(EngSubmit* sub, u64 fence)
+{
+    AcquireSRWLockExclusive(&s_sub_lock);
+    sub->fence = fence; sub->live = 1;
+    ReleaseSRWLockExclusive(&s_sub_lock);
 }
 
 /* A submit's command buffer, on the next slot, opened. */
@@ -1759,15 +1794,7 @@ static void eng_submit(u32 present_surface, int wait)
         s_stats_submits++; s_stats_records += s_rec_count; s_stats_queries += s_q_used;
     }
 
-    EngSubmit* sub = NULL;
-    for (int i = 0; i < ENG_MAX_SUBMITS && !sub; i++) if (!s_sub[i].live) sub = &s_sub[i];
-    if (!sub) {
-        int oldest = 0;
-        for (int i = 1; i < ENG_MAX_SUBMITS; i++) if (s_sub[i].fence < s_sub[oldest].fence) oldest = i;
-        fence_wait(s_sub[oldest].fence);
-        eng_poll_submits();
-        sub = &s_sub[oldest];
-    }
+    EngSubmit* sub = eng_sub_take();
     memset(sub, 0, sizeof *sub);
     sub->q_slot = s_slot; sub->q_count = s_q_used; sub->waited = wait;
     if (s_q_used) { sub->q_vis = (u32*)malloc(s_q_used * sizeof(u32)); if (sub->q_vis) memcpy(sub->q_vis, s_q_vis, s_q_used * sizeof(u32)); else sub->q_count = 0; }
@@ -1800,7 +1827,7 @@ static void eng_submit(u32 present_surface, int wait)
         if (sr == VK_ERROR_DEVICE_LOST) s_ready = 0;
     }
     s_slot_fence[s_slot] = f;
-    sub->fence = f; sub->live = 1;
+    eng_sub_live(sub, f);
     eng_stage_submitted(f);
     s_rec_count = 0; s_fed_base = s_fed; s_cmd_open = 0;
     s_copy_n = s_copied = s_copy_fed = 0;
@@ -1844,6 +1871,105 @@ static void eng_submit(u32 present_surface, int wait)
 }
 
 static void eng_submit_and_wait(void* user, u32 reason) { (void)user; (void)reason; eng_submit(0, 1); }
+
+/* ---- the query fence without the wait (RSX_QUERY_ASYNC) ------------------------------
+ * rsx_draw_backend.submit_fenced: the query fence's submit goes to the GPU and
+ * the walker goes on. A thread of the engine's waits for it on the timeline,
+ * delivers its reports and every earlier submit's (eng_poll_submits), then
+ * calls the draw engine back, which lands the title's label -- one job after
+ * another, in the order they came. Without that thread the wait is the
+ * walker's, as in submit_and_wait. */
+#define ENG_QA_JOBS 8
+typedef struct { u64 fence; void (*done)(void*); void* arg; } EngQaJob;
+static EngQaJob s_qa_job[ENG_QA_JOBS];
+static u32 s_qa_head, s_qa_tail;                 /* under s_qa_lock */
+static SRWLOCK s_qa_lock = SRWLOCK_INIT;
+static CONDITION_VARIABLE s_qa_cond = CONDITION_VARIABLE_INIT;   /* a job in, a job out, the end */
+static HANDLE s_qa_thread;
+static volatile LONG s_qa_quit;
+static int s_qa_state;                           /* 0 not tried, 1 running, -1 could not start */
+
+/* Until the GPU is past v -- or the device is lost, or the end is asked for
+ * with work that will not finish: what is owed then lands as it stands. A
+ * console looks at the timeline as fence_wait does (fence_poll), not the
+ * walker's time though. */
+static void eng_qa_wait(u64 v)
+{
+    if (fence_done(v)) return;
+    LARGE_INTEGER qf, q0; QueryPerformanceFrequency(&qf); QueryPerformanceCounter(&q0);
+    if (fence_poll(v, q0, qf)) return;
+    VkSemaphoreWaitInfo wi = { VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO };
+    wi.semaphoreCount = 1; wi.pSemaphores = &s_timeline; wi.pValues = &v;
+    for (;;) {
+        const VkResult r = vkWaitSemaphores(s_dev, &wi, 2000000000ull);
+        if (r != VK_TIMEOUT) return;             /* done, or a lost device */
+        if (__atomic_load_n(&s_qa_quit, __ATOMIC_ACQUIRE) || !s_ready) return;
+    }
+}
+static DWORD WINAPI eng_qa_main(LPVOID arg)
+{
+    (void)arg;
+    AcquireSRWLockExclusive(&s_qa_lock);
+    for (;;) {
+        while (s_qa_head == s_qa_tail && !s_qa_quit)
+            SleepConditionVariableSRW(&s_qa_cond, &s_qa_lock, INFINITE, 0);
+        if (s_qa_head == s_qa_tail) break;       /* the end, with nothing owed */
+        const EngQaJob j = s_qa_job[s_qa_head % ENG_QA_JOBS];
+        ReleaseSRWLockExclusive(&s_qa_lock);
+        eng_qa_wait(j.fence);
+        eng_poll_submits();                      /* its reports, after every earlier submit's */
+        j.done(j.arg);
+        AcquireSRWLockExclusive(&s_qa_lock);
+        s_qa_head++;
+        WakeAllConditionVariable(&s_qa_cond);    /* a walker waiting for room */
+    }
+    ReleaseSRWLockExclusive(&s_qa_lock);
+    return 0;
+}
+static int eng_qa_start(void)
+{
+    if (s_qa_state) return s_qa_state > 0;
+    s_qa_state = -1;
+    s_qa_quit = 0; s_qa_head = s_qa_tail = 0;
+    s_qa_thread = CreateThread(NULL, 0, eng_qa_main, NULL, 0, NULL);
+    if (!s_qa_thread) return 0;
+    SetThreadPriority(s_qa_thread, THREAD_PRIORITY_HIGHEST);   /* asleep but for a moment a fence */
+    s_qa_state = 1;
+    return 1;
+}
+/* After the GPU is idle: every job lands, then the thread ends. */
+static void eng_qa_stop(void)
+{
+    if (s_qa_thread) {
+        AcquireSRWLockExclusive(&s_qa_lock);
+        InterlockedExchange(&s_qa_quit, 1);
+        ReleaseSRWLockExclusive(&s_qa_lock);
+        WakeAllConditionVariable(&s_qa_cond);
+        WaitForSingleObject(s_qa_thread, INFINITE);
+        CloseHandle(s_qa_thread); s_qa_thread = NULL;
+    }
+    s_qa_head = s_qa_tail = 0; s_qa_quit = 0; s_qa_state = 0;
+}
+static void eng_submit_fenced(void* user, void (*done)(void* arg), void* arg)
+{
+    (void)user;
+    if (!eng_qa_start()) { eng_submit(0, 1); done(arg); return; }
+    eng_submit(0, 0);
+    const u64 f = s_fence_value;                 /* this submit's; with nothing to submit, the last one's */
+    AcquireSRWLockExclusive(&s_qa_lock);
+    if (s_qa_head == s_qa_tail && fence_done(f)) {   /* nothing owed before it, and done: it lands now */
+        ReleaseSRWLockExclusive(&s_qa_lock);
+        eng_poll_submits();
+        done(arg);
+        return;
+    }
+    while (s_qa_tail - s_qa_head >= ENG_QA_JOBS) SleepConditionVariableSRW(&s_qa_cond, &s_qa_lock, INFINITE, 0);
+    EngQaJob* j = &s_qa_job[s_qa_tail % ENG_QA_JOBS];
+    j->fence = f; j->done = done; j->arg = arg;
+    s_qa_tail++;
+    ReleaseSRWLockExclusive(&s_qa_lock);
+    WakeAllConditionVariable(&s_qa_cond);
+}
 
 /* ---- readback and present ------------------------------------------------------------- */
 
@@ -2042,6 +2168,7 @@ static const rsx_draw_backend s_engine_backend = {
     .present              = eng_present,
     .readback             = eng_readback,
     .hdr_plane_packed     = 1,
+    .submit_fenced        = eng_submit_fenced,
 };
 
 /* ---- device ---------------------------------------------------------------------------- */
@@ -2772,6 +2899,7 @@ static void eng_shutdown(void* user)
     eng_late_copies(s_late_made);
     free(s_late_ring); s_late_ring = NULL; s_late_on = -1;
     if (s_dev) vkDeviceWaitIdle(s_dev);
+    eng_qa_stop();   /* the GPU is idle: what it holds lands, then it ends */
     eng_copy_psos_free();
     eng_views_collect();
     for (u32 i = 0; i < s_obj_count; i++) if (s_obj[i].kind) eng_obj_destroy(&s_obj[i]);
@@ -2900,6 +3028,7 @@ static void eng_pc_saver_stop(void) {}
 
 static void eng_release_device(void)
 {
+    eng_qa_stop();
     if (!s_inst) return;
     if (s_dev) {
         eng_warmup_stop();
