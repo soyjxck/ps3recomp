@@ -2795,6 +2795,64 @@ static void release_surfaces(void)
 
 #include "rsx_draw_engine.h"
 #include "rsx_present_thread.h"
+#include "rsx_present_pace.h"
+#include <math.h>
+#import <QuartzCore/CABase.h>
+
+/* A drawable onto a command buffer, paced (rsx_present_pace.h): with a
+ * frame-rate cap the frames reach the present unevenly. Each is presented
+ * with presentDrawable:afterMinimumDuration: the spacing the schedule keeps
+ * (the cap's period, a hair less): the frame before stays on screen at least
+ * that long, and the display's own refreshes decide the rest. Nothing waits
+ * on this thread, which goes on walking the command buffer. Measured on an
+ * M1 Pro (120 Hz ProMotion, 60 fps cap, v-sync on, Ch.0 combat, two
+ * rounds each, RSX_PRESENT_SHOWN_LOG): the time between frames on screen
+ * varied 1.34 ms instead of 3.83, and 2.0% of frames were more than 15% off
+ * the one before instead of 30.8%, at the same frame rate (58.2 fps against
+ * 57.6). PS3RECOMP_METAL_PACE=attime: presentDrawable:atTime: on
+ * the schedule's own times instead (no better than none there: a time just
+ * after a refresh waits for the next). RSX_PRESENT_PACE=0 turns pacing off;
+ * RSX_PRESENT_PACE_LOG=1 reports the schedule. */
+/* RSX_PRESENT_SHOWN_LOG=1: every 2 s, when the frames really reached the
+ * screen (the drawables' presentedTime): their spacing, how much it varies,
+ * the share more than 15% off the one before, and the frames never shown.
+ * What the eye sees, with the pacing on or off. */
+static void eng_note_presented(double t)
+{
+    static double last, next, s1, s2, prev;
+    static unsigned n, big, dropped;
+    if (t <= 0.0) { dropped++; return; }
+    if (last > 0.0) {
+        const double iv = t - last;
+        if (iv > 0.0 && iv < 0.25) {
+            n++; s1 += iv; s2 += iv * iv;
+            if (prev > 0.0 && (iv > 1.15 * prev || iv < 0.87 * prev)) big++;
+            prev = iv;
+        }
+    }
+    last = t;
+    if (t >= next && n > 1) {
+        const double m = s1 / n, sd = sqrt(fabs(s2 / n - m * m));
+        fprintf(stderr, "[rsx metal] shown: %u frames %.2f ms apart, vary %.2f ms, %u%% over 15%% off the one before; %u not shown\n",
+                n, m * 1e3, sd * 1e3, (unsigned)(100.0 * big / n + 0.5), dropped);
+        next = t + 2.0;
+        n = big = dropped = 0; s1 = s2 = 0.0;
+    }
+}
+static void eng_present_paced(id<MTLCommandBuffer> cb, id<CAMetalDrawable> drawable)
+{
+    static int shown_log = -1;
+    if (shown_log < 0) { const char* e = getenv("RSX_PRESENT_SHOWN_LOG"); shown_log = e && *e && *e != '0'; }
+    if (shown_log)
+        [drawable addPresentedHandler:^(id<MTLDrawable> d) { eng_note_presented(d.presentedTime); }];
+    static int mindur = -1;
+    if (mindur < 0) { const char* e = getenv("PS3RECOMP_METAL_PACE"); mindur = !(e && !strcmp(e, "attime")); }
+    const double later = rsx_present_pace_defer();
+    const double spacing = mindur ? rsx_present_pace_spacing() : 0.0;
+    if (spacing > 0.0) [cb presentDrawable:drawable afterMinimumDuration:spacing * 0.98];
+    else if (later > 0.0 && !mindur) [cb presentDrawable:drawable atTime:CACurrentMediaTime() + later];
+    else [cb presentDrawable:drawable];
+}
 
 /* Textures share the table with targets, views and per-draw copies, and a
  * released one keeps its slot until the command buffer that may use it is
@@ -8368,7 +8426,7 @@ static void eng_encode_and_commit(id<MTLTexture> present_dst)
             s_eng_plane_drawn = 0;
             if (staging) s_eng_present_staged = 1;
         }
-        if (drawable) [cb presentDrawable:drawable];
+        if (drawable) eng_present_paced(cb, drawable);
         if (ft_e0) ps3_ft_span(PS3_FT_GPU_ENCODE, 0, present_dst ? 1u : 0u, ft_nrec, ft_e0, ps3_ft_now());
         if (fence_done) {
             /* The query fence: reports, then the label, once this and every
@@ -8757,7 +8815,7 @@ static int eng_pt_show(void *user, uint32_t slot, rsx_present_show_timing *timin
         }
         const int copied = eng_pt_copy(cb, src, dst);
         if (drawable) {
-            [cb presentDrawable:drawable];
+            eng_present_paced(cb, drawable);
             dispatch_semaphore_t sem = s_pt_inflight;
             [cb addCompletedHandler:^(id<MTLCommandBuffer> done) { (void)done; dispatch_semaphore_signal(sem); }];
         }

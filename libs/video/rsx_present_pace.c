@@ -21,6 +21,9 @@ static volatile int s_host_on = 0;          /* what the host asked for */
 static volatile float s_host_period = 0.0f; /* the spacing it named, seconds; 0 unknown */
 static volatile int s_hurry = 0;            /* show the frame that is being held now */
 static int s_env = -1;                      /* RSX_PRESENT_PACE: -1 unread, 0 off, 1 on, 2 unset */
+static int s_defer;                         /* in rsx_present_pace_defer: plan, do not wait */
+static double s_defer_wait;                 /* what it planned: seconds from the arrival */
+static volatile double s_spacing;           /* the period it schedules by (rsx_present_pace_spacing) */
 static int s_log = 0;
 
 void rsx_present_pace_enable(int on) { s_host_on = on ? 1 : 0; }
@@ -144,7 +147,7 @@ void rsx_present_pace(void)
     static unsigned rep_n, rep_late, rep_cut, rep_free, rep_in_big, rep_out_big;
     static double prev_in, prev_out;
 
-    if (!rsx_present_pace_on()) { last = 0.0; return; }
+    if (!rsx_present_pace_on()) { last = 0.0; s_spacing = 0.0; return; }
 
     const double a = now_s();
     const double d = a - last;
@@ -190,6 +193,7 @@ void rsx_present_pace(void)
         period += (med - period) * 0.2;
     }
 
+    s_spacing = free_run ? 0.0 : period;
     double w = 0.0, target = 0.0;
     int late = 0, cut = 0;
     if (free_run) {
@@ -213,9 +217,10 @@ void rsx_present_pace(void)
         w = due - a;
         if (w <= 0.0) { due = a; w = 0.0; late = 1; }
         else if (w > 2.0 * target + 0.001) { due = a + target; w = target; wait_avg = target; }   /* the schedule has fallen behind the frames */
-        if (w > 0.0 && wait_until(due)) { cut = 1; due = now_s(); wait_avg = 0.0; }
+        if (s_defer) s_defer_wait = w > 0.0 ? w : 0.0;
+        else if (w > 0.0 && wait_until(due)) { cut = 1; due = now_s(); wait_avg = 0.0; }
     }
-    const double out = w > 0.0 ? now_s() : a;
+    const double out = w > 0.0 ? (s_defer ? due : now_s()) : a;
 
     if (s_log > 0) {
         const double in_iv = d, out_iv = out - shown;
@@ -243,3 +248,15 @@ void rsx_present_pace(void)
     }
     shown = out;
 }
+
+double rsx_present_pace_defer(void)
+{
+    if (!rsx_present_pace_on()) { rsx_present_pace(); return 0.0; }   /* off: forgets the arrivals, as it does */
+    s_defer = 1;
+    s_defer_wait = 0.0;
+    rsx_present_pace();
+    s_defer = 0;
+    return s_defer_wait;
+}
+
+double rsx_present_pace_spacing(void) { return s_spacing; }

@@ -66,6 +66,18 @@ void rsx_present_pace(void);
  * it returns at once (now and until this is turned off again). */
 void rsx_present_pace_hurry(int on);
 
+/* rsx_present_pace() for a backend that can ask the system to show a frame
+ * at a given time (Metal: presentDrawable:atTime:): the same schedule, but
+ * nothing waits -- it returns how many seconds from now the frame is due (0:
+ * at once, also when pacing is off), and counts the frame as shown then. The
+ * thread that walks the command buffer goes straight on, and the display
+ * does the holding. */
+double rsx_present_pace_defer(void);
+
+/* The spacing the schedule keeps now, in seconds (the host's cap, or what
+ * the arrivals measure); 0 while it is not known or pacing is off. */
+double rsx_present_pace_spacing(void);
+
 #ifdef __cplusplus
 }
 #endif
