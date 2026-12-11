@@ -154,9 +154,15 @@ static volatile int s_audio_running;
 static float     s_audio_ring[AUDIO_RING * 2];
 static volatile uint32_t s_audio_head, s_audio_tail;   /* frames written, frames played */
 
+int ps3_ps5_thread_priority(int level);   /* ps5_host.c */
+
 static void* audio_main(void* unused)
 {
     (void)unused;
+    /* What keeps the output fed: with the mixer, above the title's threads
+     * (as the Switch raises its own feeder). It sleeps in each output call. */
+    { const int prio = ps3_ps5_thread_priority(15 /* THREAD_PRIORITY_TIME_CRITICAL */);
+      if (prio >= 0) fprintf(stderr, "[audio] the output's thread runs at priority %d\n", prio); }
     static int16_t grain[AUDIO_GRAIN * 2] __attribute__((aligned(64)));
     unsigned errors = 0;
     while (s_audio_running) {

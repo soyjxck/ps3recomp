@@ -898,6 +898,13 @@ static void* audio_mix_thread_func(void* arg)
     { extern void ps3_switch_thread_boost(const char*);
       pthread_setname_np(pthread_self(), "cellAudio mixer");
       ps3_switch_thread_boost("cellAudio mixer"); }
+#elif defined(__PROSPERO__)
+    /* As Windows does (TIME_CRITICAL where MMCSS is refused), on the
+     * console's real-time priorities (runtime/platform/ps5/ps5_host.c). The
+     * loop sleeps between blocks. */
+    { extern int ps3_ps5_thread_priority(int level);
+      const int prio = ps3_ps5_thread_priority(15 /* THREAD_PRIORITY_TIME_CRITICAL */);
+      if (prio >= 0) printf("[cellAudio] the mixer runs at priority %d\n", prio); }
 #endif
 #ifdef __APPLE__
     /* The mixer is what keeps the device fed: let the scheduler treat it so. */
