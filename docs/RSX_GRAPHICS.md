@@ -346,8 +346,8 @@ Things a port can turn on that the console never had. All three backends
   and `RSX_PRESENT_ORDER_LOG=1` counts the submits that waited for a present
   (or, off, went to the queue before it). Needs `rsx_view_constants_set`,
   as the temporal upscalers do; off, nothing of it runs.
-- **An encoder thread** (D3D12: `RSX_ENCODE_THREAD=1`, off by default and not
-  used while an upscaler, frame generation or ReShade is on; Vulkan: on by default
+- **An encoder thread** (D3D12: on by default, `RSX_ENCODE_THREAD=0` turns it
+  off, and not used while an upscaler, frame generation or ReShade is on; Vulkan: on by default
   except with MSAA or HDR, `RSX_VK_ENCODER=0` turns it off): the records the
   FIFO walker makes are
   turned into command lists and submitted on a thread of their own while
