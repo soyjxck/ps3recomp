@@ -7125,6 +7125,12 @@ void rsx_draw_engine_present_buffer(u32 buffer_id)
     eng_present(g.last_flip_buffer);
 }
 
+void rsx_draw_engine_present_last(void)
+{
+    if (!g.ready || !g.be || !g.be->present) return;
+    eng_present(g.last_flip_buffer);
+}
+
 int rsx_draw_engine_fifo_flip(u32 buffer_id)
 {
     eng_fence_drain();      /* a held label before the flip, as in the FIFO */
