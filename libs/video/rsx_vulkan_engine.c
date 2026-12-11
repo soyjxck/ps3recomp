@@ -1726,6 +1726,12 @@ static void eng_sdl_event(const SDL_Event* e)
         break;
     case SDL_EVENT_MOUSE_BUTTON_DOWN:
     case SDL_EVENT_MOUSE_BUTTON_UP: {
+        /* A finger is not a mouse button. SDL sends a mouse button for every
+         * touch it relays, marked with SDL_TOUCH_MOUSEID, and the port's
+         * on-screen pad reads the touches themselves: taken for the mouse's,
+         * a tap anywhere presses whatever Mouse1 is bound to (the pad's
+         * square), so every touch outside the pad attacked. */
+        if (e->button.which == SDL_TOUCH_MOUSEID) break;
         /* SDL's 1 left, 2 middle, 3 right, 4 and 5 the side buttons */
         static const int map[6] = { -1, 0, 2, 1, 3, 4 };
         const int b = e->button.button < 6 ? map[e->button.button] : -1;
@@ -1736,6 +1742,7 @@ static void eng_sdl_event(const SDL_Event* e)
         break;
     }
     case SDL_EVENT_MOUSE_MOTION:
+        if (e->motion.which == SDL_TOUCH_MOUSEID) break;   /* a finger's, as above */
         if (s_m_held) {
             InterlockedExchangeAdd(&s_m_dx, eng_whole(&s_m_frac_x, e->motion.xrel));
             InterlockedExchangeAdd(&s_m_dy, eng_whole(&s_m_frac_y, e->motion.yrel));
@@ -1752,6 +1759,7 @@ static void eng_sdl_event(const SDL_Event* e)
     case SDL_EVENT_WINDOW_MOUSE_ENTER: InterlockedExchange(&s_cur_in, 1); break;
     case SDL_EVENT_WINDOW_MOUSE_LEAVE: InterlockedExchange(&s_cur_in, 0); break;
     case SDL_EVENT_MOUSE_WHEEL:
+        if (e->wheel.which == SDL_TOUCH_MOUSEID) break;    /* a finger's, as above */
         if (s_m_held) {
             const float y = e->wheel.direction == SDL_MOUSEWHEEL_FLIPPED ? -e->wheel.y : e->wheel.y;
             InterlockedExchangeAdd(&s_m_wheel, eng_whole(&s_m_frac_wheel, y));
