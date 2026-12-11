@@ -627,6 +627,8 @@ extern int g_rsx_vs_cb_trim;
 void rsx_draw_engine_present(void);
 /* A runner retiring a queued flip names the buffer explicitly. */
 void rsx_draw_engine_present_buffer(u32 buffer_id);
+/* Re-present the last flipped buffer unconditionally (ignoring host-present gating). */
+void rsx_draw_engine_present_last(void);
 /* A flip the GCM drain decoded from the FIFO (a 0xFEADxxxx word): presented
  * here, in order with the draws, exactly as a 0xE944 flip is. Returns 1 when
  * the engine presented; from then on the host clock's presents are ignored. */

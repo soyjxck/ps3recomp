@@ -198,7 +198,8 @@
     X(vkCreatePipelineLayout) X(vkDestroyPipelineLayout) X(vkCreateDescriptorSetLayout) \
     X(vkDestroyDescriptorSetLayout) X(vkCreateDescriptorPool) X(vkDestroyDescriptorPool) \
     X(vkResetDescriptorPool) X(vkAllocateDescriptorSets) X(vkUpdateDescriptorSets) \
-    X(vkCreateGraphicsPipelines) X(vkDestroyPipeline) X(vkCreateQueryPool) X(vkDestroyQueryPool) \
+    X(vkCreateGraphicsPipelines) X(vkDestroyPipeline) X(vkCreatePipelineCache) \
+    X(vkDestroyPipelineCache) X(vkGetPipelineCacheData) X(vkCreateQueryPool) X(vkDestroyQueryPool) \
     X(vkCmdBeginRendering) X(vkCmdEndRendering) X(vkCmdPipelineBarrier) X(vkCmdCopyBufferToImage) \
     X(vkCmdCopyImage) X(vkCmdCopyImageToBuffer) X(vkCmdBlitImage) X(vkCmdClearColorImage) \
     X(vkCmdClearDepthStencilImage) X(vkCmdClearAttachments) X(vkCmdBindPipeline) \
@@ -294,6 +295,14 @@ typedef struct {
     /* A BC1-3 texture on a GPU without BC compression (s_has_bc): the image
      * is RGBA8 and each upload is decoded into it (1, 2 or 3; 0 otherwise). */
     int bc_src;
+    /* Deferred whole-target clears (Opt E): folded into render_begin as
+     * LOAD_OP_CLEAR, or flushed before any non-render-begin read/copy/blit. */
+    u8 pend_clear_c;
+    float pend_clear_rgba[4];
+    u8 pend_clear_ds;
+    u8 pend_clear_ds_flags;
+    float pend_clear_d;
+    u8 pend_clear_s;
 } EngObj;
 
 typedef struct {
@@ -412,6 +421,12 @@ static VkFormat s_swap_fmt; static VkExtent2D s_swap_ext;
 #if defined(__ANDROID__)   /* the chain left for the compositor to turn, and the window size it was made for (eng_swapchain_create) */
 static int s_swap_unturned, s_swap_win_w, s_swap_win_h;
 #endif
+#if !defined(_WIN32) && !defined(PS3RECOMP_VULKAN_ENGINE_CONSOLE)
+static int s_fg_resume;
+#endif
+static VkPipelineCache s_pipeline_cache;
+static u32 s_pc_dirty;
+static char s_pc_path[1100];
 static VkImageLayout s_swap_layout[8];
 static VkSemaphore s_sem_acq[ENG_FRAMES], s_sem_done[8];
 static VkSemaphore s_timeline; static u64 s_fence_value;
@@ -1710,6 +1725,9 @@ static void eng_sdl_event(const SDL_Event* e)
     switch (e->type) {
     case SDL_EVENT_QUIT: s_window_closed = 1; break;
     case SDL_EVENT_WINDOW_CLOSE_REQUESTED: s_window_closed = 1; break;
+    case SDL_EVENT_DID_ENTER_FOREGROUND:
+        __atomic_store_n(&s_fg_resume, 1, __ATOMIC_RELEASE);
+        break;
     case SDL_EVENT_WINDOW_FOCUS_GAINED: s_focused = 1; break;
     case SDL_EVENT_WINDOW_FOCUS_LOST:
         s_focused = 0;
@@ -1726,6 +1744,12 @@ static void eng_sdl_event(const SDL_Event* e)
         break;
     case SDL_EVENT_MOUSE_BUTTON_DOWN:
     case SDL_EVENT_MOUSE_BUTTON_UP: {
+        /* A finger is not a mouse button. SDL sends a mouse button for every
+         * touch it relays, marked with SDL_TOUCH_MOUSEID, and the port's
+         * on-screen pad reads the touches themselves: taken for the mouse's,
+         * a tap anywhere presses whatever Mouse1 is bound to (the pad's
+         * square), so every touch outside the pad attacked. */
+        if (e->button.which == SDL_TOUCH_MOUSEID) break;
         /* SDL's 1 left, 2 middle, 3 right, 4 and 5 the side buttons */
         static const int map[6] = { -1, 0, 2, 1, 3, 4 };
         const int b = e->button.button < 6 ? map[e->button.button] : -1;
@@ -1736,6 +1760,7 @@ static void eng_sdl_event(const SDL_Event* e)
         break;
     }
     case SDL_EVENT_MOUSE_MOTION:
+        if (e->motion.which == SDL_TOUCH_MOUSEID) break;   /* a finger's, as above */
         if (s_m_held) {
             InterlockedExchangeAdd(&s_m_dx, eng_whole(&s_m_frac_x, e->motion.xrel));
             InterlockedExchangeAdd(&s_m_dy, eng_whole(&s_m_frac_y, e->motion.yrel));
@@ -1752,6 +1777,7 @@ static void eng_sdl_event(const SDL_Event* e)
     case SDL_EVENT_WINDOW_MOUSE_ENTER: InterlockedExchange(&s_cur_in, 1); break;
     case SDL_EVENT_WINDOW_MOUSE_LEAVE: InterlockedExchange(&s_cur_in, 0); break;
     case SDL_EVENT_MOUSE_WHEEL:
+        if (e->wheel.which == SDL_TOUCH_MOUSEID) break;    /* a finger's, as above */
         if (s_m_held) {
             const float y = e->wheel.direction == SDL_MOUSEWHEEL_FLIPPED ? -e->wheel.y : e->wheel.y;
             InterlockedExchangeAdd(&s_m_wheel, eng_whole(&s_m_frac_wheel, y));
@@ -1961,12 +1987,13 @@ static VkPipeline eng_build_pso(const EngPipeline* p, int cls, VkShaderModule fs
     gi.pRasterizationState = &rz; gi.pMultisampleState = &ms; gi.pDepthStencilState = &ds;
     gi.pColorBlendState = &cb; gi.pDynamicState = &dy; gi.layout = s_pl;
     VkPipeline pso = VK_NULL_HANDLE;
-    const VkResult r = vkCreateGraphicsPipelines(s_dev, VK_NULL_HANDLE, 1, &gi, NULL, &pso);
+    const VkResult r = vkCreateGraphicsPipelines(s_dev, s_pipeline_cache, 1, &gi, NULL, &pso);
     if (r != VK_SUCCESS) {
         static int n = 0;
         if (n < 16 && ++n) fprintf(stderr, "[rsx engine/vulkan] pipeline failed: %d\n", (int)r);
         return VK_NULL_HANDLE;
     }
+    __atomic_add_fetch(&s_pc_dirty, 1u, __ATOMIC_RELEASE);
     return pso;
 }
 

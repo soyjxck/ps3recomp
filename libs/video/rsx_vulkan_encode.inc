@@ -188,6 +188,57 @@ static void render_end(void)
     s_bar_global = 1;     /* the next pass may read or write what this one wrote */
 }
 
+static int eng_fmt_has_stencil(VkFormat f)
+{
+    return f == VK_FORMAT_D32_SFLOAT_S8_UINT || f == VK_FORMAT_D24_UNORM_S8_UINT || f == VK_FORMAT_D16_UNORM_S8_UINT;
+}
+
+static void eng_flush_pending_clear(EngObj* o)
+{
+    if (!o || (!o->pend_clear_c && !o->pend_clear_ds)) return;
+    if (!o->img) { o->pend_clear_c = 0; o->pend_clear_ds = 0; return; }
+    render_end();
+    if (o->pend_clear_c) {
+        VkClearColorValue cv;
+        memcpy(cv.float32, o->pend_clear_rgba, sizeof cv.float32);
+        if (o->ms_img) {
+            img_layout(o->ms_img, &o->ms_layout, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+            bar_flush();
+            VkImageSubresourceRange mrg = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+            vkCmdClearColorImage(s_cmd, o->ms_img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &cv, 1, &mrg);
+            o->ms_stale = 0;
+        }
+        obj_layout(o, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        bar_flush();
+        VkImageSubresourceRange rg = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+        vkCmdClearColorImage(s_cmd, o->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &cv, 1, &rg);
+        o->pend_clear_c = 0;
+        s_bar_global = 1;
+    }
+    if (o->pend_clear_ds) {
+        VkImageAspectFlags asp = 0;
+        if (o->pend_clear_ds_flags & RSX_BE_CLEAR_DEPTH)   asp |= VK_IMAGE_ASPECT_DEPTH_BIT;
+        if (o->pend_clear_ds_flags & RSX_BE_CLEAR_STENCIL) asp |= VK_IMAGE_ASPECT_STENCIL_BIT;
+        if (asp) {
+            const VkClearDepthStencilValue dv = { o->pend_clear_d, o->pend_clear_s };
+            obj_layout(o, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+            bar_flush();
+            VkImageSubresourceRange rg = { asp, 0, 1, 0, 1 };
+            vkCmdClearDepthStencilImage(s_cmd, o->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &dv, 1, &rg);
+            if (o->ms_img) {
+                const VkImageAspectFlags masp = o->kind == OBJ_DEPTH
+                    ? (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT) : VK_IMAGE_ASPECT_COLOR_BIT;
+                img_layout(o->ms_img, &o->ms_layout, masp, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+                bar_flush();
+                vkCmdClearDepthStencilImage(s_cmd, o->ms_img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &dv, 1, &rg);
+                o->ms_stale = 0;
+            }
+            s_bar_global = 1;
+        }
+        o->pend_clear_ds = 0;
+    }
+}
+
 /* Begin rendering into the given (already transitioned) attachments. ms:
  * into their MSAA twins (transitioned too), each resolved into the target
  * when the pass ends -- colour averaged, depth and stencil sample 0 -- so
@@ -195,6 +246,25 @@ static void render_end(void)
 static int s_cur_ms;
 static void render_begin(const u32* rt, u32 nrt, u32 depth, u32 tw, u32 th, int ms)
 {
+    for (u32 k = 0; k < nrt; k++) {
+        EngObj* o = eng_owner(rt[k]);
+        if (o && o->pend_clear_c && (o->w != tw || o->h != th)) {
+            const VkImageLayout saved = o->layout;
+            eng_flush_pending_clear(o);
+            obj_layout(o, saved);
+            if (ms && o->ms_img && o->ms_att)
+                img_layout(o->ms_img, &o->ms_layout, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+        }
+    }
+    EngObj* z = eng_owner(depth);
+    if (z && z->pend_clear_ds && (z->w != tw || z->h != th)) {
+        const VkImageLayout saved = z->layout;
+        eng_flush_pending_clear(z);
+        obj_layout(z, saved);
+        if (ms && z->ms_img && z->ms_att)
+            img_layout(z->ms_img, &z->ms_layout, VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT,
+                       VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+    }
     bar_flush();
     VkRenderingAttachmentInfo ca[RSX_BE_MAX_COLOR_TARGETS];
     for (u32 k = 0; k < nrt; k++) {
@@ -203,7 +273,15 @@ static void render_begin(const u32* rt, u32 nrt, u32 depth, u32 tw, u32 th, int 
         ca[k].sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
         ca[k].imageView = o->att ? o->att : o->view;
         ca[k].imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-        ca[k].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD; ca[k].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        if (o->pend_clear_c) {
+            ca[k].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+            memcpy(ca[k].clearValue.color.float32, o->pend_clear_rgba, sizeof ca[k].clearValue.color.float32);
+            o->pend_clear_c = 0;
+            if (o->ms_img) o->ms_stale = (ms && o->ms_att) ? 0 : 1;
+        } else {
+            ca[k].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+        }
+        ca[k].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
         if (ms && o->ms_att) {
             ca[k].resolveMode = VK_RESOLVE_MODE_AVERAGE_BIT;
             ca[k].resolveImageView = ca[k].imageView;
@@ -212,10 +290,18 @@ static void render_begin(const u32* rt, u32 nrt, u32 depth, u32 tw, u32 th, int 
         }
     }
     VkRenderingAttachmentInfo da = { VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO };
-    EngObj* z = eng_owner(depth);
     if (z) {
         da.imageView = z->att; da.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
-        da.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD; da.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        if (z->pend_clear_ds) {
+            da.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+            da.clearValue.depthStencil.depth = z->pend_clear_d;
+            da.clearValue.depthStencil.stencil = z->pend_clear_s;
+            z->pend_clear_ds = 0;
+            if (z->ms_img) z->ms_stale = (ms && z->ms_att) ? 0 : 1;
+        } else {
+            da.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+        }
+        da.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
         if (ms && z->ms_att) {
             da.resolveMode = VK_RESOLVE_MODE_SAMPLE_ZERO_BIT;
             da.resolveImageView = z->att;
@@ -572,6 +658,7 @@ static void eng_ms_refresh(u32 h)
 {
     EngObj* o = eng_obj(h);
     if (!o || !o->ms_img || !o->ms_stale) return;
+    eng_flush_pending_clear(o);
     o->ms_stale = 0;
     render_end();
     if (o->kind == OBJ_DEPTH) {
@@ -840,8 +927,13 @@ static int eng_pass_of(const EngRecord* r, EngPassOf* p)
         }
     }
     if (ms) {
+        if (z->pend_clear_ds) z->ms_stale = 0;
         int st = z->ms_stale;
-        for (u32 k = 0; k < nrt; k++) st |= eng_obj(r->rt[k])->ms_stale;
+        for (u32 k = 0; k < nrt; k++) {
+            EngObj* ko = eng_obj(r->rt[k]);
+            if (ko->pend_clear_c) ko->ms_stale = 0;
+            st |= ko->ms_stale;
+        }
         if (st) {
             for (u32 k = 0; k < nrt; k++) eng_ms_refresh(r->rt[k]);
             eng_ms_refresh(depth);
@@ -912,6 +1004,10 @@ static void eng_encode_draw(const EngRecord* r)
         h = key_mix(h, ((u64)vs_id << 32) | fs_id);
         h = key_mix(h, k.cube);
     }
+    for (u32 t = 0; t < ntex; t++)
+        if (tex_obj[t]->pend_clear_c || tex_obj[t]->pend_clear_ds)
+            eng_flush_pending_clear(tex_obj[t]);
+    if (!s_in_render) same = 0;
 
     /* Layouts: anything to change ends the pass. */
     if (!known) {
@@ -925,6 +1021,8 @@ static void eng_encode_draw(const EngRecord* r)
             change |= z->ms_layout != VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
         }
     }
+    for (u32 t = 0; t < nrt; t++) if (p.rto[t]->pend_clear_c) { same = 0; break; }
+    if (z->pend_clear_ds) same = 0;
     if (!same || change) {
         render_end();
         if (eng_split_due(1)) eng_split();
@@ -1002,6 +1100,8 @@ static void eng_present_pass(VkPipeline pso, u32 src_h, u32 dst_h)
     const int cb = s_helper_cb;
     s_helper_t1 = 0; s_helper_cb = 0;
     if (!src || !dst || !pso) return;
+    eng_flush_pending_clear(src);
+    if (t1) eng_flush_pending_clear(t1);
     render_end();
     obj_layout(src, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     if (t1) obj_layout(t1, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
@@ -1045,6 +1145,8 @@ static void eng_encode_depth_resolve(const EngRecord* r)
     EngObj* src = eng_owner(r->depth); EngObj* dst = eng_owner(r->resolve_dst);
     const VkPipeline pso = r->resolve_packed ? s_depth_pack_pso : s_depth_pso;
     if (!src || !dst || !pso) return;
+    eng_flush_pending_clear(src);
+    eng_flush_pending_clear(dst);
     render_end();
     obj_layout(src, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     obj_layout(dst, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
@@ -1115,6 +1217,7 @@ static void eng_encode_range(u32 from, u32 to, u32 clear_new)
             if (o && o->ms_img) o->ms_stale = 1;
             const EngStage* stage = eng_stage_at(r->up_off);
             if (!o || !stage || !stage->buf) break;
+            eng_flush_pending_clear(o);
             render_end();
             obj_layout(o, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
             bar_flush();
@@ -1132,8 +1235,8 @@ static void eng_encode_range(u32 from, u32 to, u32 clear_new)
             if (!o || o->kind == OBJ_DEPTH) break;
             int att = -1;
             if (s_in_render) for (u32 k = 0; k < s_cur_nrt; k++) if (eng_owner(s_cur_rt[k]) == o) att = (int)k;
-            VkClearColorValue cv; memcpy(cv.float32, r->clear_rgba, sizeof cv.float32);
             if (att >= 0 && o->w == s_cur_tw && o->h == s_cur_th) {
+                VkClearColorValue cv; memcpy(cv.float32, r->clear_rgba, sizeof cv.float32);
                 VkClearAttachment ca = { VK_IMAGE_ASPECT_COLOR_BIT, (u32)att };
                 ca.clearValue.color = cv;
                 VkClearRect rc = { { { 0, 0 }, { s_cur_tw, s_cur_th } }, 0, 1 };
@@ -1141,19 +1244,10 @@ static void eng_encode_range(u32 from, u32 to, u32 clear_new)
                 if (o->ms_img && !s_cur_ms) o->ms_stale = 1;
                 break;
             }
-            render_end();
-            if (o->ms_img) {   /* the twin too: both cleared */
-                img_layout(o->ms_img, &o->ms_layout, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-                bar_flush();
-                VkImageSubresourceRange mrg = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
-                vkCmdClearColorImage(s_cmd, o->ms_img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &cv, 1, &mrg);
-                o->ms_stale = 0;
-            }
-            obj_layout(o, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-            bar_flush();
-            VkImageSubresourceRange rg = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
-            vkCmdClearColorImage(s_cmd, o->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &cv, 1, &rg);
-            s_bar_global = 1;
+            if (att >= 0) render_end();
+            o->pend_clear_c = 1;
+            memcpy(o->pend_clear_rgba, r->clear_rgba, sizeof o->pend_clear_rgba);
+            s_st.has_bind = 0;
             break; }
         case ENG_REC_CLEAR_DS:
         case ENG_REC_CLEAR_DS_RECT: {
@@ -1163,6 +1257,18 @@ static void eng_encode_range(u32 from, u32 to, u32 clear_new)
             if (r->clear_flags & RSX_BE_CLEAR_DEPTH)   asp |= VK_IMAGE_ASPECT_DEPTH_BIT;
             if (r->clear_flags & RSX_BE_CLEAR_STENCIL) asp |= VK_IMAGE_ASPECT_STENCIL_BIT;
             if (!asp) break;
+            const int in_active = s_in_render && eng_owner(s_cur_depth) == z;
+            if (r->kind == ENG_REC_CLEAR_DS && !in_active &&
+                (r->clear_flags & RSX_BE_CLEAR_DEPTH) &&
+                ((r->clear_flags & RSX_BE_CLEAR_STENCIL) || !eng_fmt_has_stencil(z->fmt))) {
+                z->pend_clear_ds = 1;
+                z->pend_clear_ds_flags = (u8)r->clear_flags;
+                z->pend_clear_d = r->clear_depth;
+                z->pend_clear_s = r->clear_stencil;
+                s_st.has_bind = 0;
+                break;
+            }
+            eng_flush_pending_clear(z);
             VkClearDepthStencilValue dv = { r->clear_depth, r->clear_stencil };
             if (r->kind == ENG_REC_CLEAR_DS_RECT || (s_in_render && eng_owner(s_cur_depth) == z)) {
                 u32 x = 0, y = 0, w = z->w, h = z->h;
@@ -1206,6 +1312,8 @@ static void eng_encode_range(u32 from, u32 to, u32 clear_new)
         case ENG_REC_COLOR_COPY: {
             EngObj* src = eng_owner(r->depth); EngObj* dst = eng_owner(r->resolve_dst);
             if (!src || !dst) break;
+            eng_flush_pending_clear(src);
+            eng_flush_pending_clear(dst);
             s_snap_stat.asked++;
             if(eng_snap_swap(r)) break;
             if(eng_snap_channels_can_skip(i,src,dst)) {s_snap_skipped[i]=1;s_ch_skipped++;s_snap_stat.reused++;break;}
@@ -1469,6 +1577,7 @@ static void eng_encoder_stop(void)
     s_enc_thread = NULL; s_enc_quit = 0; s_enc_run = -1;
 }
 
+static int eng_swapchain_create_ex(int recreate_surface);
 static int eng_swapchain_create(void);
 static void eng_dump_frame(u32 surface);
 
@@ -1505,11 +1614,25 @@ static void eng_submit(u32 present_surface, int wait)
 
     /* Present: the surface blitted to the swap chain image. */
     u32 img_index = 0; int presenting = 0;
-    if (present_surface && !s_headless && s_swap) {
+    VkResult ar = VK_SUCCESS;
+    int tried_swap = 0;
+    if (present_surface && !s_headless) {
         EngObj* src = eng_owner(present_surface);
         if (src) {
-            VkResult ar = vkAcquireNextImageKHR(s_dev, s_swap, 2000000000ull, s_sem_acq[s_slot], VK_NULL_HANDLE, &img_index);
-            if (ar == VK_ERROR_OUT_OF_DATE_KHR) {
+            eng_flush_pending_clear(src);
+            int fg_resume = 0;
+#if !defined(_WIN32) && !defined(PS3RECOMP_VULKAN_ENGINE_CONSOLE)
+            fg_resume = __atomic_exchange_n(&s_fg_resume, 0, __ATOMIC_ACQ_REL);
+#endif
+            if (!s_swap || !s_surface || fg_resume) {
+                vkDeviceWaitIdle(s_dev);
+                eng_swapchain_create_ex(!s_surface || fg_resume);
+                tried_swap = 1;
+            }
+        }
+        if (src && s_swap) {
+            ar = vkAcquireNextImageKHR(s_dev, s_swap, 2000000000ull, s_sem_acq[s_slot], VK_NULL_HANDLE, &img_index);
+            if (ar < 0) {
                 /* Leave this frame unpresented; the chain is rebuilt below. */
             } else if (ar == VK_SUCCESS || ar == VK_SUBOPTIMAL_KHR) {
                 presenting = 1;
@@ -1664,7 +1787,7 @@ static void eng_submit(u32 present_surface, int wait)
         pi.swapchainCount = 1; pi.pSwapchains = &s_swap; pi.pImageIndices = &img_index;
         rsx_present_pace();   /* shown when its turn comes (rsx_present_pace.h) */
         const VkResult pr = vkQueuePresentKHR(s_queue, &pi);
-        int remake = pr == VK_ERROR_OUT_OF_DATE_KHR || pr == VK_SUBOPTIMAL_KHR;
+        int remake = pr < 0 || pr == VK_SUBOPTIMAL_KHR;
 #if defined(__ANDROID__)
         /* An unturned chain (eng_swapchain_create) is "suboptimal" on every
          * present while the surface is turned: remade only when the window's
@@ -1675,14 +1798,22 @@ static void eng_submit(u32 present_surface, int wait)
             remake = w > 0 && h > 0 && (w != s_swap_win_w || h != s_swap_win_h);
         }
 #endif
-        if (remake) {
+        const int recreate_surface =
+            ar == VK_ERROR_SURFACE_LOST_KHR || pr == VK_ERROR_SURFACE_LOST_KHR ||
+            (ar < 0 && ar != VK_ERROR_OUT_OF_DATE_KHR) ||
+            (pr < 0 && pr != VK_ERROR_OUT_OF_DATE_KHR);
+        if (remake || recreate_surface) {
             vkDeviceWaitIdle(s_dev);
-            eng_swapchain_create();
+            eng_swapchain_create_ex(recreate_surface);
         }
         if (f > ENG_INFLIGHT) fence_wait(f - ENG_INFLIGHT);
-    } else if (present_surface && !s_headless && s_swap) {
+    } else if (present_surface && !s_headless && !tried_swap && (s_swap || ar < 0 || !s_surface)) {
+        const int recreate_surface =
+            ar == VK_ERROR_SURFACE_LOST_KHR ||
+            (ar < 0 && ar != VK_ERROR_OUT_OF_DATE_KHR) ||
+            !s_surface;
         vkDeviceWaitIdle(s_dev);
-        eng_swapchain_create();
+        eng_swapchain_create_ex(recreate_surface);
     }
     if (wait || (present_surface && s_headless)) fence_wait(f);
     if (s_dropped) {
@@ -1732,6 +1863,7 @@ static void eng_readback(void* user, u32 surface, u32 x, u32 y, u32 w, u32 h, vo
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     vkBeginCommandBuffer(s_aux_cmd, &bi);
     VkCommandBuffer saved = s_cmd; s_cmd = s_aux_cmd;
+    eng_flush_pending_clear(o);
     obj_layout(o, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
     s_bar_global = 1;
     bar_flush();
@@ -1956,10 +2088,48 @@ static int eng_hdr_format_ok(VkFormat f)
     return (fp.optimalTilingFeatures & need) == need;
 }
 
-static int eng_swapchain_create(void)
+static int eng_recreate_surface(void)
 {
+    for (u32 i = 0; i < 8; i++)
+        if (s_swap_view[i]) { vkDestroyImageView(s_dev, s_swap_view[i], NULL); s_swap_view[i] = VK_NULL_HANDLE; }
+    if (s_swap) { vkDestroySwapchainKHR(s_dev, s_swap, NULL); s_swap = VK_NULL_HANDLE; }
+    s_swap_n = 0;
+    if (s_surface) { vkDestroySurfaceKHR(s_inst, s_surface, NULL); s_surface = VK_NULL_HANDLE; }
+#if !defined(_WIN32) && !defined(PS3RECOMP_VULKAN_ENGINE_CONSOLE)
+    if (!s_hwnd || !SDL_Vulkan_CreateSurface(s_hwnd, s_inst, NULL, &s_surface)) {
+        static int logged = 0;
+        if (!logged) {
+            logged = 1;
+            fprintf(stderr, "[RSX vulkan] SDL_Vulkan_CreateSurface on resume: %s\n",
+                    s_hwnd ? SDL_GetError() : "no window");
+        }
+        s_surface = VK_NULL_HANDLE;
+        return -1;
+    }
+    return 0;
+#else
+    return -1;
+#endif
+}
+
+static int eng_swapchain_create_ex(int recreate_surface)
+{
+    if (recreate_surface) {
+        if (eng_recreate_surface() != 0) return -1;
+    }
+    if (!s_surface) return -1;
     VkSurfaceCapabilitiesKHR caps;
-    if (vkGetPhysicalDeviceSurfaceCapabilitiesKHR(s_phys, s_surface, &caps) != VK_SUCCESS) return -1;
+    if (vkGetPhysicalDeviceSurfaceCapabilitiesKHR(s_phys, s_surface, &caps) != VK_SUCCESS) {
+#if defined(__ANDROID__)
+        if (!recreate_surface && eng_recreate_surface() == 0 &&
+            vkGetPhysicalDeviceSurfaceCapabilitiesKHR(s_phys, s_surface, &caps) == VK_SUCCESS)
+            goto have_caps;
+#endif
+        return -1;
+    }
+#if defined(__ANDROID__)
+have_caps:
+#endif
     if (caps.currentExtent.width == 0xFFFFFFFFu) {
         /* The surface leaves the size to the swap chain (Wayland): the window's, in pixels. */
         int w = (int)s_win_w, h = (int)s_win_h;
@@ -2007,6 +2177,7 @@ static int eng_swapchain_create(void)
 #endif
     if (caps.currentExtent.width == 0 || caps.currentExtent.height == 0) return -1;   /* minimised */
     u32 nf = 0; vkGetPhysicalDeviceSurfaceFormatsKHR(s_phys, s_surface, &nf, NULL);
+    if (!nf) return -1;
     VkSurfaceFormatKHR fmts[64]; if (nf > 64) nf = 64;
     vkGetPhysicalDeviceSurfaceFormatsKHR(s_phys, s_surface, &nf, fmts);
     VkSurfaceFormatKHR sf = fmts[0];
@@ -2095,6 +2266,8 @@ static int eng_swapchain_create(void)
     }
     return 0;
 }
+
+static int eng_swapchain_create(void) { return eng_swapchain_create_ex(0); }
 
 static const char kHelperVS[] =
     "struct VSOut { float4 pos : SV_Position; float2 uv : TEXCOORD0; };\n"
@@ -2307,6 +2480,43 @@ static int eng_init_device(void)
 #define VK_LOAD_D(n) n = (PFN_##n)vkGetDeviceProcAddr(s_dev, #n);
     VK_DEVICE_FNS(VK_LOAD_D)
 #undef VK_LOAD_D
+    {
+        const char* pc_dir = getenv("PS3RECOMP_SPIRV_CACHE");
+        s_pc_path[0] = '\0';
+        void* pc_data = NULL;
+        size_t pc_size = 0;
+        if (pc_dir && *pc_dir) {
+            snprintf(s_pc_path, sizeof s_pc_path, "%s/vk_pipeline_cache.bin", pc_dir);
+            FILE* f = fopen(s_pc_path, "rb");
+            if (f) {
+                if (fseek(f, 0, SEEK_END) == 0) {
+                    long sz = ftell(f);
+                    if (sz > 0 && sz < (256L << 20) && fseek(f, 0, SEEK_SET) == 0) {
+                        pc_data = malloc((size_t)sz);
+                        if (pc_data) {
+                            pc_size = fread(pc_data, 1, (size_t)sz, f);
+                            if (pc_size != (size_t)sz) { free(pc_data); pc_data = NULL; pc_size = 0; }
+                        }
+                    }
+                }
+                fclose(f);
+            }
+        }
+        VkPipelineCacheCreateInfo pcci = { VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO };
+        pcci.initialDataSize = pc_size;
+        pcci.pInitialData = pc_data;
+        if (vkCreatePipelineCache(s_dev, &pcci, NULL, &s_pipeline_cache) != VK_SUCCESS) {
+            s_pipeline_cache = VK_NULL_HANDLE;
+            if (pc_data) {
+                pcci.initialDataSize = 0;
+                pcci.pInitialData = NULL;
+                if (vkCreatePipelineCache(s_dev, &pcci, NULL, &s_pipeline_cache) != VK_SUCCESS)
+                    s_pipeline_cache = VK_NULL_HANDLE;
+            }
+        }
+        free(pc_data);
+        s_pc_dirty = 0;
+    }
     eng_stats_install();
     vkGetDeviceQueue(s_dev, s_qfam, 0, &s_queue);
 
@@ -2507,11 +2717,101 @@ static void eng_shutdown(void* user)
     s_active = 0;
 }
 
+#ifndef _WIN32
+static pthread_t s_pc_thread;
+static int s_pc_thread_on;
+static int s_pc_quit;
+static pthread_mutex_t s_pc_mtx = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t s_pc_cond = PTHREAD_COND_INITIALIZER;
+
+static void eng_pc_save(u32* saved_gen)
+{
+    const u32 dirty = __atomic_load_n(&s_pc_dirty, __ATOMIC_ACQUIRE);
+    if (dirty == *saved_gen || !s_pipeline_cache || !s_pc_path[0]) return;
+    size_t sz = 0;
+    if (vkGetPipelineCacheData(s_dev, s_pipeline_cache, &sz, NULL) != VK_SUCCESS || !sz) return;
+    void* buf = malloc(sz);
+    if (!buf) return;
+    if (vkGetPipelineCacheData(s_dev, s_pipeline_cache, &sz, buf) == VK_SUCCESS && sz) {
+        char tmp[1120];
+        snprintf(tmp, sizeof tmp, "%s.tmp", s_pc_path);
+        FILE* f = fopen(tmp, "wb");
+        if (f) {
+            const size_t wr = fwrite(buf, 1, sz, f);
+            if (fclose(f) == 0 && wr == sz) {
+                if (rename(tmp, s_pc_path) == 0) *saved_gen = dirty;
+                else remove(tmp);
+            } else {
+                remove(tmp);
+            }
+        }
+    }
+    free(buf);
+}
+
+static void eng_pc_sleep_ms(unsigned ms)
+{
+    struct timespec ts;
+    timespec_get(&ts, TIME_UTC);
+    ts.tv_sec += ms / 1000u;
+    ts.tv_nsec += (long)(ms % 1000u) * 1000000L;
+    if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
+    pthread_mutex_lock(&s_pc_mtx);
+    if (!s_pc_quit) pthread_cond_timedwait(&s_pc_cond, &s_pc_mtx, &ts);
+    pthread_mutex_unlock(&s_pc_mtx);
+}
+
+static void* eng_pc_saver_thread(void* arg)
+{
+    (void)arg;
+    u32 saved_gen = 0;
+    while (!__atomic_load_n(&s_pc_quit, __ATOMIC_ACQUIRE) &&
+           __atomic_load_n(&s_wu_running, __ATOMIC_ACQUIRE) != 0) {
+        eng_pc_sleep_ms(100);
+    }
+    if (!__atomic_load_n(&s_pc_quit, __ATOMIC_ACQUIRE))
+        eng_pc_save(&saved_gen);
+    while (!__atomic_load_n(&s_pc_quit, __ATOMIC_ACQUIRE)) {
+        eng_pc_sleep_ms(15000);
+        if (!__atomic_load_n(&s_pc_quit, __ATOMIC_ACQUIRE))
+            eng_pc_save(&saved_gen);
+    }
+    eng_pc_save(&saved_gen);
+    return NULL;
+}
+
+static void eng_pc_saver_start(void)
+{
+    if (s_pc_thread_on || !s_pipeline_cache || !s_pc_path[0]) return;
+    s_pc_quit = 0;
+    if (pthread_create(&s_pc_thread, NULL, eng_pc_saver_thread, NULL) == 0)
+        s_pc_thread_on = 1;
+}
+
+static void eng_pc_saver_stop(void)
+{
+    if (!s_pc_thread_on) return;
+    pthread_mutex_lock(&s_pc_mtx);
+    __atomic_store_n(&s_pc_quit, 1, __ATOMIC_RELEASE);
+    pthread_cond_signal(&s_pc_cond);
+    pthread_mutex_unlock(&s_pc_mtx);
+    pthread_join(s_pc_thread, NULL);
+    s_pc_thread_on = 0;
+    s_pc_quit = 0;
+}
+#else
+static void eng_pc_saver_start(void) {}
+static void eng_pc_saver_stop(void) {}
+#endif
+
 static void eng_release_device(void)
 {
     if (!s_inst) return;
     if (s_dev) {
+        eng_warmup_stop();
         vkDeviceWaitIdle(s_dev);
+        eng_pc_saver_stop();
+        if (s_pipeline_cache) { vkDestroyPipelineCache(s_dev, s_pipeline_cache, NULL); s_pipeline_cache = VK_NULL_HANDLE; }
         if (s_depth_pso) vkDestroyPipeline(s_dev, s_depth_pso, NULL);
         if (s_depth_pack_pso) vkDestroyPipeline(s_dev, s_depth_pack_pso, NULL);
         if (s_point_sampler) vkDestroySampler(s_dev, s_point_sampler, NULL);
@@ -2626,6 +2926,7 @@ int rsx_vulkan_engine_init(u32 width, u32 height, const char* title)
             s_win_w, s_win_h, s_vsync, s_scale, sc_dim(s_width), sc_dim(s_height));
     /* the listed pipelines, built while the game boots (rsx_vulkan_engine.c) */
     eng_warmup_start();
+    eng_pc_saver_start();
     return 0;
 }
 
@@ -2704,6 +3005,7 @@ static void eng_rescale(void)
         mem_free(&o->mem);
         eng_ms_drop(o);   /* made again at its next MSAA pass */
         o->img = img; o->mem = mem; o->w = nw; o->h = nh; o->layout = VK_IMAGE_LAYOUT_UNDEFINED;
+        o->pend_clear_c = 0; o->pend_clear_ds = 0;
         o->iid = eng_vid();
         if (depth) {
             o->view = make_view(img, o->fmt, VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_DEPTH_BIT, 1, 1, k_identity);
