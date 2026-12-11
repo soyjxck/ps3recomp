@@ -691,9 +691,11 @@ static void spu_llar_poll_wait(spu_context* ctx, uint32_t ea)
 #ifdef _WIN32
     Sleep(ctx->llar_idle > 1024 ? 1 : 0);
 #else
-#ifdef __linux__
+#if defined(__linux__) || defined(__APPLE__)
     /* Past 4096 looks (about 0.6 s with nothing written) 1 ms, as Windows'
-     * Sleep(1): the Edge zlib task's idle poll was 4,900 wake-ups a second. */
+     * Sleep(1): the Edge zlib task's idle poll was 4,900 wake-ups a second
+     * (Linux, a Steam Deck: 3.5% of a core to 1.1%; macOS, an M1 Pro at the
+     * 60 fps cap in Ch.0 combat: the game 63.2% of a core to 56.7%). */
     { struct timespec d = { 0, ctx->llar_idle > 4096 ? 1000000 : ctx->llar_idle > 1024 ? 200000 : 50000 };
       nanosleep(&d, NULL); }
 #else
