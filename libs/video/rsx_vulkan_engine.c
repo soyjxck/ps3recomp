@@ -2214,7 +2214,9 @@ static u32 eng_pipeline_entry(const char* vs_hlsl, const char* ps_hlsl, const rs
  * builds of 20 ms or more). eng_warmup_progress feeds the "Preparing
  * shaders" bar. RSX_VK_PIPELINE_LIST=0 neither lists nor warms up,
  * RSX_VK_WARMUP=0 lists without warming up, RSX_VK_WARMUP_THREADS=<n> (two
- * thirds of the processors). Not on Windows' opt-in Vulkan engine. */
+ * thirds of the processors). On Windows too (RSX_BACKEND=vulkan), with
+ * Win32 threads at the lowest priority, as the D3D12 engine's prewarm has:
+ * the warm-up was first written on POSIX threads alone. */
 #define ENG_PL_VERSION 1
 #define ENG_PL_SET     32768u   /* the listed lines' hashes; a power of two */
 #define ENG_PL_LINE    1200
@@ -2376,13 +2378,16 @@ static u32 eng_pipeline_create(void* user, const char* vs_hlsl, const char* ps_h
     return h;
 }
 
-#if !defined(_WIN32)
 #define ENG_WU_MAX_THREADS 16
 static char** s_wu_lines;
 static u32 s_wu_total, s_wu_next, s_wu_built, s_wu_failed, s_wu_threads_left;
 static int s_wu_running, s_wu_quit;
 static struct timespec s_wu_t0;
+#ifdef _WIN32
+static HANDLE s_wu_threads[ENG_WU_MAX_THREADS];
+#else
 static pthread_t s_wu_threads[ENG_WU_MAX_THREADS];
+#endif
 static int s_wu_nthreads;
 static int eng_warmup_progress(rsx_warmup_state* out);
 static void eng_warmup_skip(void);
@@ -2432,6 +2437,15 @@ static void* eng_warmup_thread(void* arg)
     }
     return NULL;
 }
+#ifdef _WIN32
+static DWORD WINAPI eng_warmup_thread_win(LPVOID arg)
+{
+    /* under the game's own threads, as the D3D12 engine's prewarm */
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
+    eng_warmup_thread(arg);
+    return 0;
+}
+#endif
 static void eng_warmup_start(void)
 {
     const char* off = getenv("RSX_VK_WARMUP");
@@ -2441,7 +2455,13 @@ static void eng_warmup_start(void)
     eng_pl_open_locked(off && off[0] == '0' ? NULL : &lines, &n);
     ReleaseSRWLockExclusive(&s_pl_lock);
     if (!n) { free(lines); return; }
+#ifdef _WIN32
+    SYSTEM_INFO si;
+    GetSystemInfo(&si);
+    long threads = (long)si.dwNumberOfProcessors * 2 / 3;
+#else
     long threads = sysconf(_SC_NPROCESSORS_ONLN) * 2 / 3;
+#endif
     { const char* e = getenv("RSX_VK_WARMUP_THREADS"); if (e && *e) threads = atol(e); }
     if (threads < 1) threads = 1;
     if (threads > 16) threads = 16;
@@ -2452,7 +2472,17 @@ static void eng_warmup_start(void)
     __atomic_store_n(&s_wu_running, 1, __ATOMIC_RELEASE);
     s_wu_nthreads = 0;
     for (long t = 0; t < threads; t++) {
-        if (pthread_create(&s_wu_threads[s_wu_nthreads], NULL, eng_warmup_thread, NULL) == 0) s_wu_nthreads++;
+#ifdef _WIN32
+        /* the encoder thread's stack: glslang may run on it (a fragment
+         * program rewritten for a raised RSX_SCALE is not in the cache) */
+        HANDLE th = CreateThread(NULL, 32u << 20, eng_warmup_thread_win, NULL, 0, NULL);
+        if (th) SetThreadDescription(th, L"vk warm-up");
+        s_wu_threads[s_wu_nthreads] = th;
+        const int made = th != NULL;
+#else
+        const int made = pthread_create(&s_wu_threads[s_wu_nthreads], NULL, eng_warmup_thread, NULL) == 0;
+#endif
+        if (made) s_wu_nthreads++;
         else __atomic_sub_fetch(&s_wu_threads_left, 1u, __ATOMIC_ACQ_REL);
     }
     if (!s_wu_nthreads) {   /* no thread: no warm-up, the list's pipelines built when first drawn */
@@ -2490,13 +2520,17 @@ static void eng_warmup_stop(void)
 {
     rsx_warmup_register(NULL, NULL);
     __atomic_store_n(&s_wu_quit, 1, __ATOMIC_RELEASE);
-    for (int t = 0; t < s_wu_nthreads; t++) pthread_join(s_wu_threads[t], NULL);
+    for (int t = 0; t < s_wu_nthreads; t++) {
+#ifdef _WIN32
+        WaitForSingleObject(s_wu_threads[t], INFINITE);
+        CloseHandle(s_wu_threads[t]);
+        s_wu_threads[t] = NULL;
+#else
+        pthread_join(s_wu_threads[t], NULL);
+#endif
+    }
     s_wu_nthreads = 0;
 }
-#else
-static void eng_warmup_start(void) {}
-static void eng_warmup_stop(void) {}
-#endif
 static void eng_pipeline_release(void* user, u32 pipeline)
 {
     (void)user;

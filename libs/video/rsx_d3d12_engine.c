@@ -6884,8 +6884,9 @@ static void eng_batch_submit(void)
  * Turning the records into a command list -- barriers, tables, pipeline
  * states, the driver behind each -- and submitting it is as much work as
  * recording them, a millisecond to four a frame, and it was all done on the
- * walker at the submit. With RSX_ENCODE_THREAD=1 a thread of its own does it
- * while the walker goes on: every ENG_PUB records, and at each submit, the
+ * walker at the submit. A thread of its own does it (by default;
+ * RSX_ENCODE_THREAD=0: the walker, as before) while the walker goes on:
+ * every ENG_PUB records, and at each submit, the
  * walker hands over what it recorded; the encoder appends it to the open list
  * and, when the batch is closed, submits it. The records, their order and
  * where the lists end are the same, and so is the picture. What the walker
@@ -6901,7 +6902,10 @@ static void eng_batch_submit(void)
  * walker needs the list -- a present, a readback, resources made again -- it
  * drains the encoder first. Not used while the scene is drawn at another
  * size than the frame (an upscaler): that code makes and releases objects as
- * it encodes, and reads the draw engine's view. */
+ * it encodes, and reads the draw engine's view; nor with frame generation or
+ * ReShade (eng_enc_wanted).
+ * Opt-in from its start (d8665b2b) as new code; on by default now, as the
+ * Vulkan engine's encoder is. */
 #define ENG_PUB 16u
 static __declspec(align(64)) volatile LONG s_tick;     /* bumped by the walker when there is work */
 static __declspec(align(64)) volatile LONG s_tock;     /* the last of those the encoder is done with */
@@ -6985,7 +6989,7 @@ static int eng_enc_wanted(void)
 {
     if (g_rsx_encode_thread < 0) {
         const char* e = getenv("RSX_ENCODE_THREAD");
-        g_rsx_encode_thread = e && *e && *e != '0';
+        g_rsx_encode_thread = !(e && e[0] == '0');   /* on unless RSX_ENCODE_THREAD=0 */
     }
     /* (nor for ReShade: the scene's depth is kept as the records are encoded) */
     return g_rsx_encode_thread && s_ready && !s_split && s_up_mode < RSX_UPSCALE_TAA && !s_fg_on && !eng_reshade_on();

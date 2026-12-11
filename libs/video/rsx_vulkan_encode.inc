@@ -2929,12 +2929,21 @@ static void eng_shutdown(void* user)
     s_active = 0;
 }
 
-#ifndef _WIN32
-static pthread_t s_pc_thread;
+/* The driver's pipeline cache written back beside the SPIR-V: after the
+ * warm-up, every 15 s while pipelines are being built, and at the end. On
+ * Windows with a Win32 thread and an event to wake it (it was first written
+ * on POSIX threads alone), and the file replaced by MoveFileEx, as rename
+ * does not replace one there. */
 static int s_pc_thread_on;
 static int s_pc_quit;
+#ifdef _WIN32
+static HANDLE s_pc_thread;
+static HANDLE s_pc_wake;   /* manual reset: set when the saver is to end */
+#else
+static pthread_t s_pc_thread;
 static pthread_mutex_t s_pc_mtx = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t s_pc_cond = PTHREAD_COND_INITIALIZER;
+#endif
 
 static void eng_pc_save(u32* saved_gen)
 {
@@ -2961,7 +2970,11 @@ static void eng_pc_save(u32* saved_gen)
         if (f) {
             const size_t wr = fwrite(buf, 1, sz, f);
             if (fclose(f) == 0 && wr == sz) {
+#ifdef _WIN32
+                if (MoveFileExA(tmp, s_pc_path, MOVEFILE_REPLACE_EXISTING)) *saved_gen = dirty;
+#else
                 if (rename(tmp, s_pc_path) == 0) *saved_gen = dirty;
+#endif
                 else remove(tmp);
             } else {
                 remove(tmp);
@@ -2973,6 +2986,9 @@ static void eng_pc_save(u32* saved_gen)
 
 static void eng_pc_sleep_ms(unsigned ms)
 {
+#ifdef _WIN32
+    WaitForSingleObject(s_pc_wake, ms);
+#else
     struct timespec ts;
     timespec_get(&ts, TIME_UTC);
     ts.tv_sec += ms / 1000u;
@@ -2981,6 +2997,7 @@ static void eng_pc_sleep_ms(unsigned ms)
     pthread_mutex_lock(&s_pc_mtx);
     if (!s_pc_quit) pthread_cond_timedwait(&s_pc_cond, &s_pc_mtx, &ts);
     pthread_mutex_unlock(&s_pc_mtx);
+#endif
 }
 
 static void* eng_pc_saver_thread(void* arg)
@@ -3001,30 +3018,51 @@ static void* eng_pc_saver_thread(void* arg)
     eng_pc_save(&saved_gen);
     return NULL;
 }
+#ifdef _WIN32
+static DWORD WINAPI eng_pc_saver_thread_win(LPVOID arg)
+{
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    eng_pc_saver_thread(arg);
+    return 0;
+}
+#endif
 
 static void eng_pc_saver_start(void)
 {
     if (s_pc_thread_on || !s_pipeline_cache || !s_pc_path[0]) return;
     s_pc_quit = 0;
+#ifdef _WIN32
+    if (!s_pc_wake && !(s_pc_wake = CreateEventA(NULL, TRUE, FALSE, NULL))) return;
+    ResetEvent(s_pc_wake);
+    if ((s_pc_thread = CreateThread(NULL, 0, eng_pc_saver_thread_win, NULL, 0, NULL)) != NULL) {
+        SetThreadDescription(s_pc_thread, L"vk pipeline cache");
+        s_pc_thread_on = 1;
+    }
+#else
     if (pthread_create(&s_pc_thread, NULL, eng_pc_saver_thread, NULL) == 0)
         s_pc_thread_on = 1;
+#endif
 }
 
 static void eng_pc_saver_stop(void)
 {
     if (!s_pc_thread_on) return;
+#ifdef _WIN32
+    __atomic_store_n(&s_pc_quit, 1, __ATOMIC_RELEASE);
+    SetEvent(s_pc_wake);
+    WaitForSingleObject(s_pc_thread, INFINITE);
+    CloseHandle(s_pc_thread);
+    s_pc_thread = NULL;
+#else
     pthread_mutex_lock(&s_pc_mtx);
     __atomic_store_n(&s_pc_quit, 1, __ATOMIC_RELEASE);
     pthread_cond_signal(&s_pc_cond);
     pthread_mutex_unlock(&s_pc_mtx);
     pthread_join(s_pc_thread, NULL);
+#endif
     s_pc_thread_on = 0;
     s_pc_quit = 0;
 }
-#else
-static void eng_pc_saver_start(void) {}
-static void eng_pc_saver_stop(void) {}
-#endif
 
 static void eng_release_device(void)
 {
