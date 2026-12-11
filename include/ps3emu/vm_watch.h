@@ -48,6 +48,9 @@ uint64_t vm_watch_arm_open(uint32_t ea, uint32_t len, uint32_t* unwatched, uint3
 uint32_t vm_watch_page_size(void);
 /* The host is about to write [ea, ea+len) with a kernel call. */
 void     vm_watch_touch(uint32_t ea, uint32_t len);
+/* Unarm [ea, ea+len) before its memory block is freed/reused: restores write
+ * access on any watched pages and clears watch/quarantine state. */
+void     vm_watch_unarm(uint32_t ea, uint32_t len);
 /* From the vectored exception handler: a fault at host address `addr`.
  * 1 when it was a watched page (now writable, marked written). */
 int      vm_watch_fault(uintptr_t addr, int is_write);

@@ -123,6 +123,45 @@ void vm_watch_touch(uint32_t ea, uint32_t len)
     }
 }
 
+void vm_watch_unarm(uint32_t ea, uint32_t len)
+{
+    if (!s_on || !s_prot || !s_quar || !s_base || !len || !s_size) return;
+    uint64_t start = ea;
+    uint64_t end = (uint64_t)ea + len;
+    if (start >= s_size) return;
+    if (end > s_size) end = s_size;
+    if (end <= start) return;
+    const uint32_t p0 = (uint32_t)(start >> WP_SHIFT);
+    uint32_t p1 = (uint32_t)((end - 1) >> WP_SHIFT);
+    if (p1 >= WP_COUNT) p1 = WP_COUNT - 1;
+    uint32_t run0 = 0;
+    int in_run = 0;
+    for (uint32_t p = p0; p <= p1; p++) {
+        s_quar[p] = 0;
+        if (s_prot[p]) {
+            if (!in_run) { in_run = 1; run0 = p; }
+        } else if (in_run) {
+            DWORD old;
+            VirtualProtect(s_base + ((uint64_t)run0 << WP_SHIFT),
+                           (SIZE_T)(p - run0) << WP_SHIFT, PAGE_READWRITE, &old);
+            for (uint32_t q = run0; q < p; q++) {
+                s_prot[q] = 0;
+                if (s_gen) InterlockedIncrement(&s_gen[q]);
+            }
+            in_run = 0;
+        }
+    }
+    if (in_run) {
+        DWORD old;
+        VirtualProtect(s_base + ((uint64_t)run0 << WP_SHIFT),
+                       (SIZE_T)(p1 - run0 + 1) << WP_SHIFT, PAGE_READWRITE, &old);
+        for (uint32_t q = run0; q <= p1; q++) {
+            s_prot[q] = 0;
+            if (s_gen) InterlockedIncrement(&s_gen[q]);
+        }
+    }
+}
+
 int vm_watch_fault(uintptr_t addr, int is_write)
 {
     if (!s_on || addr < (uintptr_t)s_base || addr >= (uintptr_t)s_base + s_size) return 0;
@@ -323,6 +362,41 @@ void vm_watch_touch(uint32_t ea, uint32_t len)
     for (uint32_t p = p0; p <= p1; p++) {
         if (s_prot[p]) wp_open(p, now);
         else { __atomic_add_fetch(&s_gen[p], 1u, __ATOMIC_RELEASE); s_quar[p] = now; }
+    }
+}
+
+void vm_watch_unarm(uint32_t ea, uint32_t len)
+{
+    if (!s_on || !s_prot || !s_quar || !s_base || !len || !s_size || !s_count) return;
+    uint64_t start = ea;
+    uint64_t end = (uint64_t)ea + len;
+    if (start >= s_size) return;
+    if (end > s_size) end = s_size;
+    if (end <= start) return;
+    const uint32_t p0 = (uint32_t)(start >> s_shift);
+    uint32_t p1 = (uint32_t)((end - 1) >> s_shift);
+    if (p1 >= s_count) p1 = s_count - 1;
+    uint32_t run0 = 0;
+    int in_run = 0;
+    for (uint32_t p = p0; p <= p1; p++) {
+        s_quar[p] = 0;
+        if (s_prot[p]) {
+            if (!in_run) { in_run = 1; run0 = p; }
+        } else if (in_run) {
+            wp_set(s_base + ((uint64_t)run0 << s_shift), (size_t)(p - run0) << s_shift, 1);
+            for (uint32_t q = run0; q < p; q++) {
+                s_prot[q] = 0;
+                if (s_gen) __atomic_add_fetch(&s_gen[q], 1u, __ATOMIC_RELEASE);
+            }
+            in_run = 0;
+        }
+    }
+    if (in_run) {
+        wp_set(s_base + ((uint64_t)run0 << s_shift), (size_t)(p1 - run0 + 1) << s_shift, 1);
+        for (uint32_t q = run0; q <= p1; q++) {
+            s_prot[q] = 0;
+            if (s_gen) __atomic_add_fetch(&s_gen[q], 1u, __ATOMIC_RELEASE);
+        }
     }
 }
 

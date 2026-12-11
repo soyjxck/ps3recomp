@@ -8,6 +8,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include "../../include/ps3emu/log_first.h"   /* relative: tools/test_*memory*.py compile this file alone */
+#include "../../include/ps3emu/vm_watch.h"
+#if defined(__GNUC__) && !defined(_WIN32)
+__attribute__((weak)) void vm_watch_unarm(uint32_t ea, uint32_t len) { (void)ea; (void)len; }
+#endif
 
 /* ---------------------------------------------------------------------------
  * Globals
@@ -347,6 +351,7 @@ int64_t sys_memory_free(ppu_context* ctx)
             else
                 s_total_allocated -= size;
             g_sys_mem_allocs[i].active = 0;
+            vm_watch_unarm(addr, size);
             sys_mem_release(addr, size);
             bump_unlock();
             { static unsigned long _n = 0; if (_n++ < 40 || (_n % 200) == 0)
