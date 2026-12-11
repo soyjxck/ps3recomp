@@ -6,6 +6,14 @@
 #include <stdlib.h>
 #include <string.h>
 
+static uint32_t wp_quar_ms(uint8_t streak)
+{
+    if (streak <= 1) return 2000u;
+    if (streak == 2) return 10000u;
+    if (streak == 3) return 30000u;
+    return 60000u;
+}
+
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -14,7 +22,6 @@
 
 #define WP_SHIFT      12u                     /* 4 KiB pages                   */
 #define WP_COUNT      (1u << 20)              /* the 32-bit guest space        */
-#define WP_QUARANTINE 2000u                   /* ms a written page stays open  */
 
 static uint8_t*       s_base;
 static uint64_t       s_size;
@@ -22,15 +29,17 @@ static int            s_on;
 static volatile LONG* s_gen;      /* writes seen, per page                     */
 static uint8_t*       s_prot;     /* 1: read-only now                          */
 static uint32_t*      s_quar;     /* GetTickCount64 of the last write, or 0    */
+static volatile uint8_t* s_streak; /* consecutive re-fault streak, saturated at 4 */
 static volatile LONGLONG s_faults, s_protected;
 
 void vm_watch_init(uint8_t* base, uint64_t size)
 {
     if (!base || !size) return;
-    s_gen  = (volatile LONG*)calloc(WP_COUNT, sizeof *s_gen);
-    s_prot = (uint8_t*)calloc(WP_COUNT, 1);
-    s_quar = (uint32_t*)calloc(WP_COUNT, sizeof *s_quar);
-    if (!s_gen || !s_prot || !s_quar) return;
+    s_gen    = (volatile LONG*)calloc(WP_COUNT, sizeof *s_gen);
+    s_prot   = (uint8_t*)calloc(WP_COUNT, 1);
+    s_quar   = (uint32_t*)calloc(WP_COUNT, sizeof *s_quar);
+    s_streak = (volatile uint8_t*)calloc(WP_COUNT, 1);
+    if (!s_gen || !s_prot || !s_quar || !s_streak) return;
     s_base = base; s_size = size;
     { const char* e = getenv("RSX_TEX_WATCH"); s_on = !(e && *e == '0'); }
 }
@@ -77,9 +86,10 @@ uint64_t vm_watch_arm(uint32_t ea, uint32_t len, uint32_t* unwatched)
         int ok = s_prot[p];
         if (!ok) {
             const uint32_t q = s_quar[p];
-            if (q && now - q < WP_QUARANTINE) { un++; }
+            const int quarantined = q && (uint32_t)(now - q) < wp_quar_ms(s_streak ? s_streak[p] : 1u);
+            if (quarantined) { un++; }
             else if (!in_run) { in_run = 1; run0 = p; }
-            if (in_run && (q && now - q < WP_QUARANTINE)) { if (!wp_protect_run(run0, p - 1)) un += p - run0; in_run = 0; }
+            if (in_run && quarantined) { if (!wp_protect_run(run0, p - 1)) un += p - run0; in_run = 0; }
             continue;
         }
         if (in_run) { if (!wp_protect_run(run0, p - 1)) un += p - run0; in_run = 0; }
@@ -109,7 +119,8 @@ uint32_t vm_watch_page_size(void) { return 1u << WP_SHIFT; }
 void vm_watch_touch(uint32_t ea, uint32_t len)
 {
     if (!s_on || !len) return;
-    const uint32_t now = (uint32_t)GetTickCount64();
+    const uint32_t raw_now = (uint32_t)GetTickCount64();
+    const uint32_t now = raw_now ? raw_now : 1u;
     const uint32_t p0 = ea >> WP_SHIFT;
     const uint32_t p1 = (uint32_t)(((uint64_t)ea + len - 1) >> WP_SHIFT);
     for (uint32_t p = p0; p <= p1; p++) {
@@ -119,7 +130,8 @@ void vm_watch_touch(uint32_t ea, uint32_t len)
             s_prot[p] = 0;
         }
         InterlockedIncrement(&s_gen[p]);
-        s_quar[p] = now ? now : 1u;
+        s_quar[p] = now;
+        if (s_streak && s_streak[p] == 0) s_streak[p] = 1;
     }
 }
 
@@ -138,6 +150,7 @@ void vm_watch_unarm(uint32_t ea, uint32_t len)
     int in_run = 0;
     for (uint32_t p = p0; p <= p1; p++) {
         s_quar[p] = 0;
+        if (s_streak) s_streak[p] = 0;
         if (s_prot[p]) {
             if (!in_run) { in_run = 1; run0 = p; }
         } else if (in_run) {
@@ -170,9 +183,22 @@ int vm_watch_fault(uintptr_t addr, int is_write)
     (void)is_write;   /* a read cannot fault on a read-only page; whatever it was, open it */
     DWORD old;
     if (!VirtualProtect(s_base + ((uint64_t)p << WP_SHIFT), 1u << WP_SHIFT, PAGE_READWRITE, &old)) return 0;
+    {
+        const uint32_t raw_now = (uint32_t)GetTickCount64();
+        const uint32_t now = raw_now ? raw_now : 1u;
+        const uint32_t prev_q = s_quar[p];
+        if (s_streak) {
+            if (prev_q && (uint32_t)(now - prev_q) < 120000u) {
+                const uint8_t st = s_streak[p];
+                s_streak[p] = (st < 4u) ? (uint8_t)(st + 1u) : 4u;
+            } else {
+                s_streak[p] = 1;
+            }
+        }
+        s_quar[p] = now;
+    }
     s_prot[p] = 0;
     InterlockedIncrement(&s_gen[p]);
-    { const uint32_t now = (uint32_t)GetTickCount64(); s_quar[p] = now ? now : 1u; }
     InterlockedIncrement64(&s_faults);
     return 1;
 }
@@ -234,8 +260,6 @@ static long wp_page_size(void) { return sysconf(_SC_PAGESIZE); }
  * calls vm_watch_fault, which opens the page and lets the store re-run.
  * Everything a fault handler calls here -- mprotect, clock_gettime, atomic
  * increments -- is async-signal-safe. */
-#define WP_QUARANTINE 2000u                   /* ms a written page stays open  */
-
 static uint8_t*           s_base;
 static uint64_t           s_size;
 static int                s_on;
@@ -244,6 +268,7 @@ static uint32_t           s_count;           /* host pages in the guest space */
 static volatile uint32_t* s_gen;             /* writes seen, per page         */
 static volatile uint8_t*  s_prot;            /* 1: read-only now              */
 static volatile uint32_t* s_quar;            /* ms stamp of the last write, 0 */
+static volatile uint8_t*  s_streak;          /* consecutive re-fault streak     */
 static volatile uint64_t  s_faults, s_protected;
 
 static uint32_t wp_now_ms(void)
@@ -271,10 +296,11 @@ void vm_watch_init(uint8_t* base, uint64_t size)
     if ((1L << sh) != pg || ((uintptr_t)base & (uintptr_t)(pg - 1))) return;   /* base must be page aligned */
     s_shift = sh;
     s_count = (uint32_t)(0x100000000ull >> sh);
-    s_gen  = (volatile uint32_t*)calloc(s_count, sizeof *s_gen);
-    s_prot = (volatile uint8_t*)calloc(s_count, 1);
-    s_quar = (volatile uint32_t*)calloc(s_count, sizeof *s_quar);
-    if (!s_gen || !s_prot || !s_quar) return;
+    s_gen    = (volatile uint32_t*)calloc(s_count, sizeof *s_gen);
+    s_prot   = (volatile uint8_t*)calloc(s_count, 1);
+    s_quar   = (volatile uint32_t*)calloc(s_count, sizeof *s_quar);
+    s_streak = (volatile uint8_t*)calloc(s_count, 1);
+    if (!s_gen || !s_prot || !s_quar || !s_streak) return;
     s_base = base; s_size = size;
     { const char* e = getenv("RSX_TEX_WATCH"); s_on = !(e && *e == '0'); }
 }
@@ -317,7 +343,7 @@ uint64_t vm_watch_arm(uint32_t ea, uint32_t len, uint32_t* unwatched)
         if (!s_prot[p]) {
             const uint32_t q = s_quar[p];
             if (q && !now) now = wp_now_ms();
-            const int quarantined = q && now - q < WP_QUARANTINE;
+            const int quarantined = q && (uint32_t)(now - q) < wp_quar_ms(s_streak ? s_streak[p] : 1u);
             if (quarantined) un++;
             else if (!in_run) { in_run = 1; run0 = p; }
             if (in_run && quarantined) { if (!wp_protect_run(run0, p - 1)) un += p - run0; in_run = 0; }
@@ -345,9 +371,22 @@ uint64_t vm_watch_arm_open(uint32_t ea, uint32_t len, uint32_t* unwatched, uint3
 
 uint32_t vm_watch_page_size(void) { return s_shift ? 1u << s_shift : 4096u; }
 
-static void wp_open(uint32_t p, uint32_t now)
+static void wp_open(uint32_t p, uint32_t now, int escalate)
 {
     wp_set(s_base + ((uint64_t)p << s_shift), (size_t)1 << s_shift, 1);
+    if (s_streak) {
+        if (escalate) {
+            const uint32_t prev_q = s_quar[p];
+            if (prev_q && (uint32_t)(now - prev_q) < 120000u) {
+                const uint8_t st = s_streak[p];
+                s_streak[p] = (st < 4u) ? (uint8_t)(st + 1u) : 4u;
+            } else {
+                s_streak[p] = 1;
+            }
+        } else if (s_streak[p] == 0) {
+            s_streak[p] = 1;
+        }
+    }
     s_quar[p] = now;          /* before the flag drops: a racing fault sees a written page */
     s_prot[p] = 0;
     __atomic_add_fetch(&s_gen[p], 1u, __ATOMIC_RELEASE);
@@ -360,8 +399,12 @@ void vm_watch_touch(uint32_t ea, uint32_t len)
     const uint32_t p0 = ea >> s_shift;
     const uint32_t p1 = (uint32_t)(((uint64_t)ea + len - 1) >> s_shift);
     for (uint32_t p = p0; p <= p1; p++) {
-        if (s_prot[p]) wp_open(p, now);
-        else { __atomic_add_fetch(&s_gen[p], 1u, __ATOMIC_RELEASE); s_quar[p] = now; }
+        if (s_prot[p]) wp_open(p, now, 0);
+        else {
+            __atomic_add_fetch(&s_gen[p], 1u, __ATOMIC_RELEASE);
+            s_quar[p] = now;
+            if (s_streak && s_streak[p] == 0) s_streak[p] = 1;
+        }
     }
 }
 
@@ -380,6 +423,7 @@ void vm_watch_unarm(uint32_t ea, uint32_t len)
     int in_run = 0;
     for (uint32_t p = p0; p <= p1; p++) {
         s_quar[p] = 0;
+        if (s_streak) s_streak[p] = 0;
         if (s_prot[p]) {
             if (!in_run) { in_run = 1; run0 = p; }
         } else if (in_run) {
@@ -407,7 +451,7 @@ int vm_watch_fault(uintptr_t addr, int is_write)
     const uint32_t p = (uint32_t)((addr - (uintptr_t)s_base) >> s_shift);
     if (p >= s_count) return 0;
     if (s_prot[p]) {
-        wp_open(p, wp_now_ms());
+        wp_open(p, wp_now_ms(), 1);
         __atomic_add_fetch(&s_faults, 1u, __ATOMIC_RELAXED);
         return 1;
     }

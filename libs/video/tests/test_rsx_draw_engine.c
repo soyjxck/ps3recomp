@@ -87,6 +87,7 @@ void rsx_capture_present(u32 frame, double mean, const u32* regs, u32 nregs, con
 static int g_watch_on;
 static uint64_t g_watch_stamp;
 static uint32_t g_watch_open[32], g_watch_n;
+static uint32_t g_unarm_calls, g_unarm_last_ea, g_unarm_last_len;
 int      vm_watch_available(void) { return g_watch_on; }
 uint64_t vm_watch_arm(uint32_t ea, uint32_t len, uint32_t* unwatched)
 { (void)ea; if (unwatched) *unwatched = g_watch_on ? g_watch_n : len; return g_watch_stamp; }
@@ -98,6 +99,8 @@ uint64_t vm_watch_arm_open(uint32_t ea, uint32_t len, uint32_t* unwatched, uint3
     return g_watch_stamp;
 }
 uint32_t vm_watch_page_size(void) { return 4096u; }
+void     vm_watch_unarm(uint32_t ea, uint32_t len)
+{ g_unarm_calls++; g_unarm_last_ea = ea; g_unarm_last_len = len; }
 void     vm_watch_stats(uint64_t* faults, uint64_t* pages_protected) { if (faults) *faults = 0; if (pages_protected) *pages_protected = 0; }
 
 /* ---- the stub backend ---------------------------------------------------- */
@@ -2316,6 +2319,73 @@ static void test_texture_pages(void)
     engine_down();
 }
 
+static void test_texture_eviction_unarm(void)
+{
+    printf("-- texture eviction vm_watch_unarm\n");
+    /* Case 1: evicting an isolated texture unarms its guest range. */
+    engine_up();
+    g_watch_on = 1;
+    g_watch_n = 0;
+    g_eng_tex_watch = -1;
+    g_unarm_calls = 0; g_unarm_last_ea = 0; g_unarm_last_len = 0;
+
+    const u32 isolated = 0x00020000u;
+    memset(vm_base + isolated, 0x33, 64);
+    bind_texture_unit(RSX_LOCATION_MAIN, isolated);
+    draw_triangle();
+    CHECK(g_unarm_calls == 0, "no unarm before cache fills");
+
+    for (u32 i = 0; i < RSX_DRAW_ENGINE_TEXTURE_CACHE; i++) {
+        rsx_draw_engine_present();
+        bind_texture_unit(RSX_LOCATION_MAIN, 0x00100000u + i * 0x1000u);
+        draw_triangle();
+    }
+    CHECK(g_unarm_calls == 1 && g_unarm_last_ea == isolated && g_unarm_last_len > 0,
+          "evicted isolated texture unarms its watch (%u calls, ea=0x%X len=%u)",
+          g_unarm_calls, g_unarm_last_ea, g_unarm_last_len);
+
+    g_watch_on = 0;
+    g_eng_tex_watch = -1;
+    engine_down();
+
+    /* Case 2: evicting a texture sharing a 4 KiB page with a live texture does NOT unarm. */
+    engine_up();
+    g_watch_on = 1;
+    g_watch_n = 0;
+    g_eng_tex_watch = -1;
+    g_unarm_calls = 0;
+
+    const u32 shared_a = 0x00020000u;
+    const u32 shared_b = 0x00020080u;         /* same 4 KiB page as shared_a */
+    memset(vm_base + shared_a, 0x44, 256);
+    bind_texture_unit(RSX_LOCATION_MAIN, shared_a);
+    draw_triangle();
+    rsx_draw_engine_present();
+    bind_texture_unit(RSX_LOCATION_MAIN, shared_b);
+    draw_triangle();
+
+    /* Fill remaining RSX_DRAW_ENGINE_TEXTURE_CACHE - 1 slots on separate pages so shared_a is evicted
+     * while shared_b remains live. */
+    for (u32 i = 0; i < RSX_DRAW_ENGINE_TEXTURE_CACHE - 2u; i++) {
+        rsx_draw_engine_present();
+        bind_texture_unit(RSX_LOCATION_MAIN, 0x00100000u + i * 0x1000u);
+        draw_triangle();
+    }
+    g_unarm_calls = 0;
+    rsx_draw_engine_present();
+    bind_texture_unit(RSX_LOCATION_MAIN, 0x00100000u + (RSX_DRAW_ENGINE_TEXTURE_CACHE - 2u) * 0x1000u);
+    draw_triangle();
+    CHECK(g_unarm_calls == 0,
+          "evicting texture that shares a page with a live texture does not unarm (%u)",
+          g_unarm_calls);
+
+    engine_down();
+    CHECK(g_unarm_calls == RSX_DRAW_ENGINE_TEXTURE_CACHE,
+          "shutdown unarms all remaining cached textures (%u)", g_unarm_calls);
+    g_watch_on = 0;
+    g_eng_tex_watch = -1;
+}
+
 /* Runs `body` with stderr captured into `out` (NUL-terminated, truncated). */
 static void capture_stderr(void (*body)(void), char* out, size_t cap)
 {
@@ -2418,6 +2488,7 @@ int main(int argc, char** argv)
     test_feedback_per_pass();
     test_feedback_alpha();
     test_texture_pages();
+    test_texture_eviction_unarm();
     test_target_churn();
 
     free(vm_base);
