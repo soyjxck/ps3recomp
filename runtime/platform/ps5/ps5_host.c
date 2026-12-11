@@ -42,6 +42,7 @@
 
 #include "../host_console.h"
 #include "../console_prof.h"
+#include "../ps3_stdio.h"
 
 #include <ps5platform/fp.h>
 #include <ps5platform/kernel.h>
@@ -89,7 +90,6 @@ void ps3_console_init(const char* title)
     snprintf(before, sizeof before, "%s%s.before.log", ps3_console_data_dir(), title && *title ? title : "ps3recomp");
     (void)rename(path, before);
     if (freopen(path, "w", stdout)) {
-        setvbuf(stdout, NULL, _IOLBF, 0);
         chmod(path, 0666);   /* the FTP server is another process: it has to be let in */
         s_log_open = 1;
     }
@@ -98,13 +98,20 @@ void ps3_console_init(const char* title)
     fprintf(stderr, "content %s, data %s: %s\n", ps3_console_content_dir(), ps3_console_data_dir(),
             s_data_why ? s_data_why : "");
     fflush(stderr);
+    /* Buffered from here, as a desktop's log is from its main: 64 KiB a
+     * stream, written out every 50 ms by a thread of its own, on abort and
+     * on a crash (runtime/platform/ps3_stdio.c), and when the title ends
+     * (ps3_console_exit). ppu_run's call used to be the first, and until then
+     * the log went out a line at a time, a system call for each on the thread
+     * that printed it; that call now applies the settings read since. */
+    ps3_stdio_init();
 }
 
 /* host_console.h. The kernel log is read with a debugger's tools; the log
  * file is fetched with what copied the title over. From here both streams are
- * the one that writes the file, a line at a time, so their lines stay in the
- * order they were written (two streams on one file would each write at its
- * own place). The kernel log keeps what was said before this. */
+ * the one that writes the file, so their lines stay in the order they were
+ * written (two streams on one file would each write at its own place). The
+ * kernel log keeps what was said before this. */
 void ps3_console_log_stderr(void)
 {
     if (!s_log_open) return;

@@ -28,7 +28,10 @@
  * and a stderr line can come out in either order.
  *
  * ppu_run() calls ps3_stdio_init(). A host may call it earlier itself, to
- * cover its own startup output; later calls do nothing.
+ * cover its own startup output (the consoles do, from ps3_console_init); a
+ * later call only applies PS3_STDIO_UNBUFFERED and PS3_STDIO_FLUSH_MS as the
+ * environment has them then, for a host whose settings are read after its
+ * first call.
  */
 #ifndef PS3_STDIO_H
 #define PS3_STDIO_H
@@ -37,9 +40,9 @@
 extern "C" {
 #endif
 
-/* Buffer stdout and stderr and start the flush thread (see above). Idempotent.
- * Falls back to the old behaviour (stdout unbuffered) if the thread cannot be
- * started. */
+/* Buffer stdout and stderr and start the flush thread (see above). Once; a
+ * later call applies the two settings again (see above). Falls back to the
+ * old behaviour (stdout unbuffered) if the thread cannot be started. */
 void ps3_stdio_init(void);
 
 /* Flush stdout and stderr now, from the calling thread. For normal paths. */

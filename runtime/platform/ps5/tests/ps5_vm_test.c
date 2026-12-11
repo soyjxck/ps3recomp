@@ -191,12 +191,14 @@ int32_t sceKernelQueryMemoryProtection(void* address, void** start, void** end, 
 }
 
 int sceKernelUsleep(uint32_t microseconds) { usleep(microseconds); return 0; }
-/* the thread priorities ps5_host.c sets and the heap's budget: not this
+/* the thread priorities ps5_host.c sets, the heap's budget and the log's
+ * buffering (ps3_console_init, which the test does not call): not this
  * test's concern, but ps5_host.c must link */
 int scePthreadGetprio(pthread_t thread, int* prio) { (void)thread; *prio = 700; return 0; }
 int scePthreadSetprio(pthread_t thread, int prio) { (void)thread; (void)prio; return 0; }
 int32_t sceKernelAvailableFlexibleMemorySize(size_t* available) { *available = 0; return 0; }
 int32_t sceKernelConfiguredFlexibleMemorySize(size_t* configured) { *configured = 0; return 0; }
+void ps3_stdio_init(void) { }
 int sceSystemServiceHideSplashScreen(void) { return 0; }
 int sceSystemServiceLoadExec(const char* path, const char* const* argv) { (void)path; (void)argv; _exit(3); }
 

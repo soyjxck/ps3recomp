@@ -40,7 +40,7 @@ static DWORD WINAPI ps3_stdio_flusher(LPVOID arg)
 {
     (void)arg;
     for (;;) {
-        WaitForSingleObject(s_wake, s_flush_ms);
+        WaitForSingleObject(s_wake, __atomic_load_n(&s_flush_ms, __ATOMIC_RELAXED));
         if (__atomic_load_n(&s_stop, __ATOMIC_ACQUIRE)) return 0;
         long want = __atomic_load_n(&s_flush_req, __ATOMIC_ACQUIRE);
         fflush(stdout);
@@ -106,9 +106,39 @@ static unsigned ps3_stdio_env_ms(const char* name, unsigned def)
     return (unsigned)v;
 }
 
+/* A call after the first. A host that buffers its own start-up output calls
+ * first, and may do so before its settings have been read (a console's
+ * ps3_console_init: the port's settings file is read after it, into the
+ * environment); what they say applies from the call ppu_run makes. */
+static void ps3_stdio_settings_again(void)
+{
+    if (!__atomic_load_n(&s_buffered, __ATOMIC_ACQUIRE)) return;
+    const char* unbuf = getenv("PS3_STDIO_UNBUFFERED");
+    if (unbuf && unbuf[0] == '1') {
+        __atomic_store_n(&s_buffered, 0, __ATOMIC_RELEASE);   /* a crash has nothing to wait for */
+        __atomic_store_n(&s_stop, 1, __ATOMIC_RELEASE);       /* the thread ends at its next turn */
+        fflush(stdout);
+        fflush(stderr);
+        setvbuf(stdout, NULL, _IONBF, 0);
+        setvbuf(stderr, NULL, _IONBF, 0);
+        fprintf(stderr, "[stdio] stdout/stderr unbuffered from here (PS3_STDIO_UNBUFFERED=1)\n");
+        return;
+    }
+    if (getenv("PS3_STDIO_FLUSH_MS")) {
+        const unsigned ms = ps3_stdio_env_ms("PS3_STDIO_FLUSH_MS", s_flush_ms);
+        if (ms != s_flush_ms) {
+            __atomic_store_n(&s_flush_ms, ms, __ATOMIC_RELAXED);   /* the thread's next wait */
+            fprintf(stderr, "[stdio] flushed every %u ms from here\n", ms);
+        }
+    }
+}
+
 void ps3_stdio_init(void)
 {
-    if (__atomic_exchange_n(&s_init_done, 1, __ATOMIC_ACQ_REL)) return;
+    if (__atomic_exchange_n(&s_init_done, 1, __ATOMIC_ACQ_REL)) {
+        ps3_stdio_settings_again();
+        return;
+    }
 
     const char* unbuf = getenv("PS3_STDIO_UNBUFFERED");
     if (unbuf && unbuf[0] == '1') {
