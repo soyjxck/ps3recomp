@@ -2477,6 +2477,17 @@ static int eng_swapchain_create_ex(int recreate_surface)
             fprintf(stderr, "[rsx engine/vulkan] HDR: %s; the picture stays SDR\n",
                     hd.found && !hd.hdr ? "Windows has HDR off for this display (Settings > Display > Use HDR)"
                                         : "the driver offers no HDR swap chain here");
+            /* What it does offer (format/colour space), so a player's log
+             * says why: a console's or a Linux compositor's display, say. */
+            if (!hd.found || hd.hdr) {
+                char list[512]; size_t at = 0; list[0] = 0;
+                for (u32 i = 0; i < nf && at + 24 < sizeof list; i++) {
+                    const int w = snprintf(list + at, sizeof list - at, "%s%d/%d", i ? ", " : "",
+                                           (int)fmts[i].format, (int)fmts[i].colorSpace);
+                    if (w > 0) at += (size_t)w;
+                }
+                fprintf(stderr, "[rsx engine/vulkan] HDR: the surface offers (VkFormat/VkColorSpaceKHR) %s\n", list);
+            }
         }
     }
     u32 npm = 0; vkGetPhysicalDeviceSurfacePresentModesKHR(s_phys, surf, &npm, NULL);
@@ -2720,6 +2731,29 @@ static int eng_init_device(void)
     vkGetPhysicalDeviceMemoryProperties(s_phys, &s_memprops);
     fprintf(stderr, "[rsx engine/vulkan] device: %s (Vulkan %u.%u.%u)\n", s_props.deviceName,
             VK_API_VERSION_MAJOR(s_props.apiVersion), VK_API_VERSION_MINOR(s_props.apiVersion), VK_API_VERSION_PATCH(s_props.apiVersion));
+    /* The driver and the card's own memory, for a player's log (a driver
+     * version is most of what a GPU-specific report needs). */
+    {   VkPhysicalDeviceDriverProperties dp = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES };
+        VkPhysicalDeviceProperties2 p2 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2 };
+        p2.pNext = &dp;
+        vkGetPhysicalDeviceProperties2(s_phys, &p2);
+        unsigned long long local = 0;
+        for (u32 i = 0; i < s_memprops.memoryHeapCount; i++)
+            if (s_memprops.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) local += s_memprops.memoryHeaps[i].size;
+        const u32 dv = s_props.driverVersion;
+        char ver[48];
+        /* NVIDIA packs 10.8.8.6 bits; the rest use Vulkan's own 10.10.12. */
+        if (s_props.vendorID == 0x10DE)
+            snprintf(ver, sizeof ver, "%u.%u", dv >> 22, (dv >> 14) & 0xFFu);
+        else
+            snprintf(ver, sizeof ver, "%u.%u.%u", VK_API_VERSION_MAJOR(dv), VK_API_VERSION_MINOR(dv), VK_API_VERSION_PATCH(dv));
+        fprintf(stderr, "[rsx engine/vulkan] driver: %s %s (version %s), vendor %04X device %04X, %s, %llu MB of device memory\n",
+                dp.driverName[0] ? dp.driverName : "?", dp.driverInfo, ver, s_props.vendorID, s_props.deviceID,
+                s_props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ? "discrete"
+                : s_props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU ? "integrated"
+                : s_props.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU ? "software" : "other",
+                local >> 20);
+    }
     {   VkFormatProperties fp; vkGetPhysicalDeviceFormatProperties(s_phys, ENG_DEPTH_FMT, &fp);
         if (!(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT)) {
             fprintf(stderr, "[RSX vulkan] D32_SFLOAT_S8_UINT depth is not supported\n"); return -1; } }

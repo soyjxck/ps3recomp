@@ -372,6 +372,16 @@ void rsx_draw_engine_set_backend(const rsx_draw_backend* backend);
  * before the first draw. No keys (the default): nothing is logged. */
 void rsx_draw_engine_known_pipelines(const unsigned long long* keys, unsigned n);
 
+/* The run in one "[session]" line: its length, average and slowest-1% frame
+ * rates, worst frame, frames over 34 ms, pipelines first drawn (and how many
+ * the release's caches lacked). Once; also at exit(). A title that ends with
+ * TerminateProcess or _exit calls it first. */
+void rsx_draw_engine_session_report(void);
+
+/* Seconds since the first frame (the [frametime] lines' clock); 0 before it.
+ * As of the last present. */
+double rsx_draw_engine_run_seconds(void);
+
 /* Is the engine the path this run takes? True when PS3RECOMP_RSX_ENGINE names
  * "dispatch" (or the backend asked for it by default) and a backend has been
  * registered. Read once and cached, so it is cheap in the FIFO walker. */

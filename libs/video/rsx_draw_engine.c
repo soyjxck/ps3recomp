@@ -1975,6 +1975,63 @@ static void eng_motion_prev(u64 vp_hash, u32 n_draw)
 volatile int g_rsx_display_reload;
 int g_eng_tex_watch = -1;
 static unsigned long long s_tex_skips_total;   /* hashes the watch saved, for [frametime] */
+/* Pipelines in the [frametime] window and in the whole run ([session]): first
+ * drawn this run (pipes), of them not among the release's known pipelines
+ * (newp), the walker's time making them, and opaque draws' waits for a build
+ * in the background. */
+typedef struct { u32 pipes, newp; double pipe_ms, wait_ms; } eng_pipe_tally;
+static eng_pipe_tally s_pt_win, s_pt_run;
+static u32 s_known_n;   /* the release's known pipelines (rsx_draw_engine_known_pipelines) */
+
+/* The whole run's frames, for the "[session]" line the game's exit writes: a
+ * player's log then says in one line how the run went. Frame times in 1 ms
+ * steps up to 250 ms (the last step: longer) for the slowest 1 %. */
+#define ENG_FT_STEPS 251u
+static struct { double t0, t1, worst; unsigned long long frames, slow, hitch; u32 steps[ENG_FT_STEPS]; int armed; } s_run;
+
+void rsx_draw_engine_session_report(void)
+{
+    static int said;
+    if (said || s_run.frames < 2 || s_run.t1 <= s_run.t0) return;
+    said = 1;
+    const double span = s_run.t1 - s_run.t0;
+    /* the frame time the slowest 1 % of frames reach */
+    const unsigned long long want = s_run.frames / 100u;
+    unsigned long long acc = 0;
+    u32 step = 0;
+    for (u32 i = ENG_FT_STEPS; i-- > 0;) {
+        acc += s_run.steps[i];
+        if (acc > want) { step = i; break; }
+    }
+    fprintf(stderr, "[session] %.0f s from the first frame: %.1f fps on average; the slowest 1%% of frames %s%.0f ms (%.0f fps); "
+                    "worst frame %.0f ms; %llu of %llu frames over 34 ms, %llu over 25 ms; %u pipelines first drawn",
+            span, (double)s_run.frames / span, step + 1u >= ENG_FT_STEPS ? "over " : "", (double)(step + 1u),
+            1000.0 / (double)(step + 1u), s_run.worst, s_run.slow, s_run.frames, s_run.hitch, s_pt_run.pipes);
+    if (s_known_n) fprintf(stderr, " (%u not in the release's list)", s_pt_run.newp);
+    fprintf(stderr, ", %.0f ms making them, opaque draws waited %.0f ms\n", s_pt_run.pipe_ms, s_pt_run.wait_ms);
+    fflush(stderr);
+}
+
+/* Seconds since the first frame: the clock of the [frametime] lines, for a
+ * title's own log lines. 0 before the first frame. */
+double rsx_draw_engine_run_seconds(void)
+{
+    return s_run.armed ? s_run.t1 - s_run.t0 : 0.0;
+}
+
+/* A present at `now` (s), `ft` ms after the last (below 0: the first). */
+static void eng_session_frame(double now, double ft)
+{
+    if (!s_run.armed) { s_run.armed = 1; s_run.t0 = now; atexit(rsx_draw_engine_session_report); }
+    s_run.t1 = now;
+    if (ft < 0.0) return;
+    s_run.frames++;
+    if (ft > s_run.worst) s_run.worst = ft;
+    if (ft > 34.0) s_run.slow++;
+    if (ft > 25.0) s_run.hitch++;
+    const u32 i = ft >= (double)(ENG_FT_STEPS - 1u) ? ENG_FT_STEPS - 1u : (u32)ft;
+    s_run.steps[i]++;
+}
 static int eng_tex_watch_on(void)
 {
     if (g_eng_tex_watch < 0)
@@ -3656,6 +3713,7 @@ static double eng_pipe_wait_done(eng_pipe_job* j)
     const double ms = (double)(t1.tv_sec - t0.tv_sec) * 1e3 + (double)(t1.tv_nsec - t0.tv_nsec) / 1e6;
     const int done = __atomic_load_n(&j->done, __ATOMIC_ACQUIRE);
     if (!done) j->waited_out = 1;
+    s_pt_win.wait_ms += ms; s_pt_run.wait_ms += ms;
     if (ms >= 20.0)
         fprintf(stderr, "[pipe-wait] frame %u: an opaque draw waited %.1f ms for its pipeline%s\n", g.frames, ms,
                 done ? "" : " -- still not built, skipped until it is");
@@ -3896,7 +3954,6 @@ static void gl_format(char* out, size_t cap, u64 key, u64 vh, u32 vp_instrs, u64
  * so that a player's log says what to add to the list the next release's
  * caches are built from. No keys given: nothing is logged. */
 static u64* s_known_keys;
-static u32 s_known_n;
 static u64* s_new_logged;    /* new keys logged this run (gl_set_add) */
 static u32 s_new_n;
 
@@ -3970,6 +4027,7 @@ static void eng_guest_record(u64 key, u64 fp_key, const u8* vp_uc, u32 vp_instrs
       } }
     if (!s_new_logged && !(s_new_logged = (u64*)calloc(GL_SET_SIZE, sizeof(u64)))) return;
     if (!gl_set_add(s_new_logged, &s_new_n, key)) return;
+    s_pt_win.newp++; s_pt_run.newp++;
     enum { NEW_LOG_MAX = 2000 };
     if (s_new_n <= NEW_LOG_MAX) fprintf(stderr, "[shaders] new pipeline %u: %s\n", s_new_n, line);
     if (s_new_n == NEW_LOG_MAX)
@@ -4470,6 +4528,7 @@ static u32 eng_pipeline_get(const rsx_vertex_layout_plan* layout,
                         (double)(t_create1.tv_nsec - t_create0.tv_nsec) / 1e6;
       total_ms += ms;
       s_fstat.pipes++; s_fstat.pipe_ms += ms;
+      s_pt_win.pipes++; s_pt_win.pipe_ms += ms; s_pt_run.pipes++; s_pt_run.pipe_ms += ms;
       if (ms >= 20.0)
           fprintf(stderr, "[pipe-slow] frame %u: new pipeline took %.1f ms (vp-hlsl %016llx fp-hlsl %016llx); %u built, %.0f ms in all\n",
                   g.frames, ms, (unsigned long long)g.pipelines[g.n_pipelines].vp_hlsl,
@@ -6835,6 +6894,7 @@ static void eng_present(u32 buffer_id)
           const double now = (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
           if (last > 0.0) {
               const double ft = (now - last) * 1000.0;
+              eng_session_frame(now, ft);
               if (ft > worst) worst = ft;
               if (ft > 34.0) slow++;
               if (ft > 25.0) g_rsx_engine_hitches++;
@@ -6863,6 +6923,7 @@ static void eng_present(u32 buffer_id)
               n++;
           } else {
               win_start = first = now;
+              eng_session_frame(now, -1.0);
           }
           last = now;
           if (now - win_start >= 5.0 && n) {
@@ -6879,6 +6940,14 @@ static void eng_present(u32 buffer_id)
                           (unsigned long long)(f - f0), s_tex_skips_total - s0, (unsigned long long)pp);
                   f0 = f; s0 = s_tex_skips_total;
               }
+              /* The window's pipelines, when there were any: a stutter that
+               * comes with them is shaders being made. */
+              if (s_pt_win.pipes || s_pt_win.wait_ms >= 1.0) {
+                  fprintf(stderr, "; %u pipelines first drawn", s_pt_win.pipes);
+                  if (s_known_n) fprintf(stderr, " (%u not in the release's list)", s_pt_win.newp);
+                  fprintf(stderr, ", %.0f ms making them, opaque draws waited %.0f ms", s_pt_win.pipe_ms, s_pt_win.wait_ms);
+              }
+              memset(&s_pt_win, 0, sizeof s_pt_win);
               fputc('\n', stderr);
               win_start = now; worst = 0.0; n = 0; slow = 0;
           }
