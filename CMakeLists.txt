@@ -220,7 +220,10 @@ function(ps3recomp_vk_fsr3 vk_include)
     set(_glue "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/rsx_vulkan_fsr3.cpp")
     target_sources(ps3recomp_runtime PRIVATE ${_sdk} ${_glue})
     set(_inc "${_x}/sdk/include" "${_x}/sdk/src/backends/shared" "${_x}/sdk/src/shared" "${_x}/spirv" "${_x}")
-    if(vk_include)
+    # Not a folder the compiler searches already: on Linux the Vulkan headers'
+    # folder is /usr/include, which as -isystem breaks libstdc++'s
+    # #include_next <math.h> (cmath: math.h not found).
+    if(vk_include AND NOT vk_include IN_LIST CMAKE_CXX_IMPLICIT_INCLUDE_DIRECTORIES)
         list(APPEND _inc "${vk_include}")
     endif()
     set_property(SOURCE ${_sdk} ${_glue} APPEND PROPERTY INCLUDE_DIRECTORIES ${_inc})
