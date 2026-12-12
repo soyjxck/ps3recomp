@@ -2864,6 +2864,13 @@ static int eng_init_device(void)
         }
         free(pc_data);
         s_pc_dirty = 0;
+        if (s_pipeline_cache && s_pc_path[0]) {
+            size_t kept = 0;
+            vkGetPipelineCacheData(s_dev, s_pipeline_cache, &kept, NULL);
+            fprintf(stderr, "[rsx engine/vulkan] pipeline cache: %.1f MB read, the driver kept %.1f MB of it%s\n",
+                    (double)pc_size / 1048576.0, (double)kept / 1048576.0,
+                    pc_size && kept * 4u < pc_size ? " (another build's or driver's: its pipelines are built again)" : "");
+        }
     }
     eng_stats_install();
     vkGetDeviceQueue(s_dev, s_qfam, 0, &s_queue);
@@ -3143,6 +3150,8 @@ static void eng_pc_save(u32* saved_gen)
     }
     const VkResult gr = vkGetPipelineCacheData(s_dev, s_pipeline_cache, &sz, buf);
     ReleaseSRWLockShared(&s_pc_lock);
+    static int said_ok, said_fail;
+    const char* failed = NULL;
     if (gr == VK_SUCCESS && sz) {
         char tmp[1120];
         snprintf(tmp, sizeof tmp, "%s.tmp", s_pc_path);
@@ -3151,15 +3160,35 @@ static void eng_pc_save(u32* saved_gen)
             const size_t wr = fwrite(buf, 1, sz, f);
             if (fclose(f) == 0 && wr == sz) {
 #ifdef _WIN32
-                if (MoveFileExA(tmp, s_pc_path, MOVEFILE_REPLACE_EXISTING)) *saved_gen = dirty;
+                const int moved = MoveFileExA(tmp, s_pc_path, MOVEFILE_REPLACE_EXISTING) != 0;
 #else
-                if (rename(tmp, s_pc_path) == 0) *saved_gen = dirty;
+                /* A rename onto an existing file fails on the Switch's SD card
+                 * (Horizon's file system does not replace), which kept the
+                 * first save of a card forever: the old file goes first there. */
+                int moved = rename(tmp, s_pc_path) == 0;
+                if (!moved) {
+                    remove(s_pc_path);
+                    moved = rename(tmp, s_pc_path) == 0;
+                }
 #endif
-                else remove(tmp);
+                if (moved) *saved_gen = dirty;
+                else { remove(tmp); failed = "the file could not be replaced"; }
             } else {
                 remove(tmp);
+                failed = "the file could not be written";
             }
+        } else {
+            failed = "the file could not be made";
         }
+    } else {
+        failed = "the driver gave no data";
+    }
+    if (!failed && !said_ok) {
+        said_ok = 1;
+        fprintf(stderr, "[rsx engine/vulkan] pipeline cache: %.1f MB saved to %s\n", (double)sz / 1048576.0, s_pc_path);
+    } else if (failed && said_fail < 3) {
+        said_fail++;
+        fprintf(stderr, "[rsx engine/vulkan] pipeline cache: not saved (%s)\n", failed);
     }
     free(buf);
 }
