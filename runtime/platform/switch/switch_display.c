@@ -54,15 +54,75 @@ typedef VkResult (*PFN_vkCreateViSurfaceNN)(VkInstance, const VkViSurfaceCreateI
 extern VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vk_icdGetInstanceProcAddr(VkInstance instance, const char* name)
     __attribute__((weak));
 
+/* libnx's: the transfer memory nvdrv keeps the bookkeeping of every GPU
+ * allocation (NvMap handle) in, 8 MB unless a program says otherwise before
+ * the driver opens nvdrv. */
+extern u32 __nx_nv_transfermem_size;
+
+/* The draw-path fast paths of mesa-switch with nfsmw-nx's driver changes:
+ * cheaper command emission, fewer constant-buffer rebinds, dynamic state by
+ * dirty groups, the pipeline prefetch, and dynamic uniform buffers written to
+ * the root table by differences (the draw engine's two constant buffers are
+ * dynamic ones). Each leaves the same commands in the push buffer and checks
+ * itself against the usual path (its first uses, then one in 1,024 or 4,096);
+ * one that ever differs goes back to it for the session and says so on
+ * stderr. With the UnleashedRecomp changes they run only for a program that
+ * asks (pedido > 0; nfsmw-nx's own build runs them unless refused), through
+ * two structures the driver exports, version 1: nvk_switch_dibujo (584
+ * bytes, its five requests at offset 384, 40 bytes apart) and nvk_switch_set4
+ * (the request at offset 4). Asked for unless PS3_SWITCH_NVK_FAST=0; the
+ * driver's own NVK_SWITCH_DIBUJO=0 and NVK_SWITCH_DYN_UBO_DELTA=0 turn them
+ * off as well. */
+extern int32_t nvk_switch_dibujo[] __attribute__((weak));
+extern int32_t nvk_switch_set4[] __attribute__((weak));
+static void nvk_fast_paths(void)
+{
+    static int done;
+    if (done) return;
+    done = 1;
+    const char* e = getenv("PS3_SWITCH_NVK_FAST");
+    const int want = !(e && e[0] == '0');
+    const int draw = nvk_switch_dibujo && nvk_switch_dibujo[0] == 1;
+    const int set4 = nvk_switch_set4 && nvk_switch_set4[0] == 1;
+    if (!nvk_switch_dibujo && !nvk_switch_set4) return;   /* a driver without them */
+    /* (1 asks; 0 refuses, which nfsmw-nx's own build, that runs them for a
+     * program that says nothing, needs to hear) */
+    if (draw)
+        for (int m = 0; m < 5; m++) nvk_switch_dibujo[(384 + 40 * m) / 4] = want;
+    if (set4) nvk_switch_set4[1] = want;
+    fprintf(stderr, "[display] NVK fast paths: %s (draw contract %s, set 4 contract %s)\n",
+            want ? "requested" : "not requested (PS3_SWITCH_NVK_FAST=0)",
+            draw ? "v1" : nvk_switch_dibujo ? "of another version" : "absent",
+            set4 ? "v1" : nvk_switch_set4 ? "of another version" : "absent");
+}
+
 void* ps3_console_vk_loader(void)
 {
     if (!&vk_icdGetInstanceProcAddr) return NULL;
-    /* NVK offers a GPU it is not conformant on -- the console's Maxwell is
-     * one -- only where this is set, and names no device otherwise. Its own
-     * shader cache on disk stands down for the engine's (a variable already
-     * set is left as it is). */
+    /* The drivers read these when the instance and the device are made; a
+     * variable already set (<title>.env) is left as it is.
+     *  - nvk-switch (Mesa 25.0.7) offers the console's Maxwell, a GPU NVK is
+     *    not conformant on, only where NVK_I_WANT_A_BROKEN_VULKAN_DRIVER is
+     *    set (mesa-switch skips that check on the Switch).
+     *  - Mesa's shader cache on disk stands down for the engine's pipeline
+     *    cache, which holds the same binaries.
+     *  - NVK_ZCULL (mesa-switch with the UnleashedRecomp changes): the
+     *    direction of the hierarchical depth test. The game's depth tests
+     *    are LEQUAL (every depth-tested pipeline of the shipped list), the
+     *    LESS direction; "off" turns ZCULL off to compare. */
     setenv("NVK_I_WANT_A_BROKEN_VULKAN_DRIVER", "1", 0);
     setenv("MESA_SHADER_CACHE_DISABLE", "true", 0);
+    setenv("NVK_ZCULL", "less", 0);
+    /* PS3_SWITCH_NVMAP_MB: more of that transfer memory, for a driver that
+     * runs out of it (nvdrv's LibnxNvidiaError_SharedMemoryTooSmall, 0x235C,
+     * seen by nfsmw-nx at about 4,000 live allocations); libnx's otherwise. */
+    const char* e = getenv("PS3_SWITCH_NVMAP_MB");
+    const unsigned mb = e ? (unsigned)strtoul(e, NULL, 10) : 0;
+    if (mb >= 8 && mb <= 256) {
+        __nx_nv_transfermem_size = (u32)mb << 20;
+        fprintf(stderr, "[display] nvdrv's transfer memory: %u MB (PS3_SWITCH_NVMAP_MB)\n", mb);
+    }
+    nvk_fast_paths();
     return (void*)vk_icdGetInstanceProcAddr;
 }
 
@@ -123,9 +183,18 @@ int ps3_console_vk_create_surface(void* instance_handle, uint64_t* surface_out)
  * reference the last presented image", mesa-switch's wsi_common_switch.c).
  * Kept, the swap chain held the window, and the game's could not have it
  * (nwindowSetDimensions: 0xf59, LibnxError_AlreadyInitialized). The caller
- * has waited for the GPU and presents nothing more on that swap chain. */
+ * has waited for the GPU and presents nothing more on that swap chain.
+ *
+ * mesa-switch's swap chain does it itself, in that order (a buffer still out
+ * cancelled, the window released, then the images freed), and one that finds
+ * the window already let go of cannot cancel into it: it takes the window for
+ * one whose buffers it no longer knows and refuses it to every later swap
+ * chain. With that driver (its Horizon backend's symbol is linked) this does
+ * nothing. */
+extern void nouveau_horizon_runtime_get(void) __attribute__((weak));   /* mesa-switch's */
 void ps3_switch_window_release(void)
 {
+    if (&nouveau_horizon_runtime_get) return;
     NWindow* window = nwindowGetDefault();
     if (!nwindowIsValid(window) || !window->slots_configured) return;
     const Result rc = nwindowReleaseBuffers(window);
