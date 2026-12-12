@@ -1012,6 +1012,7 @@ static void sync_stats_add(int line, double ms)
 extern double g_rsx_frame_gpu_wait_ms;   /* rsx_draw_engine.c: blocking GPU waits since the last present */
 static volatile u64 s_fence_exec;        /* the last batch executed (see fence_signal) */
 static int tr_on(void); static double tr_now(void); static void tr_wait(u64 v, int line, double t0);
+static void eng_gpu_lost(const char* where);   /* below, with DRED */
 static void fence_wait_at(u64 v, int line)
 {
     if (!v || CALL0(s_fence, GetCompletedValue) >= v) return;
@@ -1042,7 +1043,7 @@ static void fence_wait_at(u64 v, int line)
         fprintf(stderr, "[rsx engine/d3d12] fence %llu stuck %ds (completed %llu, removed=0x%08lX)\n",
                 (unsigned long long)v, 2 * (tries + 1),
                 (unsigned long long)CALL0(s_fence, GetCompletedValue), (long)rr);
-        if (rr != S_OK) { s_ready = 0; return; }
+        if (rr != S_OK) { eng_gpu_lost("a fence wait"); s_ready = 0; return; }
     }
 }
 #define fence_wait(v) fence_wait_at((v), __LINE__)
@@ -2611,9 +2612,131 @@ static void eng_debug_drain(void)
     if (n) CALL0(s_infoq, ClearStoredMessages);
 }
 
+/* ---- the GPU lost (device removed) -------------------------------------------
+ * A hung or reset GPU ends the device for good: every call after fails, and a
+ * player's log said only "Present failed: 0x887A0005 (removed 0x887A0007)"
+ * (0.8.3, an RX 7800 XT with MSAA x8, in an intro cutscene). DRED (Device
+ * Removed Extended Data) is asked for before the device is made: the
+ * runtime then keeps the GPU's progress through each command list
+ * (auto-breadcrumbs) and the allocations a page fault touched, and the first
+ * time the device is found removed the log gets what it means, the last
+ * operations each command list reached and the fault's address and
+ * objects. RSX_D3D12_DRED=0 leaves it off; =faults keeps the page faults
+ * only (no breadcrumbs). */
+static int s_dred_on;
+static void eng_dred_enable(void)
+{
+    const char* e = getenv("RSX_D3D12_DRED");
+    if (e && e[0] == '0') return;
+    const int crumbs = !(e && !_stricmp(e, "faults"));
+    ID3D12DeviceRemovedExtendedDataSettings* st = NULL;
+    if (FAILED(D3D12GetDebugInterface(&IID_ID3D12DeviceRemovedExtendedDataSettings, (void**)&st)) || !st) return;
+    if (crumbs) CALL(st, SetAutoBreadcrumbsEnablement, D3D12_DRED_ENABLEMENT_FORCED_ON);
+    CALL(st, SetPageFaultEnablement, D3D12_DRED_ENABLEMENT_FORCED_ON);
+    RELEASE(st);
+    s_dred_on = 1 + crumbs;
+    fprintf(stderr, "[rsx engine/d3d12] DRED on: %s kept for a lost GPU's report (RSX_D3D12_DRED=0 turns it off)\n",
+            crumbs ? "the command lists' progress and page faults" : "page faults");
+}
+
+static const char* eng_removed_text(HRESULT r)
+{
+    switch ((unsigned long)r) {
+    case 0x887A0006ul: return "the GPU stopped responding (DXGI_ERROR_DEVICE_HUNG: a command ran too long or was malformed)";
+    case 0x887A0007ul: return "the GPU was reset (DXGI_ERROR_DEVICE_RESET: Windows reset it after it stopped responding, a driver timeout)";
+    case 0x887A0005ul: return "the GPU went away (DXGI_ERROR_DEVICE_REMOVED: a driver update or crash, or the card removed)";
+    case 0x887A0020ul: return "the driver failed (DXGI_ERROR_DRIVER_INTERNAL_ERROR)";
+    case 0x8007000Eul: return "out of memory (E_OUTOFMEMORY)";
+    default: return "the device was removed";
+    }
+}
+
+static const char* eng_dred_op(D3D12_AUTO_BREADCRUMB_OP op)
+{
+    switch (op) {
+    case D3D12_AUTO_BREADCRUMB_OP_SETMARKER: return "SetMarker";
+    case D3D12_AUTO_BREADCRUMB_OP_BEGINEVENT: return "BeginEvent";
+    case D3D12_AUTO_BREADCRUMB_OP_ENDEVENT: return "EndEvent";
+    case D3D12_AUTO_BREADCRUMB_OP_DRAWINSTANCED: return "DrawInstanced";
+    case D3D12_AUTO_BREADCRUMB_OP_DRAWINDEXEDINSTANCED: return "DrawIndexedInstanced";
+    case D3D12_AUTO_BREADCRUMB_OP_EXECUTEINDIRECT: return "ExecuteIndirect";
+    case D3D12_AUTO_BREADCRUMB_OP_DISPATCH: return "Dispatch";
+    case D3D12_AUTO_BREADCRUMB_OP_COPYBUFFERREGION: return "CopyBufferRegion";
+    case D3D12_AUTO_BREADCRUMB_OP_COPYTEXTUREREGION: return "CopyTextureRegion";
+    case D3D12_AUTO_BREADCRUMB_OP_COPYRESOURCE: return "CopyResource";
+    case D3D12_AUTO_BREADCRUMB_OP_RESOLVESUBRESOURCE: return "ResolveSubresource";
+    case D3D12_AUTO_BREADCRUMB_OP_CLEARRENDERTARGETVIEW: return "ClearRenderTargetView";
+    case D3D12_AUTO_BREADCRUMB_OP_CLEARUNORDEREDACCESSVIEW: return "ClearUnorderedAccessView";
+    case D3D12_AUTO_BREADCRUMB_OP_CLEARDEPTHSTENCILVIEW: return "ClearDepthStencilView";
+    case D3D12_AUTO_BREADCRUMB_OP_RESOURCEBARRIER: return "ResourceBarrier";
+    case D3D12_AUTO_BREADCRUMB_OP_EXECUTEBUNDLE: return "ExecuteBundle";
+    case D3D12_AUTO_BREADCRUMB_OP_PRESENT: return "Present";
+    case D3D12_AUTO_BREADCRUMB_OP_RESOLVEQUERYDATA: return "ResolveQueryData";
+    case D3D12_AUTO_BREADCRUMB_OP_BEGINSUBMISSION: return "BeginSubmission";
+    case D3D12_AUTO_BREADCRUMB_OP_ENDSUBMISSION: return "EndSubmission";
+    case D3D12_AUTO_BREADCRUMB_OP_RESOLVESUBRESOURCEREGION: return "ResolveSubresourceRegion";
+    default: return "other";
+    }
+}
+
+/* Once: what the removal means, and DRED's record of where the GPU was. */
+static void eng_gpu_lost(const char* where)
+{
+    static volatile LONG said;
+    if (!s_dev || InterlockedExchange(&said, 1)) return;
+    const HRESULT r = CALL0(s_dev, GetDeviceRemovedReason);
+    if (r == S_OK) { said = 0; return; }
+    fprintf(stderr, "[rsx engine/d3d12] GPU LOST at %s: %s (0x%08lX). The picture cannot come back in this run: "
+                    "restart the game. A lower MSAA or resolution may avoid it; a driver update may too.\n",
+            where, eng_removed_text(r), (unsigned long)r);
+    if (!s_dred_on) { fprintf(stderr, "[rsx engine/d3d12] (DRED was off: RSX_D3D12_DRED)\n"); fflush(stderr); return; }
+    ID3D12DeviceRemovedExtendedData1* dred = NULL;
+    if (FAILED(CALL(s_dev, QueryInterface, &IID_ID3D12DeviceRemovedExtendedData1, (void**)&dred)) || !dred) {
+        fprintf(stderr, "[dred] not available\n");
+        fflush(stderr);
+        return;
+    }
+    D3D12_DRED_AUTO_BREADCRUMBS_OUTPUT1 bc = {0};
+    if (s_dred_on > 1 && SUCCEEDED(CALL(dred, GetAutoBreadcrumbsOutput1, &bc))) {
+        /* The command lists the GPU had not finished: last < count. */
+        int shown = 0;
+        for (const D3D12_AUTO_BREADCRUMB_NODE1* nd = bc.pHeadAutoBreadcrumbNode; nd && shown < 8; nd = nd->pNext) {
+            const UINT last = nd->pLastBreadcrumbValue ? *nd->pLastBreadcrumbValue : 0;
+            if (last >= nd->BreadcrumbCount) continue;   /* finished */
+            shown++;
+            fprintf(stderr, "[dred] unfinished command list %s on %s: %u of %u operations done; around it:",
+                    nd->pCommandListDebugNameA ? nd->pCommandListDebugNameA : "(unnamed)",
+                    nd->pCommandQueueDebugNameA ? nd->pCommandQueueDebugNameA : "(unnamed queue)",
+                    last, nd->BreadcrumbCount);
+            if (nd->pCommandHistory) {
+                const UINT first = last > 6 ? last - 6 : 0, end = last + 3 < nd->BreadcrumbCount ? last + 3 : nd->BreadcrumbCount - 1;
+                for (UINT i = first; i <= end; i++)
+                    fprintf(stderr, " %s%s", i == last ? ">" : "", eng_dred_op(nd->pCommandHistory[i]));
+            }
+            fputc(10, stderr);
+        }
+        if (!shown) fprintf(stderr, "[dred] every command list it saw was finished\n");
+    }
+    D3D12_DRED_PAGE_FAULT_OUTPUT1 pf = {0};
+    if (SUCCEEDED(CALL(dred, GetPageFaultAllocationOutput1, &pf)) && pf.PageFaultVA) {
+        fprintf(stderr, "[dred] page fault at GPU address 0x%016llX\n", (unsigned long long)pf.PageFaultVA);
+        const D3D12_DRED_ALLOCATION_NODE1* lists[2] = { pf.pHeadExistingAllocationNode, pf.pHeadRecentFreedAllocationNode };
+        static const char* const kind[2] = { "existing", "freed" };
+        for (int l = 0; l < 2; l++) {
+            int k = 0;
+            for (const D3D12_DRED_ALLOCATION_NODE1* a = lists[l]; a && k < 8; a = a->pNext, k++)
+                fprintf(stderr, "[dred]   %s allocation: type %u, %s\n", kind[l], (unsigned)a->AllocationType,
+                        a->ObjectNameA ? a->ObjectNameA : "(unnamed)");
+        }
+    }
+    RELEASE(dred);
+    fflush(stderr);
+}
+
 static int eng_init_device(u32 width, u32 height)
 {
     HRESULT hr;
+    eng_dred_enable();
     if (getenv("D3D12_DBG")) {
         ID3D12Debug* dbg = NULL;
         if (SUCCEEDED(D3D12GetDebugInterface(&IID_ID3D12Debug, (void**)&dbg)) && dbg) {
@@ -6837,6 +6960,7 @@ static u64 eng_submit_list(u64 batch_fence)
     if (FAILED(hr)) {
         fprintf(stderr, "[rsx engine/d3d12] command list Close failed: 0x%08lX (removed 0x%08lX)\n",
                 (long)hr, (long)CALL0(s_dev, GetDeviceRemovedReason));
+        eng_gpu_lost("a command list's close");
         s_ready = 0;
     } else {
         eng_present_order();
@@ -7174,6 +7298,23 @@ static volatile LONG s_pres_quit;
 static UINT s_pres_interval, s_pres_flags;
 static volatile LONG s_pres_pending;   /* handed over, not yet presented */
 
+/* RSX_D3D12_TEST_LOSE=<s>: the device removed that many seconds in
+ * (ID3D12Device5::RemoveDevice), a test of the lost GPU's report. */
+static void eng_test_lose(void)
+{
+    static long lose_ms = -1;
+    static ULONGLONG t0;
+    if (lose_ms < 0) { const char* e = getenv("RSX_D3D12_TEST_LOSE"); lose_ms = e ? atol(e) * 1000L : 0; t0 = GetTickCount64(); }
+    if (lose_ms <= 0 || GetTickCount64() - t0 < (ULONGLONG)lose_ms) return;
+    lose_ms = 0;
+    ID3D12Device5* d5 = NULL;
+    if (SUCCEEDED(CALL(s_dev, QueryInterface, &IID_ID3D12Device5, (void**)&d5)) && d5) {
+        fprintf(stderr, "[rsx engine/d3d12] RSX_D3D12_TEST_LOSE: removing the device\n");
+        CALL0(d5, RemoveDevice);
+        RELEASE(d5);
+    }
+}
+
 static DWORD WINAPI eng_present_thread(LPVOID arg)
 {
     (void)arg;
@@ -7182,12 +7323,14 @@ static DWORD WINAPI eng_present_thread(LPVOID arg)
         if (s_pres_quit) break;
         rsx_present_pace();
         if (s_sl_on) rsx_sl_present(0);
+        eng_test_lose();
         const HRESULT hr = CALL(s_swap, Present, s_pres_interval, s_pres_flags);
         if (s_sl_on) rsx_sl_present(1);
         if (FAILED(hr)) {
             static int n = 0;
             if (n < 8 && ++n) fprintf(stderr, "[rsx engine/d3d12] Present failed: 0x%08lX (removed 0x%08lX)\n",
                                  (long)hr, (long)CALL0(s_dev, GetDeviceRemovedReason));
+            eng_gpu_lost("a present");
         }
         InterlockedExchange(&s_pres_pending, 0);
         SetEvent(s_pres_done);
@@ -7847,12 +7990,14 @@ static void eng_submit(u32 present_surface, int wait)
             eng_present_join();
             rsx_present_pace();
             if (s_sl_on) rsx_sl_present(0);
+            eng_test_lose();
             HRESULT hr = CALL(s_swap, Present, (UINT)s_vsync, pflags);
             if (s_sl_on) rsx_sl_present(1);
             if (FAILED(hr)) {
                 static int n = 0;
                 if (n < 8 && ++n) fprintf(stderr, "[rsx engine/d3d12] Present failed: 0x%08lX (removed 0x%08lX)\n",
                                      (long)hr, (long)CALL0(s_dev, GetDeviceRemovedReason));
+                eng_gpu_lost("a present");
             }
         }
         if (hl > 0.0) QueryPerformanceCounter(&pq1);
