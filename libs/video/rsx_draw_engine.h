@@ -493,6 +493,11 @@ rsx_overlay_fn rsx_overlay_get(void** user);
  * viewport is not the window's whenever the bars are cut away, whatever it
  * returns. */
 int rsx_present_layout(u32 fw, u32 fh, u32 ww, u32 wh, float vp[4], int rect[4]);
+/* A point of the window (0..1 from its top left) as a point of the frame
+ * (0..1 of its width and height, outside that range in the bars), as the last
+ * present laid the frame out: for a pointer over the title's picture. 0
+ * before the first present. Any thread. */
+int rsx_present_window_to_frame(float wx, float wy, float* fx, float* fy);
 
 /* RSX_UPSCALE (rsx_upscale_mode): how a scene drawn smaller than the frame
  * becomes the frame. FSR1 is spatial; from TAA on the upscaler is temporal:

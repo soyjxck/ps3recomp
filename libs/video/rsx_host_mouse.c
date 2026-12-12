@@ -19,6 +19,7 @@ static volatile LONG s_dx, s_dy, s_wheel;
 static volatile LONG s_escape_closes = 1;
 static volatile LONG s_frame_click;   /* the window's frame (its title bar) is held */
 static volatile LONG s_modal;         /* Windows' own loop: the window moved or sized, its menu open */
+static volatile LONG s_free = RSX_MOUSE_FREE_DEFAULT;   /* the cursor while not held */
 
 /* A mouse button down (the buttons as they are, swapped or not). */
 static int button_down(void)
@@ -55,6 +56,15 @@ static void mouse_apply(HWND hwnd)
     } else {
         if (s_held) ClipCursor(NULL);
         InterlockedExchange(&s_held, 0);
+        /* free: the shape the port asked for, now rather than at the next move */
+        if (s_free != RSX_MOUSE_FREE_DEFAULT && GetForegroundWindow() == hwnd) {
+            POINT pt;
+            RECT rc;
+            GetCursorPos(&pt);
+            ScreenToClient(hwnd, &pt);
+            GetClientRect(hwnd, &rc);
+            if (PtInRect(&rc, pt)) SetCursor(s_free == RSX_MOUSE_FREE_HIDDEN ? NULL : LoadCursor(NULL, IDC_ARROW));
+        }
     }
 }
 
@@ -77,14 +87,19 @@ int rsx_host_mouse_message(void* hwnd_, unsigned msg, uintptr_t wp, intptr_t lp,
     case WM_INPUT: {
         RAWINPUT ri;
         UINT size = sizeof ri;
-        if ((s_held || s_want) &&
+        if ((s_held || s_want || s_free != RSX_MOUSE_FREE_DEFAULT) &&
             GetRawInputData((HRAWINPUT)lp, RID_INPUT, &ri, &size, sizeof(RAWINPUTHEADER)) != (UINT)-1 &&
             ri.header.dwType == RIM_TYPEMOUSE) {
             if (!s_held) {   /* the click that brought the window in front let go, wherever the pointer is */
-                if (ri.data.mouse.usButtonFlags &
-                    (RI_MOUSE_LEFT_BUTTON_UP | RI_MOUSE_RIGHT_BUTTON_UP | RI_MOUSE_MIDDLE_BUTTON_UP))
+                if (s_want && (ri.data.mouse.usButtonFlags &
+                               (RI_MOUSE_LEFT_BUTTON_UP | RI_MOUSE_RIGHT_BUTTON_UP | RI_MOUSE_MIDDLE_BUTTON_UP)))
                     mouse_apply(hwnd);
-                if (!s_held) return 0;
+                if (!s_held) {   /* free: a port's menus may count the wheel */
+                    if (s_free != RSX_MOUSE_FREE_DEFAULT && (ri.data.mouse.usButtonFlags & RI_MOUSE_WHEEL) &&
+                        GetForegroundWindow() == hwnd)
+                        InterlockedExchangeAdd(&s_wheel, (SHORT)ri.data.mouse.usButtonData);
+                    return 0;
+                }
             }
             if (!(ri.data.mouse.usFlags & MOUSE_MOVE_ABSOLUTE)) {
                 InterlockedExchangeAdd(&s_dx, ri.data.mouse.lLastX);
@@ -96,8 +111,14 @@ int rsx_host_mouse_message(void* hwnd_, unsigned msg, uintptr_t wp, intptr_t lp,
         return 0;   /* DefWindowProc still has its cleanup to do */
     }
     case WM_SETCURSOR:
-        if (s_held && LOWORD(lp) == HTCLIENT) {
+        /* (a window behind another is sent this too as the pointer crosses it: hidden only in front) */
+        if (LOWORD(lp) == HTCLIENT && (s_held || (s_free == RSX_MOUSE_FREE_HIDDEN && GetForegroundWindow() == hwnd))) {
             SetCursor(NULL);
+            *result = TRUE;
+            return 1;
+        }
+        if (LOWORD(lp) == HTCLIENT && s_free == RSX_MOUSE_FREE_SHOWN) {
+            SetCursor(LoadCursor(NULL, IDC_ARROW));
             *result = TRUE;
             return 1;
         }
@@ -169,6 +190,28 @@ int rsx_host_mouse_take_wheel(void)
 
 void rsx_host_window_escape_closes(int on) { InterlockedExchange(&s_escape_closes, on ? 1 : 0); }
 
+void rsx_host_mouse_free(int mode)
+{
+    if (mode < RSX_MOUSE_FREE_DEFAULT || mode > RSX_MOUSE_FREE_HIDDEN) mode = RSX_MOUSE_FREE_DEFAULT;
+    if (InterlockedExchange(&s_free, mode) == mode) return;
+    if (s_hwnd) PostMessageA(s_hwnd, MSG_APPLY, 0, 0);
+}
+
+int rsx_host_mouse_pointer(float* x, float* y, unsigned* buttons)
+{
+    HWND hwnd = s_hwnd;
+    POINT pt;
+    RECT rc;
+    if (!hwnd || s_held || GetForegroundWindow() != hwnd || IsIconic(hwnd)) return 0;
+    if (!GetCursorPos(&pt) || !ScreenToClient(hwnd, &pt) || !GetClientRect(hwnd, &rc)) return 0;
+    if (rc.right <= 0 || rc.bottom <= 0 || !PtInRect(&rc, pt)) return 0;
+    *x = ((float)pt.x + 0.5f) / (float)rc.right;
+    *y = ((float)pt.y + 0.5f) / (float)rc.bottom;
+    *buttons = ((GetAsyncKeyState(VK_LBUTTON) & 0x8000) ? 1u : 0u) | ((GetAsyncKeyState(VK_RBUTTON) & 0x8000) ? 2u : 0u) |
+               ((GetAsyncKeyState(VK_MBUTTON) & 0x8000) ? 4u : 0u);
+    return 1;
+}
+
 #elif defined(__APPLE__)
 
 /* The Metal backend's window: rsx_metal_backend.m has these. */
@@ -184,6 +227,12 @@ int rsx_host_mouse_captured(void) { return 0; }
 void rsx_host_mouse_take_motion(int* dx, int* dy) { *dx = 0; *dy = 0; }
 int rsx_host_mouse_take_wheel(void) { return 0; }
 void rsx_host_window_escape_closes(int on) { (void)on; }
+void rsx_host_mouse_free(int mode) { (void)mode; }
+int rsx_host_mouse_pointer(float* x, float* y, unsigned* buttons)
+{
+    (void)x; (void)y; (void)buttons;
+    return 0;
+}
 void rsx_host_mouse_attach(void* hwnd) { (void)hwnd; }
 int rsx_host_mouse_message(void* hwnd, unsigned msg, uintptr_t wp, intptr_t lp, intptr_t* result)
 {

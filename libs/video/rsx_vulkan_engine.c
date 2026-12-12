@@ -1731,6 +1731,7 @@ static volatile LONG s_focused;
 /* The mouse of rsx_host_mouse.h, as rsx_host_mouse.c has it on Windows:
  * relative motion and the wheel's notches, counted only while captured. */
 static volatile LONG s_m_want, s_m_held, s_m_dx, s_m_dy, s_m_wheel;
+static volatile LONG s_m_free;   /* RSX_MOUSE_FREE_*: the cursor while not held */
 /* SDL 3 reports motion and the wheel as floats: what has not made a whole
  * count yet waits here for the next event (the pump's own). */
 static float s_m_frac_x, s_m_frac_y, s_m_frac_wheel;
@@ -1809,9 +1810,10 @@ static void eng_mouse_apply(void)
     InterlockedExchange(&s_m_held, hold ? 1 : 0);
     /* The cursor over the window: hidden while it has the focus, taken or not
      * -- a pad player has no use for it, and on a Steam Deck the trackpad
-     * moves it whether or not the game reads the mouse. */
+     * moves it whether or not the game reads the mouse -- unless the port
+     * asks for it while free (its menus take the pointer). */
     static int shown = -1;
-    const int show = !s_focused;
+    const int show = !s_focused || (!hold && s_m_free == RSX_MOUSE_FREE_SHOWN);
     if (show != shown) { if (show) SDL_ShowCursor(); else SDL_HideCursor(); shown = show; }
 }
 
@@ -1882,7 +1884,7 @@ static void eng_sdl_event(const SDL_Event* e)
     case SDL_EVENT_WINDOW_MOUSE_LEAVE: InterlockedExchange(&s_cur_in, 0); break;
     case SDL_EVENT_MOUSE_WHEEL:
         if (e->wheel.which == SDL_TOUCH_MOUSEID) break;    /* a finger's, as above */
-        if (s_m_held) {
+        if (s_m_held || (s_focused && s_m_free != RSX_MOUSE_FREE_DEFAULT)) {
             const float y = e->wheel.direction == SDL_MOUSEWHEEL_FLIPPED ? -e->wheel.y : e->wheel.y;
             InterlockedExchangeAdd(&s_m_wheel, eng_whole(&s_m_frac_wheel, y));
         }
@@ -1916,6 +1918,17 @@ void rsx_host_mouse_take_motion(int* dx, int* dy)
 }
 int rsx_host_mouse_take_wheel(void) { return (int)InterlockedExchange(&s_m_wheel, 0); }
 void rsx_host_window_escape_closes(int on) { InterlockedExchange(&s_escape_closes, on ? 1 : 0); }
+void rsx_host_mouse_free(int mode)
+{
+    InterlockedExchange(&s_m_free, mode >= RSX_MOUSE_FREE_DEFAULT && mode <= RSX_MOUSE_FREE_HIDDEN ? mode : 0);
+}
+int rsx_host_mouse_pointer(float* x, float* y, unsigned* buttons)
+{
+    unsigned b = 0;
+    if (!rsx_vulkan_engine_cursor(x, y, &b)) return 0;
+    *buttons = b & 7u;
+    return 1;
+}
 void rsx_host_mouse_attach(void* hwnd) { (void)hwnd; }
 int rsx_host_mouse_message(void* hwnd, unsigned msg, uintptr_t wp, intptr_t lp, intptr_t* result)
 {

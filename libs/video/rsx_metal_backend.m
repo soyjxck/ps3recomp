@@ -9270,6 +9270,16 @@ int rsx_host_mouse_take_wheel(void) { return __atomic_exchange_n(&s_mouse_wheel,
 
 /* Escape never closed this window (the key monitor takes every plain key). */
 void rsx_host_window_escape_closes(int on) { (void)on; }
+/* The cursor while free stays the system's (shown) and the wheel already
+ * counts then (host_cursor_event); a hidden cursor is not asked of AppKit. */
+void rsx_host_mouse_free(int mode) { (void)mode; }
+int rsx_host_mouse_pointer(float* x, float* y, unsigned* buttons)
+{
+    unsigned b = 0;
+    if (!rsx_metal_backend_cursor(x, y, &b)) return 0;
+    *buttons = b & 7u;
+    return 1;
+}
 void rsx_host_mouse_attach(void* hwnd) { (void)hwnd; }
 int rsx_host_mouse_message(void* hwnd, unsigned msg, uintptr_t wp, intptr_t lp, intptr_t* result)
 {

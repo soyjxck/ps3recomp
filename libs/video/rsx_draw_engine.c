@@ -1494,6 +1494,7 @@ void rsx_canvas_remap_set(u32 mark, float k, float x, float y)
 
 /* rsx_present_layout (rsx_draw_engine.h). */
 static volatile float s_content_aspect, s_screen_aspect, s_window_aspect;
+static volatile float s_frame_aspect;   /* the last frame presented: its width over its height */
 static unsigned s_frame_draws;   /* the frame's so far */
 static int s_frame_video;        /* the frame has drawn a movie's picture */
 void rsx_present_set_content_aspect(float aspect) { s_content_aspect = aspect; }
@@ -1527,23 +1528,22 @@ static void present_fit(float a, float x, float y, float w, float h, float r[4])
     r[1] = y + (h - r[3]) * 0.5f;
 }
 
-int rsx_present_layout(u32 fw, u32 fh, u32 ww, u32 wh, float vp[4], int rect[4])
+/* rsx_present_layout's rectangles, for sizes as floats: vp, where the whole
+ * frame is drawn, and dst, the part of the window it is shown in. `log_it`:
+ * the present's own call, which logs each change of what is shown. */
+static void present_layout_calc(float fw, float fh, float ww, float wh, float vp[4], float dst[4], int log_it)
 {
-    vp[0] = vp[1] = 0.0f; vp[2] = (float)ww; vp[3] = (float)wh;
-    rect[0] = rect[1] = 0; rect[2] = (int)ww; rect[3] = (int)wh;
-    if (!fw || !fh || !ww || !wh) return 0;
-    const float fa = (float)fw / (float)fh, wa = (float)ww / (float)wh;
-    s_window_aspect = wa;
+    const float fa = fw / fh, wa = ww / wh;
     /* The screen: the shape the player has, in the middle of the window. */
     const float sa = s_screen_aspect > 0.0f ? s_screen_aspect : wa;
     float scr[4];
-    present_fit(sa, 0.0f, 0.0f, (float)ww, (float)wh, scr);
+    present_fit(sa, 0.0f, 0.0f, ww, wh, scr);
     /* The picture: the view the title boxed to the content's shape, its
      * bars left out, or the whole frame ... */
     float ca = s_content_aspect;
     const float cr = ca / fa;
     if (!(ca > 0.0f) || (cr > 0.99f && cr < 1.01f) || s_frame_video) ca = fa;
-    { /* RSX_PRESENT_LAYOUT_LOG=1: each change of what is shown */
+    if (log_it) { /* RSX_PRESENT_LAYOUT_LOG=1: each change of what is shown */
         static int log = -1;
         static float last_ca = -1.0f, last_sa = -1.0f;
         static unsigned n;
@@ -1551,21 +1551,45 @@ int rsx_present_layout(u32 fw, u32 fh, u32 ww, u32 wh, float vp[4], int rect[4])
         n++;
         if (log && (ca != last_ca || sa != last_sa))
             fprintf(stderr, "[present] #%u: showing %.4f (content %.4f, movie %d), screen %.4f, window %ux%u\n",
-                    n, ca, s_content_aspect, s_frame_video, sa, ww, wh);
+                    n, ca, s_content_aspect, s_frame_video, sa, (unsigned)ww, (unsigned)wh);
         last_ca = ca; last_sa = sa;
     }
-    float pic[4], dst[4];
-    present_fit(ca, 0.0f, 0.0f, (float)fw, (float)fh, pic);
+    float pic[4];
+    present_fit(ca, 0.0f, 0.0f, fw, fh, pic);
     /* ... as big as the screen takes it, in its middle. */
     present_fit(ca, scr[0], scr[1], scr[2], scr[3], dst);
     const float k = dst[2] / pic[2];
     vp[0] = dst[0] - pic[0] * k; vp[1] = dst[1] - pic[1] * k;
-    vp[2] = (float)fw * k; vp[3] = (float)fh * k;
+    vp[2] = fw * k; vp[3] = fh * k;
+}
+
+int rsx_present_layout(u32 fw, u32 fh, u32 ww, u32 wh, float vp[4], int rect[4])
+{
+    vp[0] = vp[1] = 0.0f; vp[2] = (float)ww; vp[3] = (float)wh;
+    rect[0] = rect[1] = 0; rect[2] = (int)ww; rect[3] = (int)wh;
+    if (!fw || !fh || !ww || !wh) return 0;
+    s_window_aspect = (float)ww / (float)wh;
+    s_frame_aspect = (float)fw / (float)fh;
+    float dst[4];
+    present_layout_calc((float)fw, (float)fh, (float)ww, (float)wh, vp, dst, 1);
     rect[0] = (int)(dst[0] + 0.5f); rect[1] = (int)(dst[1] + 0.5f);
     rect[2] = (int)(dst[0] + dst[2] + 0.5f) - rect[0]; rect[3] = (int)(dst[1] + dst[3] + 0.5f) - rect[1];
     if (rect[2] > (int)ww) rect[2] = (int)ww;
     if (rect[3] > (int)wh) rect[3] = (int)wh;
     return rect[0] || rect[1] || rect[2] != (int)ww || rect[3] != (int)wh;
+}
+
+int rsx_present_window_to_frame(float wx, float wy, float* fx, float* fy)
+{
+    const float wa = s_window_aspect, fa = s_frame_aspect;
+    if (!(wa > 0.0f) || !(fa > 0.0f)) return 0;
+    /* the layout depends on the shapes alone: a window wa x 1 and a frame fa x 1 */
+    float vp[4], dst[4];
+    present_layout_calc(fa, 1.0f, wa, 1.0f, vp, dst, 0);
+    if (!(vp[2] > 0.0f) || !(vp[3] > 0.0f)) return 0;
+    *fx = (wx * wa - vp[0]) / vp[2];
+    *fy = (wy - vp[1]) / vp[3];
+    return 1;
 }
 
 /* The port's stand-ins for the title's textures (rsx_draw_engine.h). */
