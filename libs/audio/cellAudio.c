@@ -487,17 +487,57 @@ static void audio_backend_submit(const float* stereo_samples, u32 num_samples)
     }
 }
 
+/* The device went away (AUDCLNT_E_DEVICE_INVALIDATED): a default-device
+ * change, the HDMI or DisplayPort audio of a display whose mode changed (an
+ * exclusive full screen at another resolution), sleep. The old client
+ * stays dead, and the game went on silent for the rest of the run (a 0.7.3
+ * report: "no sound depending on the resolution", 4K exclusive full screen
+ * on an RTX 3070). Called from the audio thread, the only one that uses the
+ * device: the default device is opened again, at most once a second, until
+ * it opens. */
+static int s_wasapi_lost;
+static void audio_backend_reopen(void)
+{
+    static ULONGLONG last;
+    static unsigned tries;   /* past five, every 10 s: no device at all for a while (its failures are printed) */
+    const ULONGLONG now = GetTickCount64();
+    if (last && now - last < (tries < 5 ? 1000u : 10000u)) return;
+    last = now;
+    tries++;
+    audio_backend_shutdown();
+    if (audio_backend_init() == 0) {
+        s_wasapi_lost = 0;
+        tries = 0;
+        fprintf(stderr, "[cellAudio] the audio device went away; the default device is open again (%u frames)%c",
+                (unsigned)s_wasapi_buf_frames, 10);
+    }
+}
+
 /* Frames the device can take right now; -1 with no device open. */
 static int audio_backend_room(void)
 {
+    if (s_wasapi_lost) {
+        audio_backend_reopen();
+        if (s_wasapi_lost) return -1;
+    }
     if (!s_wasapi_client) return -1;
     UINT32 padding = 0;
-    const HRESULT hr = s_wasapi_client->lpVtbl->GetCurrentPadding(s_wasapi_client, &padding);
+    HRESULT hr = s_wasapi_client->lpVtbl->GetCurrentPadding(s_wasapi_client, &padding);
+    /* PS3_AUDIO_TEST_LOSE=<s>: the device taken as gone once, that many
+     * seconds in (a test of the reopening, with no display to switch). */
+    { static long lose_ms = -1; static ULONGLONG t0;
+      if (lose_ms < 0) { const char* e = getenv("PS3_AUDIO_TEST_LOSE"); lose_ms = e ? atol(e) * 1000L : 0; t0 = GetTickCount64(); }
+      if (lose_ms > 0 && GetTickCount64() - t0 >= (ULONGLONG)lose_ms) { lose_ms = 0; hr = AUDCLNT_E_DEVICE_INVALIDATED; } }
     if (FAILED(hr)) {
-        /* Device gone (AUDCLNT_E_DEVICE_INVALIDATED on a default-device
-         * change, sleep, ...): pace on the clock rather than spin. */
+        /* Device gone: pace on the clock rather than spin, and open the
+         * default device again (audio_backend_reopen). */
         static int _n = 0; if (PS3_LOG_FIRST(_n, 4))
-            fprintf(stderr, "[cellAudio] GetCurrentPadding failed 0x%08lX -- clock pacing%c", (unsigned long)hr, 10);
+            fprintf(stderr, "[cellAudio] GetCurrentPadding failed 0x%08lX -- clock pacing, the device opened again%c",
+                    (unsigned long)hr, 10);
+        if (hr == AUDCLNT_E_DEVICE_INVALIDATED || hr == AUDCLNT_E_SERVICE_NOT_RUNNING) {
+            s_wasapi_lost = 1;
+            audio_backend_reopen();
+        }
         return -1;
     }
     return (int)(s_wasapi_buf_frames - padding);
