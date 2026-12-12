@@ -1576,7 +1576,8 @@ static void eng_cmd_begin(void)
  * 5 us on a Steam Deck); 2000 there was 2% of a core spent looking, at 60 fps
  * in a Chapter 5 fight, and the walker's feed wakes a sleeping encoder at
  * once. RSX_VK_FEED_SPIN sets it. */
-#ifdef __linux__
+#if defined(__linux__) || defined(PS3RECOMP_HOST_CONSOLE)
+/* (a console too: the Switch's three cores at 1 GHz have none to spare) */
 #define ENG_FEED_SPIN  200u
 #else
 #define ENG_FEED_SPIN  2000u
