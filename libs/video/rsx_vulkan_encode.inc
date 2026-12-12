@@ -202,6 +202,31 @@ static int eng_fmt_has_stencil(VkFormat f)
     return f == VK_FORMAT_D32_SFLOAT_S8_UINT || f == VK_FORMAT_D24_UNORM_S8_UINT || f == VK_FORMAT_D16_UNORM_S8_UINT;
 }
 
+/* RSX_DEPTH_CLEAR_PASS (rsx_vulkan_engine.c): a depth target cleared by a
+ * pass of its own over the whole of it -- its load clears both planes, or a
+ * clear inside it one of them -- where vkCmdClearDepthStencilImage would need
+ * TRANSFER_DST. An MSAA twin keeps that bit and is cleared by the caller. */
+static void render_begin(const u32* rt, u32 nrt, u32 depth, u32 tw, u32 th, int ms);
+static void eng_depth_clear_pass(EngObj* z, VkImageAspectFlags asp, float d, u8 s)
+{
+    const VkImageAspectFlags ds = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
+    const int whole = (asp & ds) == ds || ((asp & VK_IMAGE_ASPECT_DEPTH_BIT) && !eng_fmt_has_stencil(z->fmt));
+    render_end();
+    obj_layout(z, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+    z->pend_clear_ds = whole ? 1 : 0;   /* render_begin: the load clears, and this is taken */
+    z->pend_clear_ds_flags = (u8)((asp & VK_IMAGE_ASPECT_DEPTH_BIT ? RSX_BE_CLEAR_DEPTH : 0) |
+                                  (asp & VK_IMAGE_ASPECT_STENCIL_BIT ? RSX_BE_CLEAR_STENCIL : 0));
+    z->pend_clear_d = d; z->pend_clear_s = s;
+    render_begin(NULL, 0, (u32)(z - s_obj) + 1, z->w, z->h, 0);
+    if (!whole) {
+        VkClearAttachment ca = { asp, 0 };
+        ca.clearValue.depthStencil.depth = d; ca.clearValue.depthStencil.stencil = s;
+        VkClearRect rc = { { { 0, 0 }, { z->w, z->h } }, 0, 1 };
+        vkCmdClearAttachments(s_cmd, 1, &ca, 1, &rc);
+    }
+    render_end();
+}
+
 static void eng_flush_pending_clear(EngObj* o)
 {
     if (!o || (!o->pend_clear_c && !o->pend_clear_ds)) return;
@@ -230,10 +255,14 @@ static void eng_flush_pending_clear(EngObj* o)
         if (o->pend_clear_ds_flags & RSX_BE_CLEAR_STENCIL) asp |= VK_IMAGE_ASPECT_STENCIL_BIT;
         if (asp) {
             const VkClearDepthStencilValue dv = { o->pend_clear_d, o->pend_clear_s };
-            obj_layout(o, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-            bar_flush();
             VkImageSubresourceRange rg = { asp, 0, 1, 0, 1 };
-            vkCmdClearDepthStencilImage(s_cmd, o->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &dv, 1, &rg);
+            if (s_depth_clear_pass && o->kind == OBJ_DEPTH) {
+                eng_depth_clear_pass(o, asp, o->pend_clear_d, o->pend_clear_s);
+            } else {
+                obj_layout(o, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+                bar_flush();
+                vkCmdClearDepthStencilImage(s_cmd, o->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &dv, 1, &rg);
+            }
             if (o->ms_img) {
                 const VkImageAspectFlags masp = o->kind == OBJ_DEPTH
                     ? (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT) : VK_IMAGE_ASPECT_COLOR_BIT;
@@ -1235,6 +1264,10 @@ static void eng_encode_new(u32 upto)
     for (; s_clear_done < upto; s_clear_done++) {
         EngObj* o = eng_obj(s_clear_new[s_clear_done]);
         if (!o || !o->img) continue;
+        if (o->kind == OBJ_DEPTH && s_depth_clear_pass) {
+            eng_depth_clear_pass(o, VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT, 0.0f, 0);
+            continue;
+        }
         render_end();
         obj_layout(o, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
         bar_flush();
@@ -1334,7 +1367,8 @@ static void eng_encode_range(u32 from, u32 to, u32 clear_new)
             }
             eng_flush_pending_clear(z);
             VkClearDepthStencilValue dv = { r->clear_depth, r->clear_stencil };
-            if (r->kind == ENG_REC_CLEAR_DS_RECT || (s_in_render && eng_owner(s_cur_depth) == z)) {
+            /* (RSX_DEPTH_CLEAR_PASS: a whole clear too goes through a pass) */
+            if (r->kind == ENG_REC_CLEAR_DS_RECT || (s_in_render && eng_owner(s_cur_depth) == z) || s_depth_clear_pass) {
                 u32 x = 0, y = 0, w = z->w, h = z->h;
                 if (r->kind == ENG_REC_CLEAR_DS_RECT) {
                     x = r->clear_rect[0]; y = r->clear_rect[1]; w = r->clear_rect[2]; h = r->clear_rect[3];
@@ -2805,6 +2839,17 @@ static int eng_init_device(void)
     }
     s_has_bc = e2.features.textureCompressionBC ? 1 : 0;
     if (!s_has_bc) fprintf(stderr, "[rsx engine/vulkan] no BC texture compression: BC1-3 textures decoded to RGBA8\n");
+    {   /* RSX_DEPTH_CLEAR_PASS (rsx_vulkan_engine.c): on by default where the driver is NVK on the Switch */
+        const char* e = getenv("RSX_DEPTH_CLEAR_PASS");
+#if defined(__SWITCH__)
+        s_depth_clear_pass = !(e && e[0] == '0');
+#else
+        s_depth_clear_pass = e && e[0] == '1';
+#endif
+        if (s_depth_clear_pass)
+            fprintf(stderr, "[rsx engine/vulkan] depth targets cleared in passes, with no TRANSFER_DST (RSX_DEPTH_CLEAR_PASS): "
+                            "a driver's hierarchical depth may keep them (ZCULL on NVK)\n");
+    }
     e2.features.occlusionQueryPrecise = f2.features.occlusionQueryPrecise;
     s_query_precise = f2.features.occlusionQueryPrecise ? 1 : 0;
     e2.features.independentBlend = f2.features.independentBlend;
@@ -3478,8 +3523,7 @@ static void eng_rescale(void)
         if (nw == o->w && nh == o->h) continue;
         const int depth = o->kind == OBJ_DEPTH;
         const VkImageUsageFlags usage = depth
-            ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
-              VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT
+            ? eng_depth_usage()
             : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
               VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
         VkImageCreateInfo ii = { VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO };

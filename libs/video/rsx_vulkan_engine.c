@@ -171,6 +171,22 @@
 #define ENG_STAGE_IDLE    600u        /* submits a chunk beyond those is kept unused */
 #define ENG_DEPTH_FMT     VK_FORMAT_D32_SFLOAT_S8_UINT
 
+/* RSX_DEPTH_CLEAR_PASS: the depth targets made without TRANSFER_DST, their
+ * clears done as depth attachments (a pass whose load clears, or a clear in
+ * one) instead of vkCmdClearDepthStencilImage. Their only writes are then
+ * depth-attachment writes, which is what NVK asks of a depth image before it
+ * gives it a ZCULL plane (nvk_image.c: depth attachment and read-only uses,
+ * optimal tiling): the GPU's hierarchical depth test, which throws hidden
+ * pixels away before they are shaded and keeps what it learnt across passes.
+ * This engine makes no copies into a depth target, so nothing else needs the
+ * bit. On by default on the Switch (NVK), off elsewhere; 0 or 1 overrides. */
+static int s_depth_clear_pass;
+static VkImageUsageFlags eng_depth_usage(void)
+{
+    return VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+           (s_depth_clear_pass ? 0u : (VkImageUsageFlags)VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+}
+
 /* ---- the loader ------------------------------------------------------------ */
 
 /* The one entry point that names the window system: the Win32 surface on
@@ -2989,9 +3005,7 @@ static u32 eng_surface_view(void* user, u32 surface, u32 remap, u32 rsx_format)
 
 static u32 eng_depth_target_create_host(u32 w, u32 h, u32 gw, u32 gh, int late)
 {
-    const u32 handle = eng_image(OBJ_DEPTH, ENG_DEPTH_FMT, w, h, 1, 1,
-                                 VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
-                                 VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+    const u32 handle = eng_image(OBJ_DEPTH, ENG_DEPTH_FMT, w, h, 1, 1, eng_depth_usage());
     if (!handle) return 0;
     EngObj* o = &s_obj[handle - 1];
     o->gw = gw; o->gh = gh;

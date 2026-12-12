@@ -370,6 +370,13 @@ Things a port can turn on that the console never had. All three backends
   (`rsx_bc_decode.h`, the Vulkan specification's decoding): four to eight
   times the memory for those textures, the same picture but for rounding.
   `RSX_VK_NO_BC=1` decodes on any GPU, to test it.
+- **Depth targets a driver's hierarchical depth may keep** (Vulkan,
+  `RSX_DEPTH_CLEAR_PASS`, on by default on the Switch, `1` elsewhere): the
+  depth targets are made without `TRANSFER_DST` and cleared by passes of
+  their own (a load that clears, or a clear inside the pass) instead of
+  `vkCmdClearDepthStencilImage`; nothing is ever copied into one. NVK gives
+  only such a depth image a ZCULL plane (`docs/SWITCH.md`). The picture is
+  the same.
 - **A host overlay** (`rsx_overlay_set(fn, user)`, `rsx_draw_engine.h`): the
   port's callback records into the frame's command list after the frame is
   in the window and before the present, with the window's target bound (a
