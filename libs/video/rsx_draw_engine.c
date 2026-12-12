@@ -3799,58 +3799,195 @@ static u64 gl_text_hash(const char* s)
     return eng_fnv1a(s, (u32)strlen(s), 1469598103934665603ull);
 }
 
-/* The inputs of a guest pipeline the engine has just translated, once per key. */
-static void eng_guest_record(u64 key, const u8* vp_uc, u32 vp_instrs, const u8* fp_uc, u32 fp_size,
+/* A guest pipeline's key from the inputs the list keeps: the same steps as
+ * eng_pipeline_get's (a guest pair, not RSX_ENGINE_SLOW), so that a list
+ * line gives the key the engine will name that pipeline by. vp_hash is the
+ * vertex program's FNV-1a (its list hash), fp_key the fragment program's
+ * structural key (rsx_fp_scan). eng_guest_record checks the two agree. */
+static u64 gl_key(u64 vp_hash, u64 fp_key, u32 fp_ctrl, u32 cube_mask, u32 vol_mask, u32 vtex_mask,
+                  u32 shadow_mask, const u8* shadow_funcs, u32 unnorm_mask, u32 unnorm_dim[16][3],
+                  u32 texop_mask, const u32* texel_ops, u32 ucp, u32 vp_bb,
+                  const rsx_vertex_layout_plan* layout, rsx_be_format rt_fmt, u32 rt_count,
+                  const rsx_be_render_state* rs)
+{
+#define UM_SIZE(f) sizeof(((const eng_unit_masks*)0)->f)
+    u64 key = vp_hash;
+    key = eng_fnv1a(&fp_key, sizeof fp_key, key);
+    const u32 fp_ctrl_key = fp_ctrl & 0x40u;
+    key = eng_fnv1a(&fp_ctrl_key, sizeof fp_ctrl_key, key);
+    key = eng_fnv1a(&cube_mask, sizeof cube_mask, key);
+    key = eng_fnv1a(&vtex_mask, sizeof vtex_mask, key);
+    if (vol_mask) key = eng_fnv1a(&vol_mask, sizeof vol_mask, key);
+    if (shadow_mask) {
+        key = eng_fnv1a(&shadow_mask, sizeof shadow_mask, key);
+        key = eng_fnv1a(shadow_funcs, UM_SIZE(funcs), key);
+    }
+    if (unnorm_mask) {
+        u32 dim[16][2], depth[16];
+        for (u32 u = 0; u < 16; u++) { dim[u][0] = unnorm_dim[u][0]; dim[u][1] = unnorm_dim[u][1]; depth[u] = unnorm_dim[u][2]; }
+        key = eng_fnv1a(&unnorm_mask, sizeof unnorm_mask, key);
+        key = eng_fnv1a(dim, UM_SIZE(unnorm_dim), key);
+        if (unnorm_mask & vol_mask) key = eng_fnv1a(depth, UM_SIZE(unnorm_depth), key);
+    }
+    if (texop_mask) {
+        key = eng_fnv1a(&texop_mask, sizeof texop_mask, key);
+        key = eng_fnv1a(texel_ops, UM_SIZE(texel_ops), key);
+    }
+    if (ucp) key = eng_fnv1a(&ucp, sizeof ucp, key);
+    if (vp_bb) {
+        static const u32 bb_tag = 0x53544242u;   /* "BBTS" */
+        key = eng_fnv1a(&bb_tag, sizeof bb_tag, key);
+        key = eng_fnv1a(&vp_bb, sizeof vp_bb, key);
+    }
+    key = eng_fnv1a(&layout->mask, sizeof layout->mask, key);
+    key = eng_fnv1a(&layout->stride, sizeof layout->stride, key);
+    key = eng_fnv1a(&rt_fmt, sizeof rt_fmt, key);
+    key = eng_fnv1a(&rt_count, sizeof rt_count, key);
+#undef UM_SIZE
+    return rsx_draw_engine_hash_render_state(rs, key);
+}
+
+/* The guest list's line for a pipeline (no newline) into out: what
+ * eng_guest_record appends and a new pipeline's log line carries. */
+static void gl_format(char* out, size_t cap, u64 key, u64 vh, u32 vp_instrs, u64 fh, u32 fp_size,
+                      u32 fp_ctrl, u32 cube_mask, u32 vol_mask, u32 vtex_mask,
+                      u32 shadow_mask, const u8* shadow_funcs, u32 unnorm_mask, u32 unnorm_dim[16][3],
+                      u32 texop_mask, const u32* texel_ops, u32 ucp, u32 vp_bb,
+                      const rsx_vertex_layout_plan* layout,
+                      rsx_be_format rt_fmt, u32 rt_count, const rsx_be_render_state* rs)
+{
+    size_t at = 0;
+#define GL_OUT(...) do { if (at < cap) { const int w_ = snprintf(out + at, cap - at, __VA_ARGS__); \
+                         if (w_ > 0) at += (size_t)w_; } } while (0)
+    GL_OUT("P %016llx vp=%016llx:%u:%u fp=%016llx:%u ctrl=%x cube=%x vol=%x vtex=%x shadow=%x:",
+           (unsigned long long)key, (unsigned long long)vh, vp_instrs, rsx_dsp_vp_start(&g.rsx),
+           (unsigned long long)fh, fp_size, fp_ctrl, cube_mask, vol_mask, vtex_mask, shadow_mask);
+    for (int i = 0; i < 16; i++) GL_OUT("%02x", shadow_funcs[i]);
+    GL_OUT(" unnorm=%x:", unnorm_mask);
+    /* A volume unit's depth only where there is one, so a 2D-only line reads
+     * as it always did. */
+    for (int i = 0; i < 16; i++) {
+        GL_OUT("%s%ux%u", i ? "," : "", unnorm_dim[i][0], unnorm_dim[i][1]);
+        if (unnorm_dim[i][2]) GL_OUT("x%u", unnorm_dim[i][2]);
+    }
+    GL_OUT(" texop=%x:", texop_mask);
+    for (int i = 0; i < 16; i++) GL_OUT("%s%x", i ? "," : "", texop_mask ? texel_ops[i] : 0u);
+    /* The vertex program's own inputs, each only when it applies. */
+    if (ucp) GL_OUT(" ucp=%x", ucp);
+    if (vp_bb) GL_OUT(" bb=%x", vp_bb);
+    GL_OUT(" layout=%x,%u,%u:", layout->mask, layout->stride, (unsigned)layout->count);
+    for (u32 i = 0; i < layout->count && i < RSX_DSP_NUM_VERTEX_ATTR; i++) GL_OUT("%s%u", i ? "," : "", layout->attrs[i]);
+    GL_OUT(" rt=%u,%u vs=%016llx ps=%016llx rs=", (unsigned)rt_fmt, rt_count,
+           (unsigned long long)gl_text_hash(s_vs_hlsl), (unsigned long long)gl_text_hash(s_ps_hlsl));
+    int first = 1;
+#define GL_PUT(n) GL_OUT("%s" #n "=%x", first ? "" : ",", rs->n); first = 0;
+    ENG_RS_FIELDS(GL_PUT)
+#undef GL_PUT
+#define GL_PUT(n) if (rs->n) GL_OUT("," #n "=%x", rs->n);
+    ENG_RS_FIELDS_LATER(GL_PUT)
+#undef GL_PUT
+#undef GL_OUT
+}
+
+/* The pipelines a release's shader caches were built from, by key
+ * (rsx_draw_engine_known_pipelines; RSX_GUEST_REBUILD writes them to
+ * guest_keys.txt). A guest pipeline the engine translates that is not among
+ * them is logged once a run as "[shaders] new pipeline <n>: <its list line>",
+ * so that a player's log says what to add to the list the next release's
+ * caches are built from. No keys given: nothing is logged. */
+static u64* s_known_keys;
+static u32 s_known_n;
+static u64* s_new_logged;    /* new keys logged this run (gl_set_add) */
+static u32 s_new_n;
+
+static int u64_cmp(const void* a, const void* b)
+{
+    const u64 x = *(const u64*)a, y = *(const u64*)b;
+    return x < y ? -1 : x > y;
+}
+
+void rsx_draw_engine_known_pipelines(const unsigned long long* keys, unsigned n)
+{
+    free(s_known_keys); s_known_keys = NULL; s_known_n = 0;
+    if (!keys || !n) return;
+    s_known_keys = (u64*)malloc((size_t)n * sizeof(u64));
+    if (!s_known_keys) return;
+    for (unsigned i = 0; i < n; i++) s_known_keys[i] = (u64)keys[i];
+    qsort(s_known_keys, n, sizeof(u64), u64_cmp);
+    s_known_n = n;
+    fprintf(stderr, "[shaders] %u pipelines known to this release's shader caches; any other the game meets is"
+                    " logged as a new pipeline\n", n);
+}
+
+static int eng_key_known(u64 key)
+{
+    u32 lo = 0, hi = s_known_n;
+    while (lo < hi) {
+        const u32 mid = lo + (hi - lo) / 2u;
+        if (s_known_keys[mid] < key) lo = mid + 1u; else hi = mid;
+    }
+    return lo < s_known_n && s_known_keys[lo] == key;
+}
+
+/* The inputs of a guest pipeline the engine has just translated: into the
+ * guest list once per key, and into the log once a run when the release's
+ * caches do not have it. fp_key is the structural key the engine's own key
+ * took (0 under RSX_ENGINE_SLOW, which keys otherwise: no check then). */
+static void eng_guest_record(u64 key, u64 fp_key, const u8* vp_uc, u32 vp_instrs, const u8* fp_uc, u32 fp_size,
                              u32 fp_ctrl, u32 cube_mask, u32 vol_mask, u32 vtex_mask,
                              u32 shadow_mask, const u8* shadow_funcs, u32 unnorm_mask, u32 unnorm_dim[16][3],
                              u32 texop_mask, const u32* texel_ops, u32 ucp, u32 vp_bb,
                              const rsx_vertex_layout_plan* layout,
                              rsx_be_format rt_fmt, u32 rt_count, const rsx_be_render_state* rs)
 {
-    if (!gl_open() || !gl_set_add(s_gl_keys, &s_gl_nkeys, key)) return;
-    const u64 vh = gl_program('V', vp_uc, vp_instrs * 16u);
-    const u64 fh = gl_program('F', fp_uc, fp_size);
-    FILE* f = s_gl_lines;
-    fprintf(f, "P %016llx vp=%016llx:%u:%u fp=%016llx:%u ctrl=%x cube=%x vol=%x vtex=%x shadow=%x:",
-            (unsigned long long)key, (unsigned long long)vh, vp_instrs, rsx_dsp_vp_start(&g.rsx),
-            (unsigned long long)fh, fp_size, fp_ctrl, cube_mask, vol_mask, vtex_mask, shadow_mask);
-    for (int i = 0; i < 16; i++) fprintf(f, "%02x", shadow_funcs[i]);
-    fprintf(f, " unnorm=%x:", unnorm_mask);
-    /* A volume unit's depth only where there is one, so a 2D-only line reads
-     * as it always did. */
-    for (int i = 0; i < 16; i++) {
-        fprintf(f, "%s%ux%u", i ? "," : "", unnorm_dim[i][0], unnorm_dim[i][1]);
-        if (unnorm_dim[i][2]) fprintf(f, "x%u", unnorm_dim[i][2]);
+    const int to_list = gl_open() && gl_set_add(s_gl_keys, &s_gl_nkeys, key);
+    const int to_log = s_known_n && !eng_key_known(key);
+    if (!to_list && !to_log) return;
+    static char line[4096];
+    u64 vh, fh;
+    if (to_list) {
+        vh = gl_program('V', vp_uc, vp_instrs * 16u);
+        fh = gl_program('F', fp_uc, fp_size);
+    } else {
+        vh = eng_fnv1a(vp_uc, vp_instrs * 16u, 1469598103934665603ull);
+        fh = eng_fnv1a(fp_uc, fp_size, 1469598103934665603ull);
     }
-    fprintf(f, " texop=%x:", texop_mask);
-    for (int i = 0; i < 16; i++) fprintf(f, "%s%x", i ? "," : "", texop_mask ? texel_ops[i] : 0u);
-    /* The vertex program's own inputs, each only when it applies. */
-    if (ucp) fprintf(f, " ucp=%x", ucp);
-    if (vp_bb) fprintf(f, " bb=%x", vp_bb);
-    fprintf(f, " layout=%x,%u,%u:", layout->mask, layout->stride, (unsigned)layout->count);
-    for (u32 i = 0; i < layout->count && i < RSX_DSP_NUM_VERTEX_ATTR; i++) fprintf(f, "%s%u", i ? "," : "", layout->attrs[i]);
-    fprintf(f, " rt=%u,%u vs=%016llx ps=%016llx rs=", (unsigned)rt_fmt, rt_count,
-            (unsigned long long)gl_text_hash(s_vs_hlsl), (unsigned long long)gl_text_hash(s_ps_hlsl));
-    int first = 1;
-#define GL_PUT(n) fprintf(f, "%s" #n "=%x", first ? "" : ",", rs->n); first = 0;
-    ENG_RS_FIELDS(GL_PUT)
-#undef GL_PUT
-#define GL_PUT(n) if (rs->n) fprintf(f, "," #n "=%x", rs->n);
-    ENG_RS_FIELDS_LATER(GL_PUT)
-#undef GL_PUT
-    fputc('\n', f);
-    fflush(f);
+    gl_format(line, sizeof line, key, vh, vp_instrs, fh, fp_size, fp_ctrl, cube_mask, vol_mask, vtex_mask,
+              shadow_mask, shadow_funcs, unnorm_mask, unnorm_dim, texop_mask, texel_ops, ucp, vp_bb,
+              layout, rt_fmt, rt_count, rs);
+    if (to_list) { fputs(line, s_gl_lines); fputc('\n', s_gl_lines); fflush(s_gl_lines); }
+    if (!to_log) return;
+    /* The list's key must be the engine's, or guest_keys.txt names other
+     * pipelines than the ones a run meets. */
+    { static int said;
+      const u64 k2 = fp_key ? gl_key(vh, fp_key, fp_ctrl, cube_mask, vol_mask, vtex_mask, shadow_mask, shadow_funcs,
+                                     unnorm_mask, unnorm_dim, texop_mask, texel_ops, ucp, vp_bb,
+                                     layout, rt_fmt, rt_count, rs) : key;
+      if (k2 != key && !said) {
+          said = 1;
+          fprintf(stderr, "[shaders] the guest list's key %016llx is not the engine's %016llx: gl_key and"
+                          " eng_pipeline_get differ\n", (unsigned long long)k2, (unsigned long long)key);
+      } }
+    if (!s_new_logged && !(s_new_logged = (u64*)calloc(GL_SET_SIZE, sizeof(u64)))) return;
+    if (!gl_set_add(s_new_logged, &s_new_n, key)) return;
+    enum { NEW_LOG_MAX = 2000 };
+    if (s_new_n <= NEW_LOG_MAX) fprintf(stderr, "[shaders] new pipeline %u: %s\n", s_new_n, line);
+    if (s_new_n == NEW_LOG_MAX)
+        fprintf(stderr, "[shaders] %u new pipelines this run: the rest are not logged (are this build's known"
+                        " pipelines out of date?)\n", s_new_n);
 }
 
 /* The decompilers' input for a program pair, as eng_pipeline_get gives it;
- * the HLSL into s_vs_hlsl / s_ps_hlsl. 0 on success. */
+ * the HLSL into s_vs_hlsl / s_ps_hlsl, the fragment program's structural key
+ * into *out_fp_key. 0 on success. */
 static int gl_translate(const u8* vp, u32 vp_instrs, const u8* fp, u32 fp_size, u32 fp_ctrl, u32 cube_mask,
                         u32 vol_mask, u32 vtex_mask, u32 shadow_mask, const u8* shadow_funcs, u32 unnorm_mask,
                         u32 unnorm_dim[16][3], u32 texop_mask, u32* texel_ops, u32 ucp, u32 vp_bb,
-                        const rsx_vertex_layout_plan* layout, const rsx_be_render_state* rs)
+                        const rsx_vertex_layout_plan* layout, const rsx_be_render_state* rs, u64* out_fp_key)
 {
     u64 fp_key = 0;
     if (rsx_fp_scan(fp, fp_size, &g.fp_constants, &fp_key, NULL) < 0) return -1;
+    *out_fp_key = fp_key;
     rsx_vp_set_branch_bits(vp_bb);
     int vi = rsx_vp_decompile_compact_ex(vp, vp_instrs * 16u, vtex_mask, layout->mask, s_vs_hlsl, sizeof s_vs_hlsl);
     rsx_vp_set_branch_bits(0);
@@ -3906,6 +4043,10 @@ static void eng_guest_rebuild(const char* dir, int ahead)
     if (!f) { free(progs); return; }
     snprintf(path, sizeof path, "%s/guest_remap.txt", dir);
     FILE* remap = ahead ? NULL : fopen(path, "w");
+    /* Each line's key as this build makes it: the release's known pipelines
+     * (rsx_draw_engine_known_pipelines). */
+    snprintf(path, sizeof path, "%s/guest_keys.txt", dir);
+    FILE* keys = ahead ? NULL : fopen(path, "w");
     /* a program's bytes by its hash and kind: a walk of the records (few
      * thousand, once per line is fine for a tool) */
     #define GL_FIND(kind, hash, out_p, out_n) do { out_p = NULL; out_n = 0; \
@@ -3986,8 +4127,12 @@ static void eng_guest_rebuild(const char* dir, int ahead)
                 p++;
             }
         }
+        u64 fp_key = 0;
         if (gl_translate(vp, vp_instrs, fp, fp_size, fp_ctrl, cube, vol, vtex, shadow, sfuncs, unnorm, udim,
-                         texop, tops, ucp, vp_bb, &layout, &rs) != 0) { failed++; continue; }
+                         texop, tops, ucp, vp_bb, &layout, &rs, &fp_key) != 0) { failed++; continue; }
+        if (keys)
+            fprintf(keys, "%016llx\n", (unsigned long long)gl_key((u64)vh, fp_key, fp_ctrl, cube, vol, vtex, shadow,
+                    sfuncs, unnorm, udim, texop, tops, ucp, vp_bb, &layout, (rsx_be_format)rtf, rtc, &rs));
         const u64 nvs = gl_text_hash(s_vs_hlsl), nps = gl_text_hash(s_ps_hlsl);
         if (remap && (nvs != ovs || nps != ops)) {
             changed++;
@@ -4027,6 +4172,7 @@ static void eng_guest_rebuild(const char* dir, int ahead)
 #endif
     fclose(f);
     if (remap) fclose(remap);
+    if (keys) fclose(keys);
     free(progs);
     if (ahead) {
 #if defined(ENG_ASYNC_BUILDS)
@@ -4043,7 +4189,8 @@ static void eng_guest_rebuild(const char* dir, int ahead)
         return;
     }
     fprintf(stderr, "[rsx engine] guest rebuild: %u pipelines listed, %u built, %u failed, %u with a program missing; "
-                    "%u now translate differently (guest_remap.txt)\n", lines, built, failed, missing, changed);
+                    "%u now translate differently (guest_remap.txt); their keys in guest_keys.txt\n",
+            lines, built, failed, missing, changed);
 }
 
 /* The pipelines by what decided them, each part a small number that stands
@@ -4251,7 +4398,7 @@ static u32 eng_pipeline_get(const rsx_vertex_layout_plan* layout,
                                              rs->alpha_func) < 0)
             fi = -1;
         if (vi > 0 && fi > 0)
-            eng_guest_record(key, vp_uc, vp_instrs, fp_uc, fp_size, fp_ctrl, cube_mask, vol_mask, vtex_mask,
+            eng_guest_record(key, slow ? 0 : fp_key, vp_uc, vp_instrs, fp_uc, fp_size, fp_ctrl, cube_mask, vol_mask, vtex_mask,
                              shadow_mask, shadow_funcs, unnorm_mask, unnorm_whd, texop_mask, texel_ops,
                              ucp, vp_bb, layout, rt_fmt, rt_count, rs);
     }

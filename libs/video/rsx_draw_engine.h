@@ -364,6 +364,14 @@ typedef struct rsx_draw_backend {
 /* Register the backend the engine drives. Passing NULL unregisters it. */
 void rsx_draw_engine_set_backend(const rsx_draw_backend* backend);
 
+/* The keys of the guest pipelines a title's shipped shader caches were built
+ * from (an RSX_GUEST_REBUILD run writes them to guest_keys.txt). Once given,
+ * each guest pipeline the engine translates that is not among them is logged
+ * once a run, as "[shaders] new pipeline <n>: <its guest list line>", so a
+ * player's log says what the next caches lack. The keys are copied; call
+ * before the first draw. No keys (the default): nothing is logged. */
+void rsx_draw_engine_known_pipelines(const unsigned long long* keys, unsigned n);
+
 /* Is the engine the path this run takes? True when PS3RECOMP_RSX_ENGINE names
  * "dispatch" (or the backend asked for it by default) and a backend has been
  * registered. Read once and cached, so it is cheap in the FIFO walker. */
