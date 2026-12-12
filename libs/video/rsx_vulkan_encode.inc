@@ -1592,6 +1592,7 @@ static CONDITION_VARIABLE s_enc_cond = CONDITION_VARIABLE_INIT;
 static DWORD WINAPI eng_encoder_main(LPVOID arg)
 {
     SetThreadPriority(GetCurrentThread(), (int)(intptr_t)arg);   /* the walker's, which waits for it */
+    SetThreadDescription(GetCurrentThread(), L"rsx encoder");
     u32 spins = 0, spin_max = ENG_FEED_SPIN;
     { const char* e = getenv("RSX_VK_FEED_SPIN"); if (e && *e) spin_max = (u32)atoi(e); }
     for (;;) {

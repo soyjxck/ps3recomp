@@ -281,6 +281,19 @@ void ps3_switch_thread_stats(unsigned* made, unsigned* alive, unsigned* peak)
  * process's cores. */
 typedef struct { char name[32]; double share; } sw_busy;
 
+/* One thread's share into the report's list, the busiest first (at most 10). */
+static void busy_add(sw_busy* top, int* n, const char* name, double share)
+{
+    int at = *n < 10 ? *n : 10;
+    while (at > 0 && top[at - 1].share < share) at--;
+    if (at >= 10) return;
+    const int last_kept = *n < 10 ? *n : 9;
+    for (int i = last_kept; i > at; i--) top[i] = top[i - 1];
+    snprintf(top[at].name, sizeof top[at].name, "%s", name);
+    top[at].share = share;
+    if (*n < 10) (*n)++;
+}
+
 static void cpu_report_loop(void* arg)
 {
     const u64 every = (u64)(uintptr_t)arg;
@@ -307,18 +320,20 @@ static void cpu_report_loop(void* arg)
             t->ticks_seen = ticks;
             all += share;
             counted++;
-            /* kept in order, the busiest first */
-            int at = n < 10 ? n : 10;
-            while (at > 0 && top[at - 1].share < share) at--;
-            if (at < 10) {
-                const int last_kept = n < 10 ? n : 9;
-                for (int i = last_kept; i > at; i--) top[i] = top[i - 1];
-                snprintf(top[at].name, sizeof top[at].name, "%s", t->name[0] ? t->name : "(no name)");
-                top[at].share = share;
-                if (n < 10) n++;
-            }
+            busy_add(top, &n, t->name[0] ? t->name : "(no name)", share);
         }
         mutexUnlock(&s_mu);
+        /* The process's main thread: libnx made it, not this file, so it is
+         * not in the list above; the game's own first thread may run there. */
+        { static u64 main_seen;
+          u64 ticks = 0;
+          if (R_SUCCEEDED(svcGetInfo(&ticks, InfoType_ThreadTickCount, envGetMainThreadHandle(), UINT64_MAX))) {
+              const double share = span > 0 && ticks >= main_seen && main_seen ? (double)(ticks - main_seen) / span : 0;
+              main_seen = ticks;
+              all += share;
+              counted++;
+              busy_add(top, &n, "main", share);
+          } }
         if (!counted) {
             if (failed && !failed_said++) fprintf(stderr, "[switch-cpu] the kernel gives no thread times here\n");
             continue;
