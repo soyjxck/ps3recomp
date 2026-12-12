@@ -45,6 +45,15 @@
 
 #include <switch.h>
 
+/* The clocks libnx asks for when the title starts (its applet setup applies
+ * a non-zero entry per performance mode): handheld (mode 0) gets the
+ * console's own configuration 0x92220008, CPU 1020 MHz, GPU 460.8 MHz,
+ * memory 1331.2 MHz, in place of the default's 307.2 MHz GPU -- a mode the
+ * system offers titles, not an overclock (nfsmw-nx asks for the same).
+ * Docked (mode 1) keeps the default, GPU 768 MHz. The game is GPU-bound in
+ * its heavy scenes on the Switch (24-33 ms a frame at 640x360). */
+u32 __nx_applet_PerformanceConfiguration[2] = { 0x92220008u, 0u };
+
 /* ---- the process ------------------------------------------------------------ */
 
 static char  s_title[48] = "ps3recomp";
@@ -133,6 +142,19 @@ void ps3_console_init(const char* title)
             s_title, (unsigned long long)(total >> 20), (unsigned long long)(used >> 20), ps3_console_cpu_count(),
             avail ? "available" : "NOT available (not an installed title with a system resource size)",
             faults ? "committed by faults" : "committed explicitly", env_lines, s_title);
+    /* The performance mode now (0 handheld, 1 docked) and each mode's
+     * configuration (__nx_applet_PerformanceConfiguration, above). */
+    if (R_SUCCEEDED(apmInitialize())) {
+        ApmPerformanceMode mode = ApmPerformanceMode_Invalid;
+        u32 hand = 0, dock = 0;
+        apmGetPerformanceMode(&mode);
+        apmGetPerformanceConfiguration(ApmPerformanceMode_Normal, &hand);
+        apmGetPerformanceConfiguration(ApmPerformanceMode_Boost, &dock);
+        apmExit();
+        fprintf(stderr, "[switch] performance: %s; handheld configuration 0x%08X%s, docked 0x%08X\n",
+                mode == ApmPerformanceMode_Boost ? "docked" : mode == ApmPerformanceMode_Normal ? "handheld" : "unknown",
+                (unsigned)hand, hand == 0x92220008u ? " (GPU 460.8 MHz)" : "", (unsigned)dock);
+    }
     /* The texture write watch is made of faults. */
     if (!faults) setenv("RSX_TEX_WATCH", "0", 1);
 }
