@@ -4,6 +4,41 @@
  */
 #include "rsx_host_mouse.h"
 
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* rsx_host_mouse_cursor's images, copied into one block: the table, then the pixels. */
+static RsxCursorImage* cursor_copy(const RsxCursorImage* images, int n)
+{
+    size_t bytes = sizeof(RsxCursorImage) * (size_t)n;
+    for (int i = 0; i < n; i++) {
+        if (!images[i].rgba || images[i].w <= 0 || images[i].h <= 0 || images[i].w > 256 || images[i].h > 256) return NULL;
+        bytes += (size_t)images[i].w * (size_t)images[i].h * 4;
+    }
+    RsxCursorImage* t = (RsxCursorImage*)malloc(bytes);
+    if (!t) return NULL;
+    uint8_t* px = (uint8_t*)(t + n);
+    for (int i = 0; i < n; i++) {
+        const size_t sz = (size_t)images[i].w * (size_t)images[i].h * 4;
+        t[i] = images[i];
+        memcpy(px, images[i].rgba, sz);
+        t[i].rgba = px;
+        px += sz;
+    }
+    return t;
+}
+
+/* The size for a window `height` pixels tall: the one nearest height * 32 / 1080. */
+static int cursor_pick(const RsxCursorImage* t, int n, int height)
+{
+    const int want = (height * 32 + 540) / 1080;
+    int best = 0;
+    for (int i = 1; i < n; i++)
+        if (abs(t[i].h - want) < abs(t[best].h - want)) best = i;
+    return best;
+}
+
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -20,6 +55,90 @@ static volatile LONG s_escape_closes = 1;
 static volatile LONG s_frame_click;   /* the window's frame (its title bar) is held */
 static volatile LONG s_modal;         /* Windows' own loop: the window moved or sized, its menu open */
 static volatile LONG s_free = RSX_MOUSE_FREE_DEFAULT;   /* the cursor while not held */
+
+/* The port's cursor: its sizes (rsx_host_mouse_cursor, any thread, under the
+ * lock), and on the window's thread the one made for the window's height. */
+static SRWLOCK s_cur_lock = SRWLOCK_INIT;
+static RsxCursorImage* s_cur_img;
+static int s_cur_n;
+static LONG s_cur_gen;
+static HCURSOR s_cur;
+static LONG s_cur_made_gen = -1;
+static int s_cur_made = -1;
+
+static HCURSOR cursor_make(const RsxCursorImage* im)
+{
+    BITMAPV5HEADER bi;
+    void* bits = NULL;
+    memset(&bi, 0, sizeof bi);
+    bi.bV5Size = sizeof bi;
+    bi.bV5Width = im->w;
+    bi.bV5Height = -im->h;   /* top down */
+    bi.bV5Planes = 1;
+    bi.bV5BitCount = 32;
+    bi.bV5Compression = BI_BITFIELDS;
+    bi.bV5RedMask = 0x00FF0000;
+    bi.bV5GreenMask = 0x0000FF00;
+    bi.bV5BlueMask = 0x000000FF;
+    bi.bV5AlphaMask = 0xFF000000;
+    HDC dc = GetDC(NULL);
+    HBITMAP color = CreateDIBSection(dc, (BITMAPINFO*)&bi, DIB_RGB_COLORS, &bits, NULL, 0);
+    ReleaseDC(NULL, dc);
+    if (!color || !bits) return NULL;
+    uint8_t* d = (uint8_t*)bits;
+    const uint8_t* s = im->rgba;
+    for (int i = 0; i < im->w * im->h; i++, d += 4, s += 4) {   /* RGBA -> BGRA, alpha straight */
+        d[0] = s[2];
+        d[1] = s[1];
+        d[2] = s[0];
+        d[3] = s[3];
+    }
+    HBITMAP mask = CreateBitmap(im->w, im->h, 1, 1, NULL);   /* (unused: the colour's alpha is the shape) */
+    ICONINFO ii;
+    ii.fIcon = FALSE;
+    ii.xHotspot = (DWORD)im->hot_x;
+    ii.yHotspot = (DWORD)im->hot_y;
+    ii.hbmMask = mask;
+    ii.hbmColor = color;
+    HCURSOR c = mask ? (HCURSOR)CreateIconIndirect(&ii) : NULL;
+    DeleteObject(color);
+    if (mask) DeleteObject(mask);
+    return c;
+}
+
+/* On the window's thread: the arrow to show while free and shown -- the
+ * port's, made again when its images or the window's height call for
+ * another size, or the system's. */
+static HCURSOR shown_cursor(HWND hwnd)
+{
+    RECT rc;
+    HCURSOR old = NULL;
+    GetClientRect(hwnd, &rc);
+    AcquireSRWLockShared(&s_cur_lock);
+    if (s_cur_n > 0) {
+        const int k = cursor_pick(s_cur_img, s_cur_n, (int)(rc.bottom - rc.top));
+        if (s_cur_made_gen != s_cur_gen || s_cur_made != k) {
+            HCURSOR c = cursor_make(&s_cur_img[k]);
+            fprintf(stderr, "[host mouse] the port's cursor, %d pixels (the window %ld tall)%s\n", s_cur_img[k].h,
+                    (long)(rc.bottom - rc.top), c ? "" : ": not made, the system's arrow");
+            old = s_cur;
+            s_cur = c;
+            s_cur_made_gen = s_cur_gen;
+            s_cur_made = k;
+        }
+    } else if (s_cur) {
+        old = s_cur;
+        s_cur = NULL;
+        s_cur_made = -1;
+    }
+    ReleaseSRWLockShared(&s_cur_lock);
+    HCURSOR c = s_cur ? s_cur : LoadCursor(NULL, IDC_ARROW);
+    if (old) {   /* never destroyed while it is the one up */
+        if (GetCursor() == old) SetCursor(c);
+        DestroyCursor(old);
+    }
+    return c;
+}
 
 /* A mouse button down (the buttons as they are, swapped or not). */
 static int button_down(void)
@@ -56,14 +175,18 @@ static void mouse_apply(HWND hwnd)
     } else {
         if (s_held) ClipCursor(NULL);
         InterlockedExchange(&s_held, 0);
-        /* free: the shape the port asked for, now rather than at the next move */
-        if (s_free != RSX_MOUSE_FREE_DEFAULT && GetForegroundWindow() == hwnd) {
-            POINT pt;
-            RECT rc;
-            GetCursorPos(&pt);
-            ScreenToClient(hwnd, &pt);
-            GetClientRect(hwnd, &rc);
-            if (PtInRect(&rc, pt)) SetCursor(s_free == RSX_MOUSE_FREE_HIDDEN ? NULL : LoadCursor(NULL, IDC_ARROW));
+        /* free: the shape the port asked for, now rather than at the next move (made
+         * ready behind other windows too, for when the pointer comes over it) */
+        if (s_free != RSX_MOUSE_FREE_DEFAULT) {
+            HCURSOR shape = s_free == RSX_MOUSE_FREE_HIDDEN ? NULL : shown_cursor(hwnd);
+            if (GetForegroundWindow() == hwnd) {
+                POINT pt;
+                RECT rc;
+                GetCursorPos(&pt);
+                ScreenToClient(hwnd, &pt);
+                GetClientRect(hwnd, &rc);
+                if (PtInRect(&rc, pt)) SetCursor(shape);
+            }
         }
     }
 }
@@ -118,7 +241,7 @@ int rsx_host_mouse_message(void* hwnd_, unsigned msg, uintptr_t wp, intptr_t lp,
             return 1;
         }
         if (LOWORD(lp) == HTCLIENT && s_free == RSX_MOUSE_FREE_SHOWN) {
-            SetCursor(LoadCursor(NULL, IDC_ARROW));
+            SetCursor(shown_cursor(hwnd));
             *result = TRUE;
             return 1;
         }
@@ -197,6 +320,20 @@ void rsx_host_mouse_free(int mode)
     if (s_hwnd) PostMessageA(s_hwnd, MSG_APPLY, 0, 0);
 }
 
+void rsx_host_mouse_cursor(const RsxCursorImage* images, int n)
+{
+    RsxCursorImage* t = n > 0 && images ? cursor_copy(images, n) : NULL;
+    if (!t) n = 0;
+    AcquireSRWLockExclusive(&s_cur_lock);
+    RsxCursorImage* old = s_cur_img;
+    s_cur_img = t;
+    s_cur_n = n;
+    s_cur_gen++;
+    ReleaseSRWLockExclusive(&s_cur_lock);
+    free(old);
+    if (s_hwnd) PostMessageA(s_hwnd, MSG_APPLY, 0, 0);
+}
+
 int rsx_host_mouse_pointer(float* x, float* y, unsigned* buttons)
 {
     HWND hwnd = s_hwnd;
@@ -214,11 +351,49 @@ int rsx_host_mouse_pointer(float* x, float* y, unsigned* buttons)
 
 #elif defined(__APPLE__)
 
-/* The Metal backend's window: rsx_metal_backend.m has these. */
+/* The Metal backend's window: rsx_metal_backend.m has these. The cursor
+ * there stays the system's while free. */
+void rsx_host_mouse_cursor(const RsxCursorImage* images, int n)
+{
+    (void)images;
+    (void)n;
+    (void)cursor_copy;
+    (void)cursor_pick;
+}
 
 #elif defined(__linux__) && defined(PS3RECOMP_VULKAN_ENGINE_SDL)
 
-/* The Vulkan engine's SDL window: rsx_vulkan_engine.c has these. */
+/* The Vulkan engine's SDL window: rsx_vulkan_engine.c has these, with the
+ * cursor's images through rsx_host_mouse_cursor_images below. */
+static RsxCursorImage* s_cur_img;
+static int s_cur_n, s_cur_gen;
+static volatile int s_cur_lock;
+
+void rsx_host_mouse_cursor(const RsxCursorImage* images, int n)
+{
+    RsxCursorImage* t = n > 0 && images ? cursor_copy(images, n) : NULL;
+    if (!t) n = 0;
+    while (__atomic_exchange_n(&s_cur_lock, 1, __ATOMIC_ACQUIRE)) {}
+    RsxCursorImage* old = s_cur_img;
+    s_cur_img = t;
+    s_cur_n = n;
+    s_cur_gen++;
+    __atomic_store_n(&s_cur_lock, 0, __ATOMIC_RELEASE);
+    (void)old;   /* kept: the window's thread may be reading it (a call or two in a run) */
+}
+
+int rsx_host_mouse_cursor_images(int height, RsxCursorImage* out, int* gen)
+{
+    int k = -1;
+    while (__atomic_exchange_n(&s_cur_lock, 1, __ATOMIC_ACQUIRE)) {}
+    *gen = s_cur_gen;
+    if (s_cur_n > 0) {
+        k = cursor_pick(s_cur_img, s_cur_n, height);
+        *out = s_cur_img[k];
+    }
+    __atomic_store_n(&s_cur_lock, 0, __ATOMIC_RELEASE);
+    return k;
+}
 
 #else
 
@@ -232,6 +407,13 @@ int rsx_host_mouse_pointer(float* x, float* y, unsigned* buttons)
 {
     (void)x; (void)y; (void)buttons;
     return 0;
+}
+void rsx_host_mouse_cursor(const RsxCursorImage* images, int n)
+{
+    (void)images;
+    (void)n;
+    (void)cursor_copy;
+    (void)cursor_pick;
 }
 void rsx_host_mouse_attach(void* hwnd) { (void)hwnd; }
 int rsx_host_mouse_message(void* hwnd, unsigned msg, uintptr_t wp, intptr_t lp, intptr_t* result)

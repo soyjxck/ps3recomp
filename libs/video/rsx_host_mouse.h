@@ -35,7 +35,8 @@ void rsx_host_mouse_take_motion(int* dx, int* dy);
 int rsx_host_mouse_take_wheel(void);
 
 /* The cursor while it is not captured, for a port whose menus take the
- * pointer: RSX_MOUSE_FREE_SHOWN shows the system's arrow over the window and
+ * pointer: RSX_MOUSE_FREE_SHOWN shows the arrow (the system's, or the port's:
+ * rsx_host_mouse_cursor) over the window and
  * RSX_MOUSE_FREE_HIDDEN hides it there (a cutscene: the mouse left alone for
  * a while), the wheel's notches counted with both while the window is in
  * front; RSX_MOUSE_FREE_DEFAULT is each platform's own (Windows and macOS
@@ -49,6 +50,20 @@ void rsx_host_mouse_free(int mode);
  * the window. Any thread. */
 int rsx_host_mouse_pointer(float* x, float* y, unsigned* buttons);
 
+/* The cursor's shape over the window while it is free and RSX_MOUSE_FREE_SHOWN,
+ * in place of the system's arrow: one drawing at several sizes, each 32-bit
+ * RGBA (straight alpha, rows top down, w * 4 bytes a row) with the pixel the
+ * click is at. The window shows the size nearest its height * 32 / 1080 (32
+ * pixels at 1080, 64 at 2160) and changes it as the window is sized. The
+ * pixels are copied; n = 0 is the system's arrow again. Windows and Linux
+ * (SDL); elsewhere the system's cursor stays. Any thread. */
+typedef struct RsxCursorImage {
+    const uint8_t* rgba;
+    int w, h;
+    int hot_x, hot_y;
+} RsxCursorImage;
+void rsx_host_mouse_cursor(const RsxCursorImage* images, int n);
+
 /* Escape closes the window unless a port says otherwise (it wants the key). */
 void rsx_host_window_escape_closes(int on);
 
@@ -56,6 +71,10 @@ void rsx_host_window_escape_closes(int on);
  * message was dealt with and *result is what the window procedure returns. */
 void rsx_host_mouse_attach(void* hwnd);
 int rsx_host_mouse_message(void* hwnd, unsigned msg, uintptr_t wp, intptr_t lp, intptr_t* result);
+/* For the SDL engine's window (Linux): the port's cursor image for a window
+ * `height` pixels tall, and the images' generation (it changes with each
+ * rsx_host_mouse_cursor); -1: none, the system's arrow. */
+int rsx_host_mouse_cursor_images(int height, RsxCursorImage* out, int* gen);
 
 #ifdef __cplusplus
 }

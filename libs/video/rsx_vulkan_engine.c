@@ -1793,6 +1793,36 @@ static SDL_Window* eng_create_window(u32 width, u32 height, const char* title)
     return w;
 }
 
+/* On the window's thread: the port's cursor for the window's height
+ * (rsx_host_mouse_cursor), made again when its images or the height call for
+ * another size; NULL: none, the system's arrow. */
+static SDL_Cursor* eng_port_cursor(void)
+{
+    static SDL_Cursor* made;
+    static int made_gen = -1, made_k = -1;
+    int w = 0, h = 0, gen = 0;
+    RsxCursorImage im;
+    SDL_GetWindowSizeInPixels(s_hwnd, &w, &h);
+    const int k = rsx_host_mouse_cursor_images(h, &im, &gen);
+    if (k < 0) {
+        if (made) { SDL_SetCursor(SDL_GetDefaultCursor()); SDL_DestroyCursor(made); made = NULL; }
+        made_k = -1;
+        return NULL;
+    }
+    if (gen != made_gen || k != made_k) {
+        SDL_Surface* sf = SDL_CreateSurfaceFrom(im.w, im.h, SDL_PIXELFORMAT_RGBA32, (void*)im.rgba, im.w * 4);
+        SDL_Cursor* c = sf ? SDL_CreateColorCursor(sf, im.hot_x, im.hot_y) : NULL;
+        if (sf) SDL_DestroySurface(sf);
+        if (!c) fprintf(stderr, "[RSX vulkan] the port's cursor: %s\n", SDL_GetError());
+        else fprintf(stderr, "[RSX vulkan] the port's cursor, %d pixels (the window %d tall)\n", im.h, h);
+        if (made) { if (SDL_GetCursor() == made) SDL_SetCursor(c ? c : SDL_GetDefaultCursor()); SDL_DestroyCursor(made); }
+        made = c;
+        made_gen = gen;
+        made_k = k;
+    }
+    return made;
+}
+
 /* On the window's thread: take the cursor (relative mode: hidden, held in
  * the window, motion unaccelerated) while it is asked for and the window has
  * the focus, give it back otherwise. */
@@ -1815,6 +1845,10 @@ static void eng_mouse_apply(void)
     static int shown = -1;
     const int show = !s_focused || (!hold && s_m_free == RSX_MOUSE_FREE_SHOWN);
     if (show != shown) { if (show) SDL_ShowCursor(); else SDL_HideCursor(); shown = show; }
+    /* its shape: the port's while free and shown for its menus, else the system's */
+    SDL_Cursor* port = s_focused && !hold && s_m_free == RSX_MOUSE_FREE_SHOWN ? eng_port_cursor() : NULL;
+    SDL_Cursor* want = port ? port : SDL_GetDefaultCursor();
+    if (want && SDL_GetCursor() != want) SDL_SetCursor(want);
 }
 
 /* The whole counts of a float amount; the rest stays in *frac. */
