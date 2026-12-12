@@ -1367,8 +1367,7 @@ static void eng_encode_range(u32 from, u32 to, u32 clear_new)
             }
             eng_flush_pending_clear(z);
             VkClearDepthStencilValue dv = { r->clear_depth, r->clear_stencil };
-            /* (RSX_DEPTH_CLEAR_PASS: a whole clear too goes through a pass) */
-            if (r->kind == ENG_REC_CLEAR_DS_RECT || (s_in_render && eng_owner(s_cur_depth) == z) || s_depth_clear_pass) {
+            if (r->kind == ENG_REC_CLEAR_DS_RECT || (s_in_render && eng_owner(s_cur_depth) == z)) {
                 u32 x = 0, y = 0, w = z->w, h = z->h;
                 if (r->kind == ENG_REC_CLEAR_DS_RECT) {
                     x = r->clear_rect[0]; y = r->clear_rect[1]; w = r->clear_rect[2]; h = r->clear_rect[3];
@@ -1396,10 +1395,17 @@ static void eng_encode_range(u32 from, u32 to, u32 clear_new)
                 break;
             }
             render_end();
-            obj_layout(z, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-            bar_flush();
             VkImageSubresourceRange rg = { asp, 0, 1, 0, 1 };
-            vkCmdClearDepthStencilImage(s_cmd, z->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &dv, 1, &rg);
+            if (s_depth_clear_pass) {
+                /* (the twin, cleared below, keeps whether it was stale) */
+                const int stale = z->ms_stale;
+                eng_depth_clear_pass(z, asp, dv.depth, (u8)dv.stencil);
+                z->ms_stale = stale;
+            } else {
+                obj_layout(z, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+                bar_flush();
+                vkCmdClearDepthStencilImage(s_cmd, z->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &dv, 1, &rg);
+            }
             if (z->ms_img) {
                 img_layout(z->ms_img, &z->ms_layout, eng_ms_aspect(z), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
                 bar_flush();
