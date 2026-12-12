@@ -2659,6 +2659,17 @@ static int eng_init_device(void)
     f2.pNext = &f12; f12.pNext = &f13; f13.pNext = s_has_maint5 ? &fm5 : NULL;
     vkGetPhysicalDeviceFeatures2(s_phys, &f2);
     if (!f13.dynamicRendering || !f12.timelineSemaphore) { fprintf(stderr, "[RSX vulkan] dynamic rendering / timeline semaphores missing\n"); return -1; }
+    {   /* SignedZeroInfNanPreserve on the shaders where the device keeps it (eng_spv_preserve_nan) */
+        VkPhysicalDeviceVulkan12Properties p12 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES };
+        VkPhysicalDeviceProperties2 p2 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2 };
+        p2.pNext = &p12;
+        vkGetPhysicalDeviceProperties2(s_phys, &p2);
+        s_zin_preserve = p12.shaderSignedZeroInfNanPreserveFloat32 ? 1 : 0;
+        const char* e = getenv("RSX_VK_PRESERVE_NAN");
+        if (e && (e[0] == '0' || e[0] == '1')) s_zin_preserve = e[0] == '1';
+        fprintf(stderr, "[rsx engine/vulkan] shaders keep NaN and infinity (SignedZeroInfNanPreserve): %s%s\n",
+                s_zin_preserve ? "yes" : "no", p12.shaderSignedZeroInfNanPreserveFloat32 ? "" : " (the device does not offer it)");
+    }
     VkPhysicalDeviceVulkan13Features e13 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES };
     VkPhysicalDeviceVulkan12Features e12 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES };
     VkPhysicalDeviceMaintenance5FeaturesKHR em5 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_FEATURES_KHR };

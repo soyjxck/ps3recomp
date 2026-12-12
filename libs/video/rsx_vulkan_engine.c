@@ -180,7 +180,7 @@
 #define VK_INSTANCE_FNS(X) \
     X(vkDestroyInstance) X(vkEnumeratePhysicalDevices) X(vkGetPhysicalDeviceProperties) \
     X(vkGetPhysicalDeviceQueueFamilyProperties) X(vkGetPhysicalDeviceMemoryProperties) \
-    X(vkGetPhysicalDeviceFeatures2) X(vkGetPhysicalDeviceFormatProperties) X(vkCreateDevice) \
+    X(vkGetPhysicalDeviceFeatures2) X(vkGetPhysicalDeviceProperties2) X(vkGetPhysicalDeviceFormatProperties) X(vkCreateDevice) \
     X(vkGetDeviceProcAddr) X(vkEnumerateDeviceExtensionProperties) \
     VK_PLATFORM_SURFACE_FN(X) X(vkDestroySurfaceKHR) X(vkGetPhysicalDeviceSurfaceSupportKHR) \
     X(vkGetPhysicalDeviceSurfaceCapabilitiesKHR) X(vkGetPhysicalDeviceSurfaceFormatsKHR) \
@@ -1839,6 +1839,54 @@ int rsx_host_mouse_message(void* hwnd, unsigned msg, uintptr_t wp, intptr_t lp, 
 
 /* ---- shaders and pipelines ---------------------------------------------------------- */
 
+/* Shaders declare SignedZeroInfNanPreserve (SPIR-V float controls) where the
+ * device keeps it (shaderSignedZeroInfNanPreserveFloat32): NaN, infinities and
+ * signed zeros as IEEE says. Our programs rely on that: the fragment programs'
+ * NaN guard is `x == x`, the game's own arithmetic runs into NaN and infinity
+ * as the RSX defined them. A driver that compiles with fast math may fold the
+ * guard and reorder the rest -- MoltenVK does unless a shader asks for this
+ * mode (the Android emulator on a Mac, through gfxstream): the blood on Zero's
+ * white dress came out as black blotches (red on Metal, which turns fast math
+ * off for itself, and on the Deck's RADV). Added here, as the module is made,
+ * so the SPIR-V cache stays the same on every device. RSX_VK_PRESERVE_NAN=0
+ * leaves it out, =1 adds it whatever the device says (a test). */
+static int s_zin_preserve;
+static u32 eng_spv_preserve_nan(const u32* in, u32 n, u32** out)
+{
+    *out = NULL;
+    if (n < 5 || in[0] != 0x07230203u) return 0;
+    u32 caps_end = 5, modes_at = 0, nentry = 0, entries[8];
+    for (u32 i = 5; i < n;) {
+        const u32 wc = in[i] >> 16, op = in[i] & 0xFFFFu;
+        if (!wc || i + wc > n) return 0;
+        if (op == 17u) { if (in[i + 1] == 4466u) return 0; caps_end = i + wc; }        /* OpCapability (already there) */
+        if (op == 15u && nentry < 8) entries[nentry++] = in[i + 2];                      /* OpEntryPoint */
+        if (op == 15u || op == 16u || op == 331u) modes_at = i + wc;                     /* ... OpExecutionMode(Id) */
+        else if (modes_at && op != 15u && op != 16u && op != 331u) break;
+        i += wc;
+    }
+    if (!nentry || !modes_at) return 0;
+    static const char ext[] = "SPV_KHR_float_controls";                                /* 22 + NUL: 6 words */
+    const int need_ext = in[1] < 0x00010400u;                                           /* core from SPIR-V 1.4 */
+    const u32 add = 2u + (need_ext ? 7u : 0u) + 4u * nentry;
+    u32* w = (u32*)malloc((size_t)(n + add) * 4u);
+    if (!w) return 0;
+    u32 o = 0;
+    memcpy(w, in, caps_end * 4u); o = caps_end;
+    w[o++] = (2u << 16) | 17u; w[o++] = 4466u;                                           /* OpCapability SignedZeroInfNanPreserve */
+    if (need_ext) {
+        w[o++] = (7u << 16) | 10u;                                                       /* OpExtension */
+        memset(&w[o], 0, 24); memcpy(&w[o], ext, sizeof ext); o += 6;
+    }
+    memcpy(&w[o], &in[caps_end], (modes_at - caps_end) * 4u); o += modes_at - caps_end;
+    for (u32 k = 0; k < nentry; k++) {                                                   /* OpExecutionMode %main SignedZeroInfNanPreserve 32 */
+        w[o++] = (4u << 16) | 16u; w[o++] = entries[k]; w[o++] = 4461u; w[o++] = 32u;
+    }
+    memcpy(&w[o], &in[modes_at], (n - modes_at) * 4u); o += n - modes_at;
+    *out = w;
+    return o;
+}
+
 static VkShaderModule eng_module_build(const char* hlsl, int stage, const char* what)
 {
     u32* words = NULL; char log[2048];
@@ -1848,11 +1896,13 @@ static VkShaderModule eng_module_build(const char* hlsl, int stage, const char* 
         if (k < 32 && ++k) fprintf(stderr, "[rsx engine/vulkan] %s: HLSL -> SPIR-V failed: %.900s\n", what, log);
         return VK_NULL_HANDLE;
     }
+    u32* pres = NULL;
+    const u32 np = s_zin_preserve ? eng_spv_preserve_nan(words, n, &pres) : 0;
     VkShaderModuleCreateInfo mi = { VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO };
-    mi.codeSize = (size_t)n * 4u; mi.pCode = words;
+    mi.codeSize = (size_t)(np ? np : n) * 4u; mi.pCode = np ? pres : words;
     VkShaderModule m = VK_NULL_HANDLE;
     const VkResult r = vkCreateShaderModule(s_dev, &mi, NULL, &m);
-    free(words);
+    free(words); free(pres);
     return r == VK_SUCCESS ? m : VK_NULL_HANDLE;
 }
 
