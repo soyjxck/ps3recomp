@@ -583,6 +583,15 @@ static int s_swap_unturned, s_swap_win_w, s_swap_win_h;
 #if !defined(_WIN32) && !defined(PS3RECOMP_VULKAN_ENGINE_CONSOLE)
 static int s_fg_resume;
 #endif
+#ifdef __ANDROID__
+static int s_fg_turbo_pending;
+__attribute__((weak)) void dod3_android_on_background(void);
+__attribute__((weak)) void dod3_android_on_background(void) {}
+__attribute__((weak)) void dod3_android_on_foreground(void);
+__attribute__((weak)) void dod3_android_on_foreground(void) {}
+__attribute__((weak)) void dod3_android_on_focus_gained(void);
+__attribute__((weak)) void dod3_android_on_focus_gained(void) {}
+#endif
 /* The swap chain's surface: a new one is made beside the one in use, and the
  * old chain is handed over as oldSwapchain (on the same surface) or destroyed
  * after draining our timeline fences via fence_wait(s_fence_value)
@@ -1859,6 +1868,29 @@ static void eng_screen_size(u32* w, u32* h)
     }
 }
 
+static bool SDLCALL eng_sdl_lifecycle_watch(void* userdata, SDL_Event* ev)
+{
+    (void)userdata;
+    if (!ev) return true;
+    switch (ev->type) {
+#ifdef __ANDROID__
+    case SDL_EVENT_DID_ENTER_BACKGROUND:
+        __atomic_store_n(&s_fg_turbo_pending, 0, __ATOMIC_RELEASE);
+        dod3_android_on_background();
+        break;
+#endif
+    case SDL_EVENT_DID_ENTER_FOREGROUND:
+        __atomic_store_n(&s_fg_resume, 1, __ATOMIC_RELEASE);
+#ifdef __ANDROID__
+        __atomic_store_n(&s_fg_turbo_pending, 1, __ATOMIC_RELEASE);
+#endif
+        break;
+    default:
+        break;
+    }
+    return true;
+}
+
 static SDL_Window* eng_create_window(u32 width, u32 height, const char* title)
 {
     if (!eng_sdl_video()) return NULL;
@@ -1881,7 +1913,10 @@ static SDL_Window* eng_create_window(u32 width, u32 height, const char* title)
         SDL_DestroyProperties(props);
     }
     if (!w) fprintf(stderr, "[RSX vulkan] SDL_CreateWindow: %s\n", SDL_GetError());
-    else s_focused = (SDL_GetWindowFlags(w) & SDL_WINDOW_INPUT_FOCUS) != 0;
+    else {
+        s_focused = (SDL_GetWindowFlags(w) & SDL_WINDOW_INPUT_FOCUS) != 0;
+        SDL_AddEventWatch(eng_sdl_lifecycle_watch, NULL);
+    }
     return w;
 }
 
@@ -1957,10 +1992,12 @@ static void eng_sdl_event(const SDL_Event* e)
     switch (e->type) {
     case SDL_EVENT_QUIT: s_window_closed = 1; break;
     case SDL_EVENT_WINDOW_CLOSE_REQUESTED: s_window_closed = 1; break;
-    case SDL_EVENT_DID_ENTER_FOREGROUND:
-        __atomic_store_n(&s_fg_resume, 1, __ATOMIC_RELEASE);
+    case SDL_EVENT_WINDOW_FOCUS_GAINED:
+        s_focused = 1;
+#ifdef __ANDROID__
+        dod3_android_on_focus_gained();
+#endif
         break;
-    case SDL_EVENT_WINDOW_FOCUS_GAINED: s_focused = 1; break;
     case SDL_EVENT_WINDOW_FOCUS_LOST:
         s_focused = 0;
         memset((void*)s_key_down, 0, sizeof s_key_down);
