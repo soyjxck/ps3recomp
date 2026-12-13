@@ -333,7 +333,7 @@ static int eng_snap_swap(const EngRecord* r)
         eng_images_swap(t, s);
         obj_layout(s, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
         obj_layout(t, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
-        render_begin(rt, 1, depth, t->w, t->h, 1);
+        render_begin(rt, 1, depth, t->w, t->h, 1, 0);
         if (k < s_sy_n) s_sy[k].valid = 0;   /* (only a whole copy makes it so) */
         s_snap_stat.swapped++;
         return 1;
@@ -367,7 +367,7 @@ static int eng_snap_swap(const EngRecord* r)
         obj_layout(t, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
         obj_layout(p.z, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
     }
-    render_begin(rt, 1, p.depth, p.tw, p.th, 0);
+    render_begin(rt, 1, p.depth, p.tw, p.th, 0, 0);
     s_snap_stat.swapped++;
     for (u32 j = 0; j < n; j++)
         if (!eng_copy_draw(&s_rec[s_sy[k].idx[j]], &p, s)) {

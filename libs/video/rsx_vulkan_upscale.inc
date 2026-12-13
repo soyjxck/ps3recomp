@@ -164,7 +164,7 @@ static int eng_up_pass(VkPipeline pso, u32 dst_h, const u32* tex, u32 n, const f
     render_end();
     for (u32 u = 0; u < n; u++) if (t[u]) obj_layout((EngObj*)t[u], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     obj_layout(d, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
-    render_begin(&dst_h, 1, 0, d->w, d->h, 0);
+    render_begin(&dst_h, 1, 0, d->w, d->h, 0, 0);
     st_pipeline(pso);
     VkViewport vp = { 0.0f, (float)d->h, (float)d->w, -(float)d->h, 0.0f, 1.0f };
     VkRect2D sc = { { 0, 0 }, { d->w, d->h } };
@@ -1184,7 +1184,7 @@ static void eng_encode_velocity(const EngRecord* r)
         render_end();
         obj_layout(om, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
         obj_layout(z, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
-        render_begin(&r->rt[0], 1, r->depth, tw, th, 0);
+        render_begin(&r->rt[0], 1, r->depth, tw, th, 0, 0);
     }
     s_pass.valid = 0;   /* (the next draw of the title's works its pass out again) */
     const EngStage* vs_st = eng_stage_at(r->vs_cb_off);

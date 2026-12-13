@@ -1,0 +1,60 @@
+{
+  "repository": "https://github.com/SnapdragonGameStudios/snapdragon-gsr",
+  "commit": "d926f074bcb9d714e179f1ce0fcb9ee2eeb5074e",
+  "license": "BSD-3-Clause",
+  "note": "SGSR2 is not in the GPUOpen FidelityFX SDK 1.1.x tree; upstream is Qualcomm Innovation Center's snapdragon-gsr repository, sgsr/v2. The 2-pass fragment variant used here has one colour output per pass, not MRT; the two-target resolve is the 3-pass compute upscale.",
+  "upstream_files": [
+    {
+      "path": "sgsr2_convert.fs",
+      "upstream_path": "sgsr/v2/include/glsl_2_pass_fs/sgsr2_convert.fs",
+      "sha256": "5504dd0764297816732a25fbdeaa9ab163610739354666b7df95cf16a89f7d23"
+    },
+    {
+      "path": "sgsr2_upscale.fs",
+      "upstream_path": "sgsr/v2/include/glsl_2_pass_fs/sgsr2_upscale.fs",
+      "sha256": "13134b92549de6e61a34e8ca2dd4b66389a75a8b60a4525c2d6c4857fd9abf71"
+    },
+    {
+      "path": "sgsr2_vertex.vs",
+      "upstream_path": "sgsr/v2/include/glsl_2_pass_fs/sgsr2_vertex.vs",
+      "sha256": "1d7def4ab038af7a9cc059d58205dd66b8068d8dce8535d6e8effacbf269617d"
+    },
+    {
+      "path": "LICENSE.txt",
+      "upstream_path": "LICENSE",
+      "sha256": "bc496633d3db8c6ca1362216ec382d361b69c7d5518acd6bbfd91503febfb3ef"
+    }
+  ],
+  "local_files": [
+    {
+      "path": "sgsr2_convert.hlsl",
+      "origin": "ported for this repository from sgsr2_convert.fs: HLSL for glslang, fullscreen triangle, textureGather expanded to explicit Load taps, raw float2 UV velocity, taps clamped; see README.md",
+      "sha256": "44a876f2a5f5ba61dcf8161b98dab1a59d3ce14142d57360fb1ae8c53e84f4b5"
+    },
+    {
+      "path": "sgsr2_upscale.hlsl",
+      "origin": "ported for this repository from sgsr2_upscale.fs: HLSL for glslang, fullscreen triangle, taps clamped; see README.md",
+      "sha256": "704c44600c783cbbba4f45511bcdd2f88562dd8b0517a0e4621f97230bf2ab51"
+    },
+    {
+      "path": "sgsr2_hlsl.h",
+      "origin": "generated, not vendored: gen_sgsr2_hlsl.py output from the two .hlsl files, as kSgsr2ConvertHLSL and kSgsr2UpscaleHLSL; regenerating reproduces it byte for byte",
+      "sha256": "4249184484f5e84fa8717a193ce4fa3f5ee376a4981a22949e70c997247db905"
+    },
+    {
+      "path": "gen_sgsr2_hlsl.py",
+      "origin": "written for this repository: regenerates sgsr2_hlsl.h",
+      "sha256": "894c563b7836144b71f14d096fd8816f0ccf0dee5c4a101d2fd94c0ed5cb1758"
+    },
+    {
+      "path": "check.sh",
+      "origin": "written for this repository: regenerates the header and compiles both shaders with glslang",
+      "sha256": "1263dd0626e9dc97f02359d1cc1b75c80da82d21c08c7531d897e45a41c1a069"
+    },
+    {
+      "path": "README.md",
+      "origin": "written for this repository: provenance, the 2-pass structure, port changes and the constant block",
+      "sha256": "165f3ede887b7ba23af9748d01bfe6a9b3e47280af6f93a4957aa8cf39ca8e9e"
+    }
+  ]
+}

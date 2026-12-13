@@ -104,6 +104,45 @@ static void obj_depend(EngObj* o)
 static int s_in_render;
 static u32 s_cur_rt[RSX_BE_MAX_COLOR_TARGETS], s_cur_nrt, s_cur_depth, s_cur_tw, s_cur_th;
 
+/* RSX_DEPTH_DONT_CARE: 0 (the default) stores every depth attachment; 1 only
+ * looks the frame over at each present and says what could be skipped; 2 also
+ * skips the store, but only when the records of the same submit prove the
+ * depth is dead: the first record after the pass that touches the image is a
+ * whole depth+stencil clear. It looks at records after the one being encoded,
+ * so the encoder thread is off in mode 2. */
+static int s_dc_mode = -1;       /* -1: not read yet */
+static u32 s_enc_i;              /* the record being encoded */
+static u32 s_enc_end;            /* how far the records are known for this encode */
+static u32 s_enc_dropped0;       /* s_dropped as this submit began */
+static struct {
+    u32 passes, elided, elided_retired, hazards, undecided, excluded;
+    u64 bytes;                   /* stores skipped, D32S8 bytes */
+    u32 cf_passes, cf_clear, cf_read, cf_untouched;
+    u64 cf_bytes_clear, cf_bytes_untouched;
+    u32 cf_next_clear, cf_next_load, cf_next_part, cf_next_read;  /* first real use of an untouched slot */
+    u32 cf_retired; u64 cf_bytes_retired;   /* untouched and the image is retired: never read again */
+    u32 frames; double t0;
+} s_dc;
+/* Slots whose depth was untouched at the end of an earlier submit and which
+ * no record has touched since: their next use is the one an elided store
+ * would have fed. Verified against the records of the submits that follow. */
+static u8  s_dc_ut[ENG_MAX_OBJECTS + 1];
+static u32 s_dc_ut_iid[ENG_MAX_OBJECTS + 1];
+
+static int eng_dc_mode(void)
+{
+    if (s_dc_mode < 0) {
+        const char* e = getenv("RSX_DEPTH_DONT_CARE");
+        s_dc_mode = e && *e ? atoi(e) : 0;
+        if (s_dc_mode < 0) s_dc_mode = 0;
+        if (s_dc_mode > 2) s_dc_mode = 2;
+        if (s_dc_mode)
+            fprintf(stderr, "[rsx engine/vulkan] depth DONT_CARE: %s\n",
+                    s_dc_mode == 1 ? "analysis only" : "on (the encoder thread is off)");
+    }
+    return s_dc_mode;
+}
+
 /* What the command buffer being recorded has set, so that only what differs
  * is set again. All of it outlives a rendering instance and a pipeline change
  * (every pipeline has the same dynamic state and the same layout).
@@ -206,7 +245,7 @@ static int eng_fmt_has_stencil(VkFormat f)
  * pass of its own over the whole of it -- its load clears both planes, or a
  * clear inside it one of them -- where vkCmdClearDepthStencilImage would need
  * TRANSFER_DST. An MSAA twin keeps that bit and is cleared by the caller. */
-static void render_begin(const u32* rt, u32 nrt, u32 depth, u32 tw, u32 th, int ms);
+static void render_begin(const u32* rt, u32 nrt, u32 depth, u32 tw, u32 th, int ms, int z_skip);
 static void eng_depth_clear_pass(EngObj* z, VkImageAspectFlags asp, float d, u8 s)
 {
     const VkImageAspectFlags ds = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
@@ -217,7 +256,7 @@ static void eng_depth_clear_pass(EngObj* z, VkImageAspectFlags asp, float d, u8 
     z->pend_clear_ds_flags = (u8)((asp & VK_IMAGE_ASPECT_DEPTH_BIT ? RSX_BE_CLEAR_DEPTH : 0) |
                                   (asp & VK_IMAGE_ASPECT_STENCIL_BIT ? RSX_BE_CLEAR_STENCIL : 0));
     z->pend_clear_d = d; z->pend_clear_s = s;
-    render_begin(NULL, 0, (u32)(z - s_obj) + 1, z->w, z->h, 0);
+    render_begin(NULL, 0, (u32)(z - s_obj) + 1, z->w, z->h, 0, 0);
     if (!whole) {
         VkClearAttachment ca = { asp, 0 };
         ca.clearValue.depthStencil.depth = d; ca.clearValue.depthStencil.stencil = s;
@@ -225,6 +264,208 @@ static void eng_depth_clear_pass(EngObj* z, VkImageAspectFlags asp, float d, u8 
         vkCmdClearAttachments(s_cmd, 1, &ca, 1, &rc);
     }
     render_end();
+}
+
+/* ---- depth DONT_CARE (RSX_DEPTH_DONT_CARE) -----------------------------------------------
+ *
+ * DONT_CARE on a depth attachment says its contents after the pass need not
+ * be written out. In dynamic rendering one storeOp covers both aspects, so it
+ * discards the stencil too. It is therefore used only when the records of the
+ * same submit prove that nothing will read the image before it is cleared
+ * again, whole, on both aspects:
+ *
+ *   - The first record after the pass that touches the image must be a whole
+ *     ENG_REC_CLEAR_DS with DEPTH|STENCIL. A later draw that attaches it (a
+ *     load), a depth resolve or colour copy that names it, a texture that is
+ *     the depth, a partial clear (the rect form), or an upload into it all
+ *     mean STORE.
+ *   - No touch at all before the submit ends leaves the next frame's first
+ *     use unknown, so it stores as well; mode 1 counts those separately.
+ *   - MSAA, HDR, the fallback depth, a render area smaller than the image, a
+ *     mid-frame submit split, or lost records (s_dropped) exclude the pass.
+ *
+ * A pending clear is not evidence: it is materialised as a whole-image clear
+ * when the render area is smaller than the image, and otherwise covers it.
+ * A clear issued inside an open pass can only be a partial vkCmdClearAttachments,
+ * but that requires a pass on the depth before it, which the scan sees as a
+ * touch first. The scan starts after the pass's first draw, so further draws
+ * of the same pass count as touches (a store) even though they would have
+ * been safe: correct first.
+ */
+enum { DC_NONE, DC_READ, DC_LOAD, DC_PART, DC_CLEAR };
+
+static int eng_dc_fallback(const EngObj* z)
+{
+    const u32 h = (u32)(z - s_obj) + 1u;
+    for (u32 i = 0; i < s_fallback_n; i++) if (s_fallback_depth[i] == h) return 1;
+    return 0;
+}
+
+/* What a record does to the depth named by `zslot`: none, reads it, attaches
+ * it with a load, writes part of it, or clears the whole of it. */
+static int eng_dc_touch(const EngRecord* r, u32 zslot)
+{
+    switch (r->kind) {
+    case ENG_REC_DRAW:
+        for (u32 m = r->bmask; m; m &= m - 1u) {
+            const u32 u = (u32)__builtin_ctz(m);
+            if (eng_dc_slot(u < 16 ? r->tex[u] : r->vtex[u - 16]) == zslot) return DC_READ;
+        }
+        if (eng_dc_slot(r->depth) != zslot) return DC_NONE;
+        /* A draw with neither the depth nor the stencil test on neither reads
+         * the stored depth (its writes are off too: depthWrite needs the
+         * test) nor changes what a later one sees. */
+        if (r->pipeline && r->pipeline <= __atomic_load_n(&s_pipe_count, __ATOMIC_RELAXED)) {
+            const rsx_be_render_state* rs = &s_pipe[r->pipeline - 1].rs;
+            if (!rs->depth_test && !rs->stencil_enable) return DC_NONE;
+        }
+        return DC_LOAD;
+    case ENG_REC_CLEAR_DS:
+        if (eng_dc_slot(r->depth) != zslot) return DC_NONE;
+        return (r->clear_flags & (RSX_BE_CLEAR_DEPTH | RSX_BE_CLEAR_STENCIL)) ==
+               (RSX_BE_CLEAR_DEPTH | RSX_BE_CLEAR_STENCIL) ? DC_CLEAR : DC_PART;
+    case ENG_REC_CLEAR_DS_RECT:
+        return eng_dc_slot(r->depth) == zslot ? DC_PART : DC_NONE;
+    case ENG_REC_DEPTH_RESOLVE:
+        return (eng_dc_slot(r->depth) == zslot || eng_dc_slot(r->resolve_dst) == zslot) ? DC_READ : DC_NONE;
+    case ENG_REC_COLOR_COPY:
+        /* A colour copy may replay the draws of the pass it copies, in a pass
+         * begun with that pass's depth (eng_snap_swap): the record does not
+         * name that depth, so any copy is a hazard. */
+        return DC_READ;
+    case ENG_REC_UPLOAD:
+        return eng_dc_slot(r->depth) == zslot ? DC_PART : DC_NONE;
+    default:   /* ENG_REC_CLEAR_COLOR never names a depth target */
+        return DC_NONE;
+    }
+}
+
+/* May this pass's depth be left unstored? Mode 2, and the records after it
+ * say the image is only cleared, whole, before it is used again. */
+static int eng_dc_store_skip(EngObj* z, u32 tw, u32 th, int ms, int plane, u32 i)
+{
+    if (eng_dc_mode() < 2) return 0;
+    s_dc.passes++;
+    if (!z || z->kind != OBJ_DEPTH) { s_dc.excluded++; return 0; }
+    if (ms || plane || g_vk_submit_every > 0) { s_dc.excluded++; return 0; }
+    if (s_dropped != s_enc_dropped0) { s_dc.excluded++; return 0; }
+    if (tw != z->w || th != z->h) { s_dc.excluded++; return 0; }
+    if (eng_dc_fallback(z)) { s_dc.excluded++; return 0; }
+    if (s_enc_end != s_rec_count) { s_dc.undecided++; return 0; }
+    const u32 zslot = (u32)(z - s_obj) + 1u;
+    for (u32 k = i + 1; k < s_enc_end; k++) {
+        switch (eng_dc_touch(&s_rec[k], zslot)) {
+        case DC_NONE:  continue;
+        case DC_CLEAR: s_dc.elided++; s_dc.bytes += (u64)z->w * z->h * 8u; return 1;
+        default:       s_dc.hazards++; return 0;
+        }
+    }
+    /* Released while the frame was recorded: no handle names the image now,
+     * and it is destroyed before the next submit uses anything. */
+    if (z->retired) {
+        s_dc.elided++; s_dc.elided_retired++;
+        s_dc.bytes += (u64)z->w * z->h * 8u;
+        return 1;
+    }
+    s_dc.undecided++;
+    return 0;
+}
+
+/* Mode 1: the whole frame is known at the present, so say, for every pass
+ * that opens a depth, what the first thing to touch that depth afterwards is
+ * -- without changing anything. "Untouched" is the cross-frame prize: only a
+ * frame later can one know whether the next frame clears it. */
+static void eng_dc_analyse(u32 nrec)
+{
+    if (eng_dc_mode() != 1 || !nrec) return;
+    /* First, the slots left untouched by an earlier submit: what is the first
+     * thing that reads one of them? A whole clear means that store need not
+     * have been written; anything else means it was needed. (A colour copy's
+     * replay pass loads without testing or writing depth, so it is skipped:
+     * it neither consumes the values nor changes what the next test sees.) */
+    for (u32 h = 1; h <= s_obj_count; h++) {
+        if (!s_dc_ut[h]) continue;
+        EngObj* o = &s_obj[h - 1];
+        if (!obj_made(o) || o->kind != OBJ_DEPTH || o->iid != s_dc_ut_iid[h]) { s_dc_ut[h] = 0; continue; }
+        int cat = DC_NONE;
+        for (u32 k = 0; k < nrec && cat == DC_NONE; k++) {
+            if (s_rec[k].kind == ENG_REC_COLOR_COPY) continue;
+            cat = eng_dc_touch(&s_rec[k], h);
+        }
+        if (cat == DC_NONE) continue;   /* not used this submit either */
+        s_dc_ut[h] = 0;
+        if (cat == DC_CLEAR)      s_dc.cf_next_clear++;
+        else if (cat == DC_LOAD)  s_dc.cf_next_load++;
+        else if (cat == DC_PART)  s_dc.cf_next_part++;
+        else                      s_dc.cf_next_read++;
+    }
+    u32 prev_rt[RSX_BE_MAX_COLOR_TARGETS] = {0}, prev_nrt = 0, prev_depth = 0;
+    int have = 0;
+    for (u32 i = 0; i < nrec; i++) {
+        const EngRecord* r = &s_rec[i];
+        if (r->kind != ENG_REC_DRAW) { have = 0; continue; }
+        const int opens = !have || r->nrt != prev_nrt || r->depth != prev_depth ||
+                          memcmp(r->rt, prev_rt, sizeof r->rt) != 0;
+        memcpy(prev_rt, r->rt, sizeof prev_rt); prev_nrt = r->nrt; prev_depth = r->depth; have = 1;
+        EngObj* z = eng_owner(r->depth);
+        if (!opens || !z || z->kind != OBJ_DEPTH || !z->w || eng_dc_fallback(z)) continue;
+        const u32 zslot = (u32)(z - s_obj) + 1u;
+        const u64 bytes = (u64)z->w * z->h * 8u;
+        int cat = DC_NONE;
+        for (u32 k = i + 1; k < nrec && cat == DC_NONE; k++) {
+            const EngRecord* q = &s_rec[k];
+            if (q->kind == ENG_REC_DRAW && q->nrt == r->nrt && q->depth == r->depth &&
+                memcmp(q->rt, r->rt, sizeof r->rt) == 0) {
+                /* the same instance going on: its own draws do not load */
+                for (u32 m = q->bmask; m; m &= m - 1u) {
+                    const u32 u = (u32)__builtin_ctz(m);
+                    if (eng_dc_slot(u < 16 ? q->tex[u] : q->vtex[u - 16]) == zslot) { cat = DC_READ; break; }
+                }
+                continue;
+            }
+            cat = eng_dc_touch(q, zslot);
+        }
+        s_dc.cf_passes++;
+        if (cat == DC_CLEAR) { s_dc.cf_clear++; s_dc.cf_bytes_clear += bytes; }
+        else if (cat == DC_NONE) {
+            s_dc.cf_untouched++; s_dc.cf_bytes_untouched += bytes;
+            if (z->retired) { s_dc.cf_retired++; s_dc.cf_bytes_retired += bytes; }
+            /* its next use is in a submit still to come: watch for it */
+            s_dc_ut[zslot] = 1;
+            s_dc_ut_iid[zslot] = z->iid;
+        }
+        else s_dc.cf_read++;
+    }
+}
+
+static void eng_dc_stats_frame(void)
+{
+    if (eng_dc_mode() == 0) return;
+    const double now = eng_now_ms();
+    if (s_dc.t0 <= 0.0) s_dc.t0 = now;
+    s_dc.frames++;
+    if (now - s_dc.t0 < 1000.0) return;
+    const double secs = (now - s_dc.t0) / 1000.0;
+    const double f = s_dc.frames ? (double)s_dc.frames : 1.0;
+    if (eng_dc_mode() == 1)
+        fprintf(stderr, "[depth-dont-care] %.0f fps; a frame: %u depth passes, would skip %u after a whole clear (%.2f MiB), "
+                        "%u untouched after the pass (%.2f MiB, needs the next frame), %u read; "
+                        "of the untouched %u were on a retired image (%.2f MiB, safe); "
+                        "next use of a slot seen untouched: %u whole clear, %u load, %u partial, %u read\n",
+                f / secs, (u32)(s_dc.cf_passes / f), (u32)(s_dc.cf_clear / f),
+                (double)s_dc.cf_bytes_clear / f / 1048576.0,
+                (u32)(s_dc.cf_untouched / f), (double)s_dc.cf_bytes_untouched / f / 1048576.0,
+                (u32)(s_dc.cf_read / f),
+                (u32)(s_dc.cf_retired / f), (double)s_dc.cf_bytes_retired / f / 1048576.0,
+                (u32)(s_dc.cf_next_clear / f), (u32)(s_dc.cf_next_load / f),
+                (u32)(s_dc.cf_next_part / f), (u32)(s_dc.cf_next_read / f));
+    else
+        fprintf(stderr, "[depth-dont-care] %.0f fps; a frame: %u passes, skipped %u (%.2f MiB), of them %u on a retired image, hazards %u, undecided %u, excluded %u\n",
+                f / secs, (u32)(s_dc.passes / f), (u32)(s_dc.elided / f),
+                (double)s_dc.bytes / f / 1048576.0, (u32)(s_dc.elided_retired / f),
+                (u32)(s_dc.hazards / f), (u32)(s_dc.undecided / f), (u32)(s_dc.excluded / f));
+    memset(&s_dc, 0, sizeof s_dc);
+    s_dc.t0 = now;
 }
 
 static void eng_flush_pending_clear(EngObj* o)
@@ -282,7 +523,7 @@ static void eng_flush_pending_clear(EngObj* o)
  * when the pass ends -- colour averaged, depth and stencil sample 0 -- so
  * the targets are always what every read sees. */
 static int s_cur_ms;
-static void render_begin(const u32* rt, u32 nrt, u32 depth, u32 tw, u32 th, int ms)
+static void render_begin(const u32* rt, u32 nrt, u32 depth, u32 tw, u32 th, int ms, int z_skip)
 {
     for (u32 k = 0; k < nrt; k++) {
         EngObj* o = eng_owner(rt[k]);
@@ -294,7 +535,9 @@ static void render_begin(const u32* rt, u32 nrt, u32 depth, u32 tw, u32 th, int 
                 img_layout(o->ms_img, &o->ms_layout, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
         }
     }
+    for (u32 k = 0; k < nrt; k++) { EngObj* o = eng_owner(rt[k]); if (o) o->fresh = 0; }
     EngObj* z = eng_owner(depth);
+    if (z) z->fresh = 0;
     if (z && z->pend_clear_ds && (z->w != tw || z->h != th)) {
         const VkImageLayout saved = z->layout;
         eng_flush_pending_clear(z);
@@ -339,7 +582,7 @@ static void render_begin(const u32* rt, u32 nrt, u32 depth, u32 tw, u32 th, int 
         } else {
             da.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
         }
-        da.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        da.storeOp = z_skip ? VK_ATTACHMENT_STORE_OP_DONT_CARE : VK_ATTACHMENT_STORE_OP_STORE;
         if (ms && z->ms_att) {
             da.resolveMode = VK_RESOLVE_MODE_SAMPLE_ZERO_BIT;
             da.resolveImageView = z->att;
@@ -407,14 +650,6 @@ static void eng_sets_relink(void)
             e->next = *head;
             *head = 1 + p * ENG_SETS_POOL + i;
         }
-}
-/* Every set forgotten: the views are other ones now. The device is idle. */
-static void eng_sets_drop(void)
-{
-    for (u32 p = 0; p < s_setp_n; p++) { vkResetDescriptorPool(s_dev, s_setp[p].pool, 0); s_setp[p].n = 0; s_setp[p].fence = 0; }
-    s_setp_cur = 0;
-    eng_sets_relink();
-    s_st.set = VK_NULL_HANDLE; s_st.has_bind = 0;
 }
 static int eng_set_pool_make(void)
 {
@@ -558,11 +793,92 @@ static int eng_helper_set(const EngObj* t0, const EngObj* t1, int smp, u32 fs_id
     return eng_helper_set_n(t, 2, smp, fs_id, fs_off);
 }
 
+/* The same for three textures, each with the sampler its unit asks for:
+ * 0 point, ENG_SMP_LINEAR linear. SGSR2's upscale: history linear, motion
+ * point, the frame's colour read with Load. */
+static int eng_helper_set3(const EngObj* t0, int smp0, const EngObj* t1, int smp1, const EngObj* t2,
+                           u32 fs_id, u32 fs_off)
+{
+    EngSetKey k; memset(&k, 0, sizeof k);
+    VkImageView view[20] = { VK_NULL_HANDLE };
+    u64 h = 0x51ED270B9F8E4C21ull;
+    const EngObj* t[3] = { t0, t1, t2 };
+    for (u32 i = 0; i < 3; i++) if (t[i]) { k.vid[i] = t[i]->vid; view[i] = t[i]->view; }
+    for (u32 u = 0; u < 16; u++) k.smp[u] = (s16)smp0;      /* one sampler: as eng_helper_set */
+    k.smp[1] = (s16)smp1;
+    k.fs_id = fs_id;
+    h = key_mix(h, ((u64)k.vid[1] << 32) | k.vid[0]);
+    h = key_mix(h, ((u64)k.vid[2] << 16) | (u32)smp1);
+    h = key_mix(h, ((u64)fs_id << 32) | (u32)smp0);
+    const VkDescriptorSet set = eng_set_get(&k, h, view);
+    if (!set) return 0;
+    st_set(set, 0, fs_off);
+    s_st.has_bind = 0;
+    return 1;
+}
+
+/* The upscaler this frame uses, 0 for none. RSX_DYNRES and an upscaler are
+ * not combined: a step remakes the frame's targets and the temporal
+ * upscaler's history with them, so a resoluton that moves and a history that
+ * must not is a fight the picture loses. Dynamic resolution on its own, then
+ * (RSX_DYNRES without RSX_UPSCALE), is the combination the port offers. */
+static int eng_upscaler_on(void)
+{
+    const int m = rsx_upscale_mode();
+    if (m == RSX_UPSCALE_OFF) return 0;
+    if (rsx_dynres_active()) {
+        static int said = 0;
+        if (!said) {
+            said = 1;
+            fprintf(stderr, "[RSX vulkan] RSX_DYNRES is on: no upscaler (dynamic resolution alone)\n");
+        }
+        return 0;
+    }
+    return m;
+}
+
 /* A view of a surface is of the image the surface has now. A target and its
  * snapshot change images with each other (eng_snap_swap), so a view has two,
  * and here the right one becomes `view`. A third image -- the surface's, or
  * its partner's, is a new one -- takes the place of the one longer unused. */
-static struct { VkImageView view; u64 fence; } s_old_view[64]; static u32 s_old_view_n;
+static struct { VkImageView view; u64 fence; } *s_old_view; static u32 s_old_view_n, s_old_view_cap;
+/* A view no submit will name after `fence` has run. The device is not idled
+ * for it: a rescale retires every surface's views at once, so the list grows. */
+static void eng_view_retire(VkImageView view, u64 fence)
+{
+    if (!view) return;
+    if (s_old_view_n == s_old_view_cap) {
+        const u32 cap = s_old_view_cap ? s_old_view_cap * 2 : 128;
+        void* p = realloc(s_old_view, (size_t)cap * sizeof *s_old_view);
+        if (!p) {   /* keep it rather than destroy one a submit may still read */
+            fprintf(stderr, "[RSX vulkan] view trash full at %u\n", s_old_view_n);
+            return;
+        }
+        s_old_view = p; s_old_view_cap = cap;
+    }
+    s_old_view[s_old_view_n].view = view;
+    s_old_view[s_old_view_n++].fence = fence;
+}
+/* An image and its memory, retired the same way. mem_free of a dedicated
+ * block calls vkFreeMemory, and a submit in flight still reads the image, so
+ * it waits for the fence eng_retire_fence names, as eng_obj_release does. */
+static struct { VkImage img; MemAlloc mem; u64 fence; } *s_old_img; static u32 s_old_img_n, s_old_img_cap;
+static void eng_image_retire(VkImage img, MemAlloc mem)
+{
+    if (!img) { mem_free(&mem); return; }
+    if (s_old_img_n == s_old_img_cap) {
+        const u32 cap = s_old_img_cap ? s_old_img_cap * 2 : 128;
+        void* p = realloc(s_old_img, (size_t)cap * sizeof *s_old_img);
+        if (!p) {   /* leak the image: never free one a submit may still read */
+            fprintf(stderr, "[RSX vulkan] image trash full at %u\n", s_old_img_n);
+            return;
+        }
+        s_old_img = p; s_old_img_cap = cap;
+    }
+    s_old_img[s_old_img_n].img = img;
+    s_old_img[s_old_img_n].mem = mem;
+    s_old_img[s_old_img_n++].fence = eng_retire_fence();
+}
 static void eng_view_follow(EngObj* v, const EngObj* o)
 {
     if (v->iid == o->iid) return;
@@ -570,10 +886,7 @@ static void eng_view_follow(EngObj* v, const EngObj* o)
     v->view = v->view2; v->vid = v->vid2; v->iid = v->iid2;
     v->view2 = view; v->vid2 = vid; v->iid2 = iid;
     if (v->iid == o->iid) return;
-    if (v->view && s_old_view_n < 64) {
-        s_old_view[s_old_view_n].view = v->view;
-        s_old_view[s_old_view_n++].fence = s_fence_value + 1;   /* the submit being recorded */
-    }
+    eng_view_retire(v->view, s_fence_value + 1);   /* the submit being recorded */
     v->view = make_view(o->img, o->fmt, VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_COLOR_BIT, 1, 1, v->map);
     v->vid = eng_vid();
     v->iid = o->iid;
@@ -587,6 +900,30 @@ static void eng_views_collect(void)
         else s_old_view[k++] = s_old_view[i];
     }
     s_old_view_n = k;
+}
+/* The images a rescale retired, once the submits that read them are done. */
+static void eng_old_images_collect(void)
+{
+    u32 k = 0;
+    for (u32 i = 0; i < s_old_img_n; i++) {
+        if (fence_done(s_old_img[i].fence)) {
+            vkDestroyImage(s_dev, s_old_img[i].img, NULL);
+            mem_free(&s_old_img[i].mem);
+        } else s_old_img[k++] = s_old_img[i];
+    }
+    s_old_img_n = k;
+}
+/* The device is about to go: whatever the trash holds is no submit's any more
+ * (eng_shutdown waits first), and the handles must not outlive the device. */
+static void eng_trash_flush(void)
+{
+    for (u32 i = 0; i < s_old_img_n; i++) {
+        if (s_old_img[i].img) vkDestroyImage(s_dev, s_old_img[i].img, NULL);
+        mem_free(&s_old_img[i].mem);
+    }
+    s_old_img_n = 0;
+    for (u32 i = 0; i < s_old_view_n; i++) vkDestroyImageView(s_dev, s_old_view[i].view, NULL);
+    s_old_view_n = 0;
 }
 
 /* ---- encoding ------------------------------------------------------------------------- */
@@ -699,6 +1036,15 @@ static void eng_ms_drop(EngObj* o)
 {
     if (o->ms_att) vkDestroyImageView(s_dev, o->ms_att, NULL);
     if (o->ms_img) { vkDestroyImage(s_dev, o->ms_img, NULL); mem_free(&o->ms_mem); }
+    o->ms_att = VK_NULL_HANDLE; o->ms_img = VK_NULL_HANDLE; o->ms_stale = 0;
+    memset(&o->ms_mem, 0, sizeof o->ms_mem);
+}
+/* The same at a rescale, where a submit in flight may still read the twin:
+ * its view and image go to the trash instead. */
+static void eng_ms_drop_later(EngObj* o)
+{
+    eng_image_retire(o->ms_img, o->ms_mem);
+    eng_view_retire(o->ms_att, s_fence_value + 1);
     o->ms_att = VK_NULL_HANDLE; o->ms_img = VK_NULL_HANDLE; o->ms_stale = 0;
     memset(&o->ms_mem, 0, sizeof o->ms_mem);
 }
@@ -1034,6 +1380,10 @@ static int eng_pass_of(const EngRecord* r, EngPassOf* p)
     return 1;
 }
 
+/* rsx_vulkan_sgsr2.inc: the scene's depth target, which the draws of the
+ * title's view that write depth name (eng_encode_draw below). */
+static u32 s_sgsr2_scene_depth;
+
 static void eng_encode_draw(const EngRecord* r)
 {
     if (eng_rebind()) { st_reset(); s_pass.valid = 0; }
@@ -1056,6 +1406,11 @@ static void eng_encode_draw(const EngRecord* r)
     const u32 nrt = p.nrt;
     EngObj* const z = p.z;
     const EngPipeline* pp = &s_pipe[r->pipeline - 1];
+    /* The scene's depth: the target a draw of the title's view that writes
+     * depth uses. A temporal upscaler reprojects with it (rsx_vulkan_sgsr2.inc);
+     * a shadow map drawn into a corner of a frame-sized target is no part of
+     * the scene, and the view flag leaves those out. */
+    if (r->view && nrt && r->depth && pp->rs.depth_write) s_sgsr2_scene_depth = r->depth;
 
     const EngStage* vs_st = r->vs_cb_bytes ? eng_stage_at(r->vs_cb_off) : NULL;
     const EngStage* fs_st = r->ps_cb_bytes ? eng_stage_at(r->ps_cb_off) : NULL;
@@ -1129,7 +1484,8 @@ static void eng_encode_draw(const EngRecord* r)
         u32 rts[RSX_BE_MAX_COLOR_TARGETS];
         for (u32 t = 0; t < nrt; t++) rts[t] = r->rt[t];
         if (p.plane) rts[nrt] = s_plane_obj;   /* the next draw that has no plane begins again */
-        render_begin(rts, nrt + p.plane, p.depth, p.tw, p.th, p.ms);
+        render_begin(rts, nrt + p.plane, p.depth, p.tw, p.th, p.ms,
+                     eng_dc_store_skip(z, p.tw, p.th, p.ms, p.plane, s_enc_i));
     }
     if (!known && !p.plane) {
         memcpy(s_pass.rt, r->rt, sizeof s_pass.rt); s_pass.nrt = r->nrt; s_pass.depth = r->depth;
@@ -1170,17 +1526,101 @@ static void eng_encode_draw(const EngRecord* r)
 }
 
 /* The next present pass's t1 (an engine object; the null texture otherwise)
- * and its constants at b1 (n of 8 floats; zeros otherwise). */
-static u32 s_helper_t1; static int s_helper_cb;
+ * and its constants at b1 (n of 16 floats; zeros otherwise -- the HDR pass
+ * stages 8, FSR 1.0's two stages 16, a slot is 256 bytes). */
+static u32 s_helper_t1; static int s_helper_cb; static u32 s_helper_cb_off;
 static void eng_helper_t1(u32 handle) { s_helper_t1 = handle; }
-static void eng_helper_constants(const float* v, u32 n)
+/* `off`: where in the slot the block goes. Two passes of one present (FSR 1.0's
+ * EASU and RCAS) both write before the submit runs, so their blocks must not
+ * share an address: the second would be what the first read. */
+static void eng_helper_constants_at(const float* v, u32 n, u32 off)
 {
     u8* base = s_hdr_cb ? mem_ptr(&s_hdr_cb_mem) : NULL;
     if (!base) return;
-    float* dst = (float*)(base + s_slot * 256u);   /* this slot's: its last submit has run */
-    memset(dst, 0, 32);
-    memcpy(dst, v, (n < 8 ? n : 8) * sizeof(float));
-    s_helper_cb = 1;
+    float* dst = (float*)(base + s_slot * 256u + off);   /* this slot's: its last submit has run */
+    memset(dst, 0, 64);
+    memcpy(dst, v, (n < 16 ? n : 16) * sizeof(float));
+    s_helper_cb = 1; s_helper_cb_off = off;
+}
+static void eng_helper_constants(const float* v, u32 n) { eng_helper_constants_at(v, n, 0u); }
+/* A whole block -- 32 floats, as SGSR2's 128-byte cbuffer -- at `off`. The
+ * slot is 256 bytes: the FSR passes use 0 and 64, so this one is 128. */
+static void eng_helper_constants_at32(const float* v, u32 off)
+{
+    u8* base = s_hdr_cb ? mem_ptr(&s_hdr_cb_mem) : NULL;
+    if (!base) return;
+    float* dst = (float*)(base + s_slot * 256u + off);
+    memset(dst, 0, 128);
+    memcpy(dst, v, 32 * sizeof(float));
+    s_helper_cb = 1; s_helper_cb_off = off;
+}
+
+/* ---- what a rescale keeps of a frame it cannot remake in place -------------
+ *
+ * eng_rescale gives every render target a new, empty image. The guest renders
+ * ahead of the present (several frames can be recorded before one is shown),
+ * so a rescale lands on frames already drawn into the old images and not yet
+ * presented; the present of the new, empty one is a black frame -- one for
+ * every step, which the eye reads as a flicker.
+ *
+ * So the image of a target that was presented recently is kept, with the old
+ * layout and size, and the present shows it until the new image has been drawn
+ * into. The pixels are the very frame that was asked for, at the size it was
+ * drawn at (the ladder keeps the aspect, so where it goes on the window is the
+ * same), and nothing is copied: one image per display surface, freed the
+ * moment the target it belonged to is drawn again or a later rescale needs the
+ * slot. */
+typedef struct { u32 h; VkImage img; MemAlloc mem; VkImageLayout layout; u32 w, hpx; VkImage now; } EngCarry;
+static EngCarry s_carry[4];
+
+static void eng_carry_free(int i)
+{
+    /* Through the trash (eng_image_retire): a submit made before this point may
+     * still read it -- the very frame it was kept for. */
+    if (s_carry[i].img) eng_image_retire(s_carry[i].img, s_carry[i].mem);
+    memset(&s_carry[i], 0, sizeof s_carry[i]);
+}
+
+/* The surfaces presented lately (eng_present): a rescale keeps their images. */
+static u32 s_present_ring[4]; static unsigned s_present_ring_n;
+static void eng_present_note(u32 h) { s_present_ring[s_present_ring_n++ & 3u] = h; }
+static int eng_present_recent(u32 h)
+{
+    for (int i = 0; i < 4; i++) if (s_present_ring[i] == h) return 1;
+    return 0;
+}
+
+/* `img`/`mem` are the target's old ones (the caller does not retire them). */
+static void eng_carry_put(u32 h, VkImage img, MemAlloc mem, VkImageLayout layout, u32 w, u32 hpx, VkImage now)
+{
+    int slot = -1, empty = -1;
+    for (int i = 0; i < 4; i++) {
+        if (s_carry[i].img && s_carry[i].h == h) { eng_carry_free(i); slot = i; break; }
+        if (!s_carry[i].img && empty < 0) empty = i;
+    }
+    if (slot < 0) slot = empty >= 0 ? empty : 0;
+    if (s_carry[slot].img) eng_carry_free(slot);
+    s_carry[slot].h = h; s_carry[slot].img = img; s_carry[slot].mem = mem;
+    s_carry[slot].layout = layout; s_carry[slot].w = w; s_carry[slot].hpx = hpx; s_carry[slot].now = now;
+}
+
+/* The carried frame of the target `h`, when `now` is still the image the
+ * rescale gave it (another rescale since replaces both). */
+/* eng_present's decision for the present that follows (see eng_present). */
+static EngCarry* s_present_carry;
+
+
+static EngCarry* eng_carry_find(u32 h, VkImage now)
+{
+    for (int i = 0; i < 4; i++)
+        if (s_carry[i].img && s_carry[i].h == h && s_carry[i].now == now) return &s_carry[i];
+    return NULL;
+}
+
+/* The target drew again: what was kept of it is of no use. */
+static void eng_carry_drop(u32 h)
+{
+    for (int i = 0; i < 4; i++) if (s_carry[i].img && s_carry[i].h == h) eng_carry_free(i);
 }
 
 /* A present pass: the whole of `src` through `pso` into `dst` (engine
@@ -1189,8 +1629,8 @@ static void eng_present_pass(VkPipeline pso, u32 src_h, u32 dst_h)
 {
     EngObj* src = eng_owner(src_h); EngObj* dst = eng_obj(dst_h);
     EngObj* t1 = eng_obj(s_helper_t1);
-    const int cb = s_helper_cb;
-    s_helper_t1 = 0; s_helper_cb = 0;
+    const int cb = s_helper_cb; const u32 cboff = s_helper_cb_off;
+    s_helper_t1 = 0; s_helper_cb = 0; s_helper_cb_off = 0;
     if (!src || !dst || !pso) return;
     eng_flush_pending_clear(src);
     if (t1) eng_flush_pending_clear(t1);
@@ -1199,7 +1639,7 @@ static void eng_present_pass(VkPipeline pso, u32 src_h, u32 dst_h)
     if (t1) obj_layout(t1, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     obj_layout(dst, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
     const u32 rt[1] = { dst_h };
-    render_begin(rt, 1, 0, dst->w, dst->h, 0);
+    render_begin(rt, 1, 0, dst->w, dst->h, 0, 0);
     st_pipeline(pso);
     VkViewport vp = { 0.0f, (float)dst->h, (float)dst->w, -(float)dst->h, 0.0f, 1.0f };
     VkRect2D sc = { { 0, 0 }, { dst->w, dst->h } };
@@ -1208,8 +1648,173 @@ static void eng_present_pass(VkPipeline pso, u32 src_h, u32 dst_h)
     EngObj* const sv = eng_obj(src_h);
     if (sv && sv->kind == OBJ_VIEW) eng_view_follow(sv, src);
     const EngObj* t0 = sv && sv->kind == OBJ_VIEW ? sv : src;
-    if (eng_helper_set(t0, t1, ENG_SMP_LINEAR, cb ? ENG_CB_HDR : 0u, cb ? s_slot * 256u : 0u)) vkCmdDraw(s_cmd, 3, 1, 0, 0);
+    if (eng_helper_set(t0, t1, ENG_SMP_LINEAR, cb ? ENG_CB_HDR : 0u, cb ? s_slot * 256u + cboff : 0u)) vkCmdDraw(s_cmd, 3, 1, 0, 0);
     render_end();
+}
+
+/* The last pass of an upscaled present: the upscaler's output, enlarged (or
+ * shown 1:1 with a crop) into the swap chain image, sharpened by RCAS in the
+ * same pass. The upscaler leaves its own sharpen step out when this one will
+ * run (eng_fsr1_upscale / eng_sgsr2_upscale take `defer_sharpen`), so the
+ * frame is written one full-window pass fewer than with the steps apart.
+ *
+ * The mapping is the blit's below: source texel = (dst pixel - lrect) * scale
+ * + src_off, with src_off and scale worked out here exactly as the blit's
+ * offsets are, so the picture lands where it did. The source is the upscaler's
+ * output at the window's place, so the scale is 1 but for the rounding of a
+ * fractional place; the sampler still lands on the blit's texels.
+ *
+ * RCAS is AMD's (MIT, third_party/fsr1): the same robust contrast-adaptive
+ * sharpening as FSR 1.0's, here over texels read with Load at the same
+ * positions the separate pass would have used. c1.z is exp2(-stops), what
+ * FsrRcasCon puts in its first constant; c1.w is the unsharp mask above
+ * RCAS's con=1 at the top of the setting (0 below about half). */
+static const char kHelperSwapRcasPS[] =
+    "Texture2D<float4> src : register(t0);\n"
+    "SamplerState smp : register(s0);\n"
+    "cbuffer SwapConst : register(b1) { float4 c0; float4 c1; };\n"
+    "float3 rcas_tex(int2 p, int2 last) {\n"
+    "    return saturate(src.Load(int3(clamp(p, int2(0, 0), last), 0)).rgb);\n"
+    "}\n"
+    "float4 main(float4 pos : SV_Position) : SV_Target {\n"
+    "    float2 spf = c0.xy + (pos.xy - c1.xy) * c0.zw;\n"
+    "    uint w, h; src.GetDimensions(w, h);\n"
+    "    const int2 last = int2((int)w - 1, (int)h - 1);\n"
+    "    const int2 sp = clamp((int2)floor(spf), int2(0, 0), last);\n"
+    "    const float2 u = spf / float2((float)w, (float)h);\n"
+    "    const float3 e = saturate(src.SampleLevel(smp, u, 0).rgb);\n"
+    "    const float3 b = rcas_tex(sp + int2( 0, -1), last);\n"
+    "    const float3 d = rcas_tex(sp + int2(-1,  0), last);\n"
+    "    const float3 f = rcas_tex(sp + int2( 1,  0), last);\n"
+    "    const float3 h4 = rcas_tex(sp + int2( 0,  1), last);\n"
+    "    const float3 mn4 = min(min(b, d), min(f, h4));\n"
+    "    const float3 mx4 = max(max(b, d), max(f, h4));\n"
+    "    const float3 hitMin = min(mn4, e) / max(4.0 * mx4, float3(1e-5, 1e-5, 1e-5));\n"
+    "    const float3 hitMax = (1.0 - max(mx4, e)) / min(4.0 * mn4 - 4.0, float3(-1e-5, -1e-5, -1e-5));\n"
+    "    const float3 lobe3 = max(-hitMin, hitMax);\n"
+    "    const float lobe = max(-0.1875, min(max(lobe3.r, max(lobe3.g, lobe3.b)), 0.0)) * c1.z;\n"
+    "    const float3 c = saturate((lobe * (b + d + f + h4) + e) / (4.0 * lobe + 1.0));\n"
+    "    /* The top of the setting sharpens past RCAS's own con=1 with a small\n"
+    "     * unsharp mask over the same neighbours (c1.w; 0 below about half). */\n"
+    "    const float3 blur = (b + d + f + h4) * 0.25;\n"
+    "    return float4(saturate(c + c1.w * (c - blur)), 1.0);\n"
+    "}\n";
+
+/* RSX_PRESENT_MERGE=0: the sharpening stays its own pass (the upscaler's),
+ * as before this merge -- for a device that shows an artifact, or an A/B. */
+static int eng_present_merge_on(void)
+{
+    static int on = -1;
+    if (on < 0) { const char* e = getenv("RSX_PRESENT_MERGE"); on = !(e && e[0] == '0'); }
+    return on;
+}
+
+/* The pass's pipeline, for the swap chain's format. state: 0 not made, 1
+ * made, -1 could not be made -- not retried for that format, and the caller
+ * keeps the separate RCAS pass (or the upscaler's own sharpening). */
+static VkShaderModule s_swap_rcas_ps;
+static VkPipeline s_swap_rcas_pso;
+static VkFormat s_swap_rcas_fmt;
+static int s_swap_rcas_state, s_swap_rcas_fail_logged;
+static int eng_swap_rcas_pipelines(VkFormat fmt)
+{
+    if (s_swap_rcas_state && s_swap_rcas_fmt == fmt) return s_swap_rcas_state > 0;
+    if (s_swap_rcas_pso) {
+        vkDeviceWaitIdle(s_dev);
+        vkDestroyPipeline(s_dev, s_swap_rcas_pso, NULL);
+        s_swap_rcas_pso = VK_NULL_HANDLE;
+    }
+    s_swap_rcas_state = -1; s_swap_rcas_fmt = fmt;
+    if (!s_swap_rcas_ps)
+        s_swap_rcas_ps = eng_module(kHelperSwapRcasPS, RSX_SPV_STAGE_FRAGMENT, "present swap rcas");
+    if (s_swap_rcas_ps) s_swap_rcas_pso = eng_helper_pso(s_swap_rcas_ps, fmt);
+    if (s_swap_rcas_pso) {
+        s_swap_rcas_state = 1;
+        fprintf(stderr, "[RSX vulkan] present: sharpening in the swap pass (RCAS, one pass fewer)\n");
+    } else if (!s_swap_rcas_fail_logged) {
+        s_swap_rcas_fail_logged = 1;
+        fprintf(stderr, "[RSX vulkan] present swap RCAS: the pass did not build; "
+                        "the upscaler keeps its own sharpening (the glslang log is above)\n");
+    }
+    return s_swap_rcas_state > 0;
+}
+
+/* `src_h` (the upscaler's output, at `lvp`'s size) into the swap chain image
+ * `img_index`, inside `lrect` (the part of the place shown), the rest cleared
+ * when `part`. `swap_layout` is the image's layout, as the blit path keeps it.
+ * RCAS's scale is `scale` (exp2(-stops)); the caller has `s_swap_rcas_pso`
+ * built for this format and the source is not carried. */
+static int eng_swap_rcas_pass(u32 src_h, u32 img_index, const float lvp[4], const int lrect[4],
+                              int part, float scale, float ums, VkImageLayout* swap_layout)
+{
+    EngObj* src = eng_owner(src_h);
+    const VkPipeline pso = s_swap_rcas_pso;
+    if (!src || !pso || img_index >= 8 || !s_swap_view[img_index] || !s_hdr_cb) return 0;
+    /* The same rounding as the blit's source offsets (below). */
+    const float kx = (float)src->w / lvp[2], ky = (float)src->h / lvp[3];
+    const float sx0 = (float)lroundf((lrect[0] - lvp[0]) * kx);
+    const float sy0 = (float)lroundf((lrect[1] - lvp[1]) * ky);
+    const float sx1 = (float)lroundf((lrect[0] + lrect[2] - lvp[0]) * kx);
+    const float sy1 = (float)lroundf((lrect[1] + lrect[3] - lvp[1]) * ky);
+    /* c0: source offset and the blit's scale; c1: the place shown, RCAS's
+     * con and the extra sharpening past con=1 (ums, 0 unless the setting's
+     * top half asks for it). */
+    const float k[8] = { sx0, sy0,
+                         lrect[2] > 0 ? (sx1 - sx0) / (float)lrect[2] : 1.0f,
+                         lrect[3] > 0 ? (sy1 - sy0) / (float)lrect[3] : 1.0f,
+                         (float)lrect[0], (float)lrect[1], scale, ums };
+    {   /* A slot of 256 bytes: FSR 1.0's EASU has 0 and its RCAS 64, SGSR2's
+         * block 128, and the RCAS this replaces (deferred) is the one at 64. */
+        u8* base = mem_ptr(&s_hdr_cb_mem);
+        if (!base) return 0;
+        memcpy(base + s_slot * 256u + 64u, k, sizeof k);
+    }
+    /* The destination rect, clipped to the chain. */
+    int x0 = lrect[0], y0 = lrect[1];
+    int x1 = x0 + lrect[2], y1 = y0 + lrect[3];
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 > (int)s_swap_ext.width) x1 = (int)s_swap_ext.width;
+    if (y1 > (int)s_swap_ext.height) y1 = (int)s_swap_ext.height;
+    if (x1 <= x0 || y1 <= y0) return 0;
+    render_end();
+    obj_layout(src, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    img_layout(s_swap_img[img_index], swap_layout, VK_IMAGE_ASPECT_COLOR_BIT,
+               VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+    bar_flush();
+    VkRenderingAttachmentInfo ca = { VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO };
+    ca.imageView = s_swap_view[img_index];
+    ca.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    ca.loadOp = part ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+    ca.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    ca.clearValue.color.float32[3] = 1.0f;
+    VkRenderingInfo ri = { VK_STRUCTURE_TYPE_RENDERING_INFO };
+    ri.renderArea.extent = s_swap_ext;
+    ri.layerCount = 1;
+    ri.colorAttachmentCount = 1;
+    ri.pColorAttachments = &ca;
+    vkCmdBeginRendering(s_cmd, &ri);
+    s_in_render = 1;
+    s_pass.valid = 0;
+    st_pipeline(pso);
+    /* The whole chain, the destination rect the part written: the shader
+     * turns a pixel of it into the source texel the blit would read. */
+    VkViewport vp = { 0.0f, 0.0f, (float)s_swap_ext.width, (float)s_swap_ext.height, 0.0f, 1.0f };
+    VkRect2D sc = { { x0, y0 }, { (u32)(x1 - x0), (u32)(y1 - y0) } };
+    st_viewport(&vp, &sc, 0);
+    st_topology(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
+    if (eng_helper_set(src, NULL, ENG_SMP_LINEAR, ENG_CB_HDR, s_slot * 256u + 64u))
+        vkCmdDraw(s_cmd, 3, 1, 0, 0);
+    render_end();
+    {   /* Once a process: the pass this replaces, and what it was given. */
+        static int said = 0;
+        if (!said) {
+            said = 1;
+            fprintf(stderr, "[RSX vulkan] present: RCAS in the swap pass: %ux%u -> %dx%d at %d,%d (sharp %.2f)\n",
+                    src->w, src->h, x1 - x0, y1 - y0, x0, y0, (double)scale);
+        }
+    }
+    return 1;
 }
 
 /* A target for a present pass (RGBA8, or the HDR pass's the swap chain's
@@ -1243,7 +1848,7 @@ static void eng_encode_depth_resolve(const EngRecord* r)
     obj_layout(src, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     obj_layout(dst, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
     const u32 rt[1] = { r->resolve_dst };
-    render_begin(rt, 1, 0, dst->w, dst->h, 0);
+    render_begin(rt, 1, 0, dst->w, dst->h, 0, 0);
     st_pipeline(pso);
     VkViewport vp = { 0.0f, (float)dst->h, (float)dst->w, -(float)dst->h, 0.0f, 1.0f };
     VkRect2D sc = { { 0, 0 }, { dst->w, dst->h } };
@@ -1295,12 +1900,15 @@ static void eng_encode_begin(void)
     s_in_render = 0; s_pass.valid = 0;
     s_clear_done = 0;
     st_reset();
+    s_enc_i = 0;
 }
 static void eng_encode_range(u32 from, u32 to, u32 clear_new)
 {
     eng_encode_new(clear_new);
+    s_enc_end = to;
     for (u32 i = from; i < to; i++) {
         const EngRecord* r = &s_rec[i];
+        s_enc_i = i;
         eng_snap_channels_note_write(r);
         if (s_sy_n) eng_sy_note(r, i);
         s_part_recs++;
@@ -1382,7 +1990,7 @@ static void eng_encode_range(u32 from, u32 to, u32 clear_new)
                      * clear into the target as well. */
                     const int zms = z->ms_img && !z->ms_stale;
                     if (zms) img_layout(z->ms_img, &z->ms_layout, eng_ms_aspect(z), VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
-                    render_begin(NULL, 0, r->depth, z->w, z->h, zms);
+                    render_begin(NULL, 0, r->depth, z->w, z->h, zms, 0);
                 }
                 if (z->ms_img && !s_cur_ms) z->ms_stale = 1;
                 if (x + w > s_cur_tw) w = s_cur_tw > x ? s_cur_tw - x : 0;
@@ -1512,6 +2120,7 @@ static void eng_encode_end(void)
  * is free only once its delivery is over. */
 static void eng_poll_submits(void)
 {
+    const int dynres = rsx_dynres_active();   /* RSX_DYNRES: the GPU's time is its second input */
     AcquireSRWLockExclusive(&s_sub_lock);
     for (;;) {
         EngSubmit* s = NULL;
@@ -1531,6 +2140,7 @@ static void eng_poll_submits(void)
                 const double ms = (double)(ts[1] - ts[0]) * (double)s_props.limits.timestampPeriod * 1e-6;
                 s_stats_gpu += ms;
                 if (s->waited) s_stats_gpu_fence += ms;
+                if (dynres) rsx_dynres_gpu(ms);   /* RSX_DYNRES: what the GPU took, for the scale */
             }
         }
         free(s->q_vis); free(s->reports);
@@ -1578,6 +2188,7 @@ static void eng_cmd_begin(void)
     fence_wait(s_slot_fence[s_slot]);
     eng_poll_submits();   /* the slot's query results are read before its queries are reset */
     eng_views_collect();
+    eng_old_images_collect();
     vkResetCommandPool(s_dev, s_pool[s_slot], 0);
     s_cmd = s_cmdbuf[s_slot][0];
     s_part = s_part_recs = 0;
@@ -1676,12 +2287,17 @@ static int eng_encoder_usable(void)
     if (s_enc_run < 0) {
         const char* e = getenv("RSX_VK_ENCODER");
         s_enc_run = 0;
-        if (!(e && e[0] == '0') && !eng_stage_cpu_copy_enabled()) {
-            /* its stack: a pipeline may have to be built on it, by glslang */
-            s_enc_thread = CreateThread(NULL, 32u << 20, eng_encoder_main, (LPVOID)(intptr_t)GetThreadPriority(GetCurrentThread()), 0, NULL);
-            s_enc_run = s_enc_thread != NULL;
+        if (eng_dc_mode() >= 2) {
+            /* the store decision looks at the records after the pass */
+            fprintf(stderr, "[rsx engine/vulkan] encoder thread: off (RSX_DEPTH_DONT_CARE)\n");
+        } else {
+            if (!(e && e[0] == '0') && !eng_stage_cpu_copy_enabled()) {
+                /* its stack: a pipeline may have to be built on it, by glslang */
+                s_enc_thread = CreateThread(NULL, 32u << 20, eng_encoder_main, (LPVOID)(intptr_t)GetThreadPriority(GetCurrentThread()), 0, NULL);
+                s_enc_run = s_enc_thread != NULL;
+            }
+            fprintf(stderr, "[rsx engine/vulkan] encoder thread: %s\n", s_enc_run ? "on" : "off");
         }
-        fprintf(stderr, "[rsx engine/vulkan] encoder thread: %s\n", s_enc_run ? "on" : "off");
     }
     return s_enc_run && s_ms_n <= 1 && !s_hdr_on && s_ready;
 }
@@ -1733,6 +2349,9 @@ static int eng_swapchain_create_ex(int recreate_surface);
 static int eng_swapchain_create(void);
 static void eng_dump_frame(u32 surface);
 
+#include "rsx_vulkan_fsr.inc"
+#include "rsx_vulkan_sgsr2.inc"
+
 static void eng_submit(u32 present_surface, int wait)
 {
     if (!s_walker_tid) s_walker_tid = GetCurrentThreadId();
@@ -1740,7 +2359,7 @@ static void eng_submit(u32 present_surface, int wait)
     eng_late_copies(s_late_made);
     if (!s_ready) {
         s_vel_pend_n = 0;
-        s_rec_count = 0; s_fed_base = s_fed; s_cmd_open = 0;
+        s_rec_count = 0; s_fed_base = s_fed; s_cmd_open = 0; s_enc_dropped0 = s_dropped;
         s_copy_n = s_copied = s_copy_fed = 0; s_pre_open = 0;
         eng_stage_submitted(0); s_vis_npending = 0;
         return;
@@ -1753,8 +2372,13 @@ static void eng_submit(u32 present_surface, int wait)
     const double enc0 = s_stats_every ? eng_now_ms() : 0.0;
     s_chain_enc = s_chain_n;
     eng_pre_copies(s_copy_n);
+    s_sgsr2_scene_depth = 0;   /* the frame's draws name it again (eng_encode_draw) */
     eng_encode_range(s_fed - s_fed_base, s_rec_count, s_clear_new_n);
     eng_encode_end();
+    if (present_surface) {
+        if (eng_dc_mode() == 1) eng_dc_analyse(s_rec_count);
+        eng_dc_stats_frame();
+    }
     s_clear_new_n = 0;
     for (u32 i = 0; i < s_clear_late_n; i++) eng_clear_new(s_clear_late[i]);
     s_clear_late_n = 0;
@@ -1771,8 +2395,22 @@ static void eng_submit(u32 present_surface, int wait)
     VkResult ar = VK_SUCCESS;
     if (present_surface && !s_headless) {
         EngObj* src = eng_owner(present_surface);
+        EngObj carried_obj; EngCarry* carry = NULL; int carried = 0;
         if (src) {
             eng_flush_pending_clear(src);
+            /* A rescale remade this frame's target after it was drawn: its
+             * pixels are in the image eng_carry kept, and the new one has
+             * never been drawn into. Show the old one (the right frame) until
+             * it is. */
+
+            carry = s_present_carry; s_present_carry = NULL;   /* eng_present's decision */
+            if (carry) {
+                carried_obj = *src;
+                carried_obj.img = carry->img; carried_obj.layout = carry->layout;
+                carried_obj.w = carry->w; carried_obj.h = carry->hpx;
+                carried_obj.view = carried_obj.view2 = carried_obj.att = VK_NULL_HANDLE;
+                src = &carried_obj; carried = 1;
+            }
             int fg_resume = 0;
 #if !defined(_WIN32) && !defined(PS3RECOMP_VULKAN_ENGINE_CONSOLE)
             fg_resume = __atomic_exchange_n(&s_fg_resume, 0, __ATOMIC_ACQ_REL);
@@ -1819,7 +2457,7 @@ static void eng_submit(u32 present_surface, int wait)
                  * down, the area-filtered pass at the window's size
                  * (rsx_present_passes.h), so the blit is 1:1. */
                 u32 shown = present_surface;
-                if (rsx_aa_mode() == 1 && s_fxaa_pso) {
+                if (!carried && rsx_aa_mode() == 1 && s_fxaa_pso) {
                     const u32 aa = eng_present_target(&s_aa_obj, src->w, src->h);
                     if (aa) { eng_present_pass(s_fxaa_pso, shown, aa); shown = aa; }
                 }
@@ -1831,6 +2469,93 @@ static void eng_submit(u32 present_surface, int wait)
                 u32 vw = (u32)(lvp[2] + 0.5f), vh = (u32)(lvp[3] + 0.5f);
                 if (vw < 1) vw = 1;
                 if (vh < 1) vh = 1;
+                /* RSX_UPSCALE=fsr: the frame smaller than its place in the
+                 * window is enlarged to it by FSR 1.0 -- EASU, then RCAS --
+                 * so the blit below is one tap, and the area-filtered pass is
+                 * skipped (it would only blur what FSR just made). An equal or
+                 * larger frame keeps the old path: FSR 1.0 is an upscaler. HDR
+                 * has its own pass; on any failure the old path stays. */
+                int fsr1 = 0, sharp_in_swap = 0;
+                /* The sharpening of an upscaled frame runs in the swap pass
+                 * below when it can (eng_swap_rcas_pass): one full-window
+                 * pass fewer than the upscaler's own RCAS plus the blit. The
+                 * upscalers are told to leave their sharpening out then. */
+                const float sharp_stops = rsx_fsr_sharpness_stops();
+                /* Above half, the swap pass adds a small unsharp mask over the
+                 * RCAS neighbours: RCAS's own con is 1 at the setting's top,
+                 * and the extra pass of contrast is what makes it bite. */
+                const float sharp_amount = rsx_upscale_sharpness_amount();
+                const float sharp_ums =
+                    !rsx_fsr_sharpness_overridden() && sharp_amount > 0.5f
+                        ? 0.40f * powf((sharp_amount - 0.5f) * 2.0f, 1.5f)
+                        : 0.0f;
+                {   /* What the present path will use, once a change: the drawer
+                     * and the settings page apply the amount live. */
+                    static float said = -2.0f;
+                    if (sharp_stops != said) {
+                        said = sharp_stops;
+                        fprintf(stderr, "[RSX vulkan] present: sharpness %.2f (%s)\n", (double)sharp_stops,
+                                sharp_stops < 0.0f ? "off" : "RCAS");
+                    }
+                }
+                {   /* The upscaler the present path takes: the drawer's and the
+                     * settings page's choice, applied live (RSX_UPSCALE_* in
+                     * rsx_draw_engine.h: 0 off, 1 FSR 1.0, 3 SGSR2). */
+                    static int said_up = -1;
+                    const int up_now = eng_upscaler_on();
+                    if (up_now != said_up) {
+                        said_up = up_now;
+                        fprintf(stderr, "[RSX vulkan] present: upscaler %d\n", up_now);
+                    }
+                }
+                int merge_sharp = 0;
+                {
+                    const int up = eng_upscaler_on();
+                    if (!carried && !s_hdr_on && sharp_stops >= 0.0f && eng_present_merge_on() &&
+                        (up == RSX_UPSCALE_FSR1 || up == RSX_UPSCALE_SGSR2) &&
+                        img_index < 8 && s_swap_view[img_index] &&
+                        vw <= 16384 && vh <= 16384 &&
+                        (src->w < vw || src->h < vh) &&
+                        eng_swap_rcas_pipelines(s_swap_fmt))
+                        merge_sharp = 1;
+                }
+                if (!carried && !s_hdr_on && eng_upscaler_on() == RSX_UPSCALE_FSR1 &&
+                    vw <= 16384 && vh <= 16384 &&
+                    (src->w < vw || src->h < vh)) {
+                    u32 fsr = 0;
+                    if (eng_fsr1_upscale(shown, vw, vh, &fsr, merge_sharp)) {
+                        shown = fsr; fsr1 = 1; sharp_in_swap = merge_sharp;
+                    }
+                }
+                /* RSX_UPSCALE=sgsr2: the temporal upscaler -- the frame's depth
+                 * and the view of this frame against the last -- into an image
+                 * of the window's size (rsx_vulkan_sgsr2.inc). A frame larger
+                 * than its place in the window keeps the old path, and so does
+                 * one whose view, depth or history is not there. */
+                int sgsr2 = 0;
+                if (!carried && !fsr1 && !s_hdr_on && eng_upscaler_on() == RSX_UPSCALE_SGSR2 &&
+                    vw <= 16384 && vh <= 16384 && src->w <= vw && src->h <= vh &&
+                    (src->w < vw || src->h < vh)) {
+                    u32 up = 0;
+                    if (eng_sgsr2_upscale(shown, vw, vh, &up, merge_sharp)) {
+                        shown = up; sgsr2 = 1; sharp_in_swap = merge_sharp;
+                    }
+                }
+                { /* The sub-pixel offset the next frame's draws of the view
+                   * take: this frame's when SGSR2 will enlarge it, none
+                   * otherwise (a jittered picture with no upscaler that
+                   * consumes it shimmers). */
+                  /* A camera that has not moved takes no offset either: the
+                   * history is already resolved, and the offset is what makes
+                   * the interface -- which the title draws at the frame's own
+                   * pixels, without one -- crawl a little as the taps under
+                   * its edges move. Stillness comes back as motion does. */
+                  const int want = !s_hdr_on && eng_upscaler_on() == RSX_UPSCALE_SGSR2 &&
+                                   s_sgsr2_still < 6 &&
+                                   src->w < vw && src->h < vh && vw && vh;
+                  eng_sgsr2_jitter(src->w, src->h, vw, vh, want);
+                  (void)sgsr2;
+                }
                 if (s_hdr_on && s_present_hdr_pso && vw <= 16384 && vh <= 16384) {
                     /* RSX_HDR: the HDR pass -- decoded, area-averaged, the
                      * highlights -- at that size in the swap chain's format,
@@ -1849,35 +2574,44 @@ static void eng_submit(u32 present_surface, int wait)
                         eng_present_pass(s_present_hdr_pso, shown, ho);
                         shown = ho;
                     }
-                } else if (s_area_pso && vw <= 16384 && vh <= 16384 &&
+                } else if (!carried && !fsr1 && s_area_pso && vw <= 16384 && vh <= 16384 &&
                     (src->w > vw + vw / 4 || src->h > vh + vh / 4)) {
                     const u32 ar2 = eng_present_target(&s_area_obj, vw, vh);
                     if (ar2) { eng_present_pass(s_area_pso, shown, ar2); shown = ar2; }
                 }
-                if (shown != present_surface) src = eng_obj(shown);
-                obj_layout(src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
                 VkImageLayout sl = VK_IMAGE_LAYOUT_UNDEFINED;
-                img_layout(s_swap_img[img_index], &sl, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-                bar_flush();
-                if (part) {
-                    const VkClearColorValue black = { { 0.0f, 0.0f, 0.0f, 1.0f } };
-                    const VkImageSubresourceRange all = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
-                    vkCmdClearColorImage(s_cmd, s_swap_img[img_index], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &all);
+                if (sharp_in_swap && (fsr1 || sgsr2) &&
+                    eng_swap_rcas_pass(shown, img_index, lvp, lrect, part,
+                                       exp2f(-sharp_stops), sharp_ums, &sl)) {
+                    /* The upscaler's output, sharpened as it goes into the
+                     * swap chain image: the RCAS pass it left out, and the
+                     * unsharp mask at the setting's top. */
+                } else {
+                    if (!carried && shown != present_surface) src = eng_obj(shown);
+                    obj_layout(src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+                    if (carried && carry) carry->layout = src->layout;   /* where a later present finds it */
+                    img_layout(s_swap_img[img_index], &sl, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+                    bar_flush();
+                    if (part) {
+                        const VkClearColorValue black = { { 0.0f, 0.0f, 0.0f, 1.0f } };
+                        const VkImageSubresourceRange all = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+                        vkCmdClearColorImage(s_cmd, s_swap_img[img_index], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &all);
+                    }
+                    /* lrect, in the source's pixels */
+                    const float kx = (float)src->w / lvp[2], ky = (float)src->h / lvp[3];
+                    VkImageBlit bl = {0};
+                    bl.srcSubresource.aspectMask = bl.dstSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+                    bl.srcSubresource.layerCount = bl.dstSubresource.layerCount = 1;
+                    bl.srcOffsets[0].x = (int32_t)((lrect[0] - lvp[0]) * kx + 0.5f);
+                    bl.srcOffsets[0].y = (int32_t)((lrect[1] - lvp[1]) * ky + 0.5f);
+                    bl.srcOffsets[1].x = (int32_t)((lrect[0] + lrect[2] - lvp[0]) * kx + 0.5f);
+                    bl.srcOffsets[1].y = (int32_t)((lrect[1] + lrect[3] - lvp[1]) * ky + 0.5f);
+                    bl.srcOffsets[1].z = 1;
+                    bl.dstOffsets[0].x = lrect[0]; bl.dstOffsets[0].y = lrect[1];
+                    bl.dstOffsets[1].x = lrect[0] + lrect[2]; bl.dstOffsets[1].y = lrect[1] + lrect[3]; bl.dstOffsets[1].z = 1;
+                    vkCmdBlitImage(s_cmd, src->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, s_swap_img[img_index],
+                                   VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bl, VK_FILTER_LINEAR);
                 }
-                /* lrect, in the source's pixels */
-                const float kx = (float)src->w / lvp[2], ky = (float)src->h / lvp[3];
-                VkImageBlit bl = {0};
-                bl.srcSubresource.aspectMask = bl.dstSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-                bl.srcSubresource.layerCount = bl.dstSubresource.layerCount = 1;
-                bl.srcOffsets[0].x = (int32_t)((lrect[0] - lvp[0]) * kx + 0.5f);
-                bl.srcOffsets[0].y = (int32_t)((lrect[1] - lvp[1]) * ky + 0.5f);
-                bl.srcOffsets[1].x = (int32_t)((lrect[0] + lrect[2] - lvp[0]) * kx + 0.5f);
-                bl.srcOffsets[1].y = (int32_t)((lrect[1] + lrect[3] - lvp[1]) * ky + 0.5f);
-                bl.srcOffsets[1].z = 1;
-                bl.dstOffsets[0].x = lrect[0]; bl.dstOffsets[0].y = lrect[1];
-                bl.dstOffsets[1].x = lrect[0] + lrect[2]; bl.dstOffsets[1].y = lrect[1] + lrect[3]; bl.dstOffsets[1].z = 1;
-                vkCmdBlitImage(s_cmd, src->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, s_swap_img[img_index],
-                               VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bl, VK_FILTER_LINEAR);
                 /* The port's overlay (rsx_overlay_set), over the frame in the
                  * window's image: the image a colour attachment for it, its
                  * last work before the present. Nothing when none is set. */
@@ -1948,7 +2682,7 @@ static void eng_submit(u32 present_surface, int wait)
     s_slot_fence[s_slot] = f;
     eng_sub_live(sub, f);
     eng_stage_submitted(f);
-    s_rec_count = 0; s_fed_base = s_fed; s_cmd_open = 0;
+    s_rec_count = 0; s_fed_base = s_fed; s_cmd_open = 0; s_enc_dropped0 = s_dropped;
     s_copy_n = s_copied = s_copy_fed = 0;
     s_submit_seq++;
 
@@ -2235,6 +2969,8 @@ static void eng_dump_frame(u32 surface)
     free(rgba); free(rgb);
 }
 
+static void eng_display_reload(void);
+
 static void eng_present(void* user, u32 surface)
 {
     (void)user;
@@ -2242,10 +2978,30 @@ static void eng_present(void* user, u32 surface)
     /* "two sizes": the frame may be the buffer's frame-size image */
     eng_two_presenting(surface);
     const u32 frame = eng_frame_handle(surface);
+    s_sgsr2_present++;
+    { const u32 oslot = eng_dc_slot(surface);
+      const EngObj* sf = eng_owner(frame);
+      eng_present_note(oslot);   /* a rescale keeps its image (eng_carry_put) */
+      /* The frame about to be shown was walked before the rescale that remade
+       * its target: it was encoded, or is about to be, into a new image at the
+       * old scale's rectangles -- the picture comes out black. What it should
+       * show is the image the rescale kept: decided here, where the target is
+       * still known to have nothing in it (the encoder draws into it below). */
+      s_present_carry = NULL;
+      if (sf && sf->fresh) s_present_carry = eng_carry_find(oslot, sf->img);
+      else if (sf) eng_carry_drop(oslot);   /* it drew again: nothing to keep */
+    }
     eng_submit(frame, 0);
     /* The frame grab shows what was presented: after FXAA when it is on. */
     eng_dump_frame(rsx_aa_mode() == 1 && s_aa_obj && !s_headless ? s_aa_obj : frame);
     eng_two_presented(surface);
+    /* A pending display reload -- the settings page, or a step of the
+     * dynamic resolution (rsx_dynres.c) -- is applied here: this is the one
+     * moment a frame is complete and shown. eng_rescale (its RSX_SCALE part)
+     * gives every render target a new, empty image, so a frame rendered into
+     * the old one and not yet presented comes out black -- one frame for every
+     * step, which the eye sees as a flicker. The pump defers to this too. */
+    if (g_rsx_display_reload) eng_display_reload();
 }
 
 static int eng_init(void* user, u32 width, u32 height) { (void)user; (void)width; (void)height; return s_dev ? 0 : -1; }
@@ -2310,6 +3066,132 @@ static VKAPI_ATTR VkBool32 VKAPI_CALL eng_debug_cb(VkDebugUtilsMessageSeverityFl
     return VK_FALSE;
 }
 
+#if defined(__ANDROID__)
+extern const char* dod3_linux_data_dir(void);          /* src/os/linux/setup_linux.cpp */
+extern const char* dod3_android_native_lib_dir(void);  /* src/os/android/gpu_drivers.cpp */
+/* third_party/libadrenotools/include/adrenotools/driver.h and priv.h, declared
+ * here so the runtime's compile flags do not need its include folder. */
+extern void* adrenotools_open_libvulkan(int dlopenFlags, int featureFlags, const char* tmpLibDir,
+                                        const char* hookLibDir, const char* customDriverDir,
+                                        const char* customDriverName, const char* fileRedirectDir,
+                                        void** userMappingHandle);
+#define ADRENOTOOLS_DRIVER_CUSTOM (1 << 0)
+
+/* The custom driver package's Vulkan library: driver.txt (written when the
+ * package is imported), else meta.json's libraryName, else the one *.so whose
+ * name says vulkan. */
+static int eng_driver_library(const char* dir, char* out, size_t cap)
+{
+    char path[4096];
+    int n = snprintf(path, sizeof path, "%sdriver.txt", dir);
+    if (n > 0 && (size_t)n < sizeof path) {
+        FILE* f = fopen(path, "rb");
+        if (f) {
+            size_t got = fread(out, 1, cap - 1, f);
+            fclose(f);
+            while (got && (out[got - 1] == '\n' || out[got - 1] == '\r' || out[got - 1] == ' ')) got--;
+            out[got] = 0;
+            if (got) return 1;
+        }
+    }
+    n = snprintf(path, sizeof path, "%smeta.json", dir);
+    if (n > 0 && (size_t)n < sizeof path) {
+        FILE* f = fopen(path, "rb");
+        if (f) {
+            char buf[8192];
+            size_t got = fread(buf, 1, sizeof buf - 1, f);
+            fclose(f);
+            buf[got] = 0;
+            const char* p = strstr(buf, "\"libraryName\"");
+            if (p && (p = strchr(p, ':')) && (p = strchr(p, '"'))) {
+                const char* e = strchr(p + 1, '"');
+                const size_t len = e ? (size_t)(e - p - 1) : 0;
+                if (len && len < cap) {
+                    memcpy(out, p + 1, len);
+                    out[len] = 0;
+                    return 1;
+                }
+            }
+        }
+    }
+    DIR* d = opendir(dir);
+    if (!d) return 0;
+    struct dirent* e;
+    int found = 0;
+    while ((e = readdir(d))) {
+        const size_t len = strlen(e->d_name);
+        if (len < 4 || len >= cap || strcasecmp(e->d_name + len - 3, ".so")) continue;
+        if (!strstr(e->d_name, "vulkan")) continue;
+        strcpy(out, e->d_name);
+        found = 1;
+        break;
+    }
+    closedir(d);
+    return found;
+}
+
+/* RSX_VULKAN_DRIVER: a package under the app's files/drivers/<name> loaded
+ * through libadrenotools (the hook libraries are beside libmain.so, put there
+ * by the Android package scripts). 1 loaded, 0 none asked for, -1 failed: the
+ * caller falls back to the system's loader, so a bad package does not stop the
+ * title. */
+static int eng_load_custom_vulkan(void)
+{
+    const char* id = getenv("RSX_VULKAN_DRIVER");
+    if (!id || !*id) return 0;
+    const char* data = dod3_linux_data_dir();
+    const char* libs = dod3_android_native_lib_dir();
+    if (!data || !*data || !libs || !*libs) {
+        fprintf(stderr, "[RSX vulkan] custom driver '%s': no data or native library folder\n", id);
+        return -1;
+    }
+    char dir[4096];
+    int n = snprintf(dir, sizeof dir, "%s/drivers/%s/", data, id);
+    if (n <= 0 || (size_t)n >= sizeof dir) return -1;
+    char lib[256];
+    if (!eng_driver_library(dir, lib, sizeof lib)) {
+        fprintf(stderr, "[RSX vulkan] custom driver '%s': no Vulkan library in %s\n", id, dir);
+        return -1;
+    }
+    void* h = adrenotools_open_libvulkan(RTLD_NOW, ADRENOTOOLS_DRIVER_CUSTOM, NULL, libs, dir, lib, NULL, NULL);
+    if (!h) {
+        fprintf(stderr, "[RSX vulkan] custom driver '%s' (%s) did not load; using the system's\n", id, lib);
+        return -1;
+    }
+    vkGetInstanceProcAddr = (PFN_vkGetInstanceProcAddr)dlsym(h, "vkGetInstanceProcAddr");
+    if (!vkGetInstanceProcAddr) {
+        fprintf(stderr, "[RSX vulkan] custom driver '%s': no vkGetInstanceProcAddr\n", id);
+        return -1;
+    }
+    s_vk_dll = h;
+    s_vk_custom = 1;
+    fprintf(stderr, "[RSX vulkan] custom driver '%s': %s (hooks %s)\n", id, lib, libs);
+    return 1;
+}
+
+/* The window's Vulkan surface: SDL's for the system's loader, ours through
+ * the custom driver's vkCreateAndroidSurfaceKHR (SDL made the ANativeWindow). */
+static VkResult eng_window_surface(VkSurfaceKHR* surface)
+{
+    if (!s_vk_custom) {
+        if (!s_hwnd || !SDL_Vulkan_CreateSurface(s_hwnd, s_inst, NULL, surface)) return VK_ERROR_INITIALIZATION_FAILED;
+        return VK_SUCCESS;
+    }
+    if (!s_vk_android_surface)
+        s_vk_android_surface = (PFN_vkCreateAndroidSurfaceKHR)vkGetInstanceProcAddr(s_inst, "vkCreateAndroidSurfaceKHR");
+    const SDL_PropertiesID props = s_hwnd ? SDL_GetWindowProperties(s_hwnd) : 0;
+    struct ANativeWindow* win = props ? (struct ANativeWindow*)SDL_GetPointerProperty(
+                                            props, SDL_PROP_WINDOW_ANDROID_WINDOW_POINTER, NULL)
+                                      : NULL;
+    if (!s_vk_android_surface || !win) return VK_ERROR_INITIALIZATION_FAILED;
+    VkAndroidSurfaceCreateInfoKHR ci;
+    memset(&ci, 0, sizeof ci);
+    ci.sType = VK_STRUCTURE_TYPE_ANDROID_SURFACE_CREATE_INFO_KHR;
+    ci.window = win;
+    return s_vk_android_surface(s_inst, &ci, NULL, surface);
+}
+#endif
+
 static int eng_load_vulkan(void)
 {
 #ifdef _WIN32
@@ -2320,10 +3202,15 @@ static int eng_load_vulkan(void)
     vkGetInstanceProcAddr = (PFN_vkGetInstanceProcAddr)ps3_console_vk_loader();
     if (!vkGetInstanceProcAddr) { fprintf(stderr, "[RSX vulkan] the console has no Vulkan driver\n"); return -1; }
 #else
-    s_vk_dll = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_LOCAL);
-    if (!s_vk_dll) s_vk_dll = dlopen("libvulkan.so", RTLD_NOW | RTLD_LOCAL);
-    if (!s_vk_dll) { fprintf(stderr, "[RSX vulkan] libvulkan.so.1 not found (no Vulkan loader): %s\n", dlerror()); return -1; }
-    vkGetInstanceProcAddr = (PFN_vkGetInstanceProcAddr)dlsym(s_vk_dll, "vkGetInstanceProcAddr");
+#if defined(__ANDROID__)
+    if (eng_load_custom_vulkan() <= 0)
+#endif
+    {
+        s_vk_dll = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_LOCAL);
+        if (!s_vk_dll) s_vk_dll = dlopen("libvulkan.so", RTLD_NOW | RTLD_LOCAL);
+        if (!s_vk_dll) { fprintf(stderr, "[RSX vulkan] libvulkan.so.1 not found (no Vulkan loader): %s\n", dlerror()); return -1; }
+        vkGetInstanceProcAddr = (PFN_vkGetInstanceProcAddr)dlsym(s_vk_dll, "vkGetInstanceProcAddr");
+    }
 #endif
     if (!vkGetInstanceProcAddr) return -1;
 #define VK_LOAD_G(n) n = (PFN_##n)vkGetInstanceProcAddr(VK_NULL_HANDLE, #n);
@@ -2367,6 +3254,21 @@ static int eng_recreate_surface(void)
 {
     if (s_surface_new) { vkDestroySurfaceKHR(s_inst, s_surface_new, NULL); s_surface_new = VK_NULL_HANDLE; }
 #if !defined(_WIN32) && !defined(PS3RECOMP_VULKAN_ENGINE_CONSOLE)
+#if defined(__ANDROID__)
+    if (s_vk_custom) {
+        if (eng_window_surface(&s_surface_new) != VK_SUCCESS) {
+            static int logged = 0;
+            if (!logged) {
+                logged = 1;
+                fprintf(stderr, "[RSX vulkan] the custom driver's surface on resume: no window or no "
+                                "vkCreateAndroidSurfaceKHR\n");
+            }
+            s_surface_new = VK_NULL_HANDLE;
+            return -1;
+        }
+        return 0;
+    }
+#endif
     if (!s_hwnd || !SDL_Vulkan_CreateSurface(s_hwnd, s_inst, NULL, &s_surface_new)) {
         static int logged = 0;
         if (!logged) {
@@ -2671,6 +3573,14 @@ static int eng_init_device(void)
         next = (u32)n;
     }
 #else
+#if defined(__ANDROID__)
+    /* The custom driver's loader: the two extensions an Android surface needs
+     * (SDL's list comes from the system loader, which is not this one). */
+    if (!s_headless && s_vk_custom) {
+        exts[next++] = VK_KHR_SURFACE_EXTENSION_NAME;
+        exts[next++] = VK_KHR_ANDROID_SURFACE_EXTENSION_NAME;
+    } else
+#endif
     /* the surface extensions SDL needs for this window (X11 or Wayland) */
     if (!s_headless) {
         Uint32 n = 0;
@@ -2737,8 +3647,15 @@ static int eng_init_device(void)
           if (rc != 0 || !surface) { fprintf(stderr, "[RSX vulkan] the console's display surface: %d\n", rc); return -1; }
           s_surface = (VkSurfaceKHR)surface; }
 #else
-        if (!SDL_Vulkan_CreateSurface(s_hwnd, s_inst, NULL, &s_surface)) {
-            fprintf(stderr, "[RSX vulkan] SDL_Vulkan_CreateSurface: %s\n", SDL_GetError());
+        const VkResult sr = eng_window_surface(&s_surface);
+        if (sr != VK_SUCCESS) {
+#if defined(__ANDROID__)
+            if (s_vk_custom)
+                fprintf(stderr, "[RSX vulkan] the custom driver's surface: no window or no "
+                                "vkCreateAndroidSurfaceKHR\n");
+            else
+#endif
+                fprintf(stderr, "[RSX vulkan] SDL_Vulkan_CreateSurface: %s\n", SDL_GetError());
             return -1;
         }
 #endif
@@ -2947,7 +3864,10 @@ static int eng_init_device(void)
         VKCHECK(vkAllocateCommandBuffers(s_dev, &ai, s_cmdbuf[i]), "command buffer");
         if (s_vb_where == VB_COPY) VKCHECK(vkAllocateCommandBuffers(s_dev, &ai, s_precmd[i]), "command buffer");
         VKCHECK(vkCreateQueryPool(s_dev, &qpi, NULL, &s_qpool[i]), "query pool");
-        if (s_stats_every) {
+        /* A submit's timestamps: RSX_VK_STATS reports them, and RSX_DYNRES
+         * needs them too -- a resolution is only worth lowering when the GPU
+         * is what the frame waits for, and the presents cannot tell. */
+        if (s_stats_every || rsx_dynres_active()) {
             VkQueryPoolCreateInfo tpi = { VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO };
             tpi.queryType = VK_QUERY_TYPE_TIMESTAMP; tpi.queryCount = 2;
             if (vkCreateQueryPool(s_dev, &tpi, NULL, &s_tspool[i]) != VK_SUCCESS) s_tspool[i] = VK_NULL_HANDLE;
@@ -3136,6 +4056,7 @@ static void eng_shutdown(void* user)
     free(s_late_ring); s_late_ring = NULL; s_late_on = -1;
     if (s_dev) vkDeviceWaitIdle(s_dev);
     eng_qa_stop();   /* the GPU is idle: what it holds lands, then it ends */
+    eng_trash_flush();
     eng_copy_psos_free();
     eng_views_collect();
     for (u32 i = 0; i < s_obj_count; i++) if (s_obj[i].kind) eng_obj_destroy(&s_obj[i]);
@@ -3349,6 +4270,10 @@ static void eng_release_device(void)
         if (s_present_hdr_pso) vkDestroyPipeline(s_dev, s_present_hdr_pso, NULL);
         s_present_hdr_pso = VK_NULL_HANDLE; s_present_hdr_ps = VK_NULL_HANDLE;
         eng_two_release_device();   /* the upscaler's passes, constants and FSR (rsx_vulkan_upscale.inc) */
+        if (s_swap_rcas_pso) vkDestroyPipeline(s_dev, s_swap_rcas_pso, NULL);
+        /* The module is in eng_module's table, destroyed by the loop below. */
+        s_swap_rcas_pso = VK_NULL_HANDLE; s_swap_rcas_ps = VK_NULL_HANDLE;
+        s_swap_rcas_state = 0; s_swap_rcas_fail_logged = 0;
         if (s_zero_buf) vkDestroyBuffer(s_dev, s_zero_buf, NULL);
         if (s_hdr_cb) vkDestroyBuffer(s_dev, s_hdr_cb, NULL);
         s_hdr_cb = VK_NULL_HANDLE;
@@ -3411,6 +4336,7 @@ int rsx_vulkan_engine_init(u32 width, u32 height, const char* title)
     s_width = width ? width : 1280; s_height = height ? height : 720;
     { const char* v = getenv("RSX_VSYNC"); if (v && *v) s_vsync = atoi(v) ? 1 : 0; }
     eng_read_scale();
+    g_rsx_backend_scale = s_scale;   /* the draw engine's fp_alpha.w from the first draw */
 #ifdef _WIN32
     { HMODULE u32m = GetModuleHandleA("user32.dll");
       typedef BOOL (WINAPI *SetCtxFn)(DPI_AWARENESS_CONTEXT);
@@ -3475,6 +4401,7 @@ void rsx_vulkan_engine_shutdown(void)
     if (!s_active) return;
     eng_warmup_stop();   /* its builders use the device */
     rsx_draw_engine_shutdown();
+    g_rsx_backend_scale = 1.0f;   /* nothing is scaled once the backend is gone */
     rsx_draw_engine_set_backend(NULL);
     eng_shutdown(NULL);
     eng_release_device();
@@ -3483,22 +4410,40 @@ void rsx_vulkan_engine_shutdown(void)
 
 int rsx_vulkan_engine_active(void) { return s_active; }
 
-/* RSX_SCALE changed while running: as the D3D12 engine's eng_rescale. With
- * the device idle, each colour and depth target at the internal resolution
- * is made again at the new one under the same handle (views included), the
- * WPOS-reading pipelines get their fragment program rebuilt, and the
- * fallback depths are dropped. The targets come back zeroed. */
+/* RSX_SCALE changed while running: as the D3D12 engine's eng_rescale. Each
+ * colour and depth target at the internal resolution is made again at the new
+ * one under the same handle, its views included; the old image, its views and
+ * its memory are retired by fence rather than waited for, so a submit in
+ * flight keeps reading what it was recorded with and the device is not idled.
+ * The fragment programs are untouched: a WPOS reader divides by fp_alpha.w,
+ * which the draw engine keeps at the reciprocal of this scale -- only a rare
+ * program with no PSConstants block still has a literal baked, and only those
+ * are rebuilt here. Descriptor sets stay too: a key holds a view's vid, never
+ * reused, and every view made again gets a new one, so no stale set can match;
+ * a pool is reset only by eng_set_room's rotation, once its fence is done.
+ * The fallback depths are released, deferred as objects always are. The
+ * targets come back zeroed. */
 static void eng_rescale(void)
 {
-    vkDeviceWaitIdle(s_dev);
+    const double t0 = eng_now_ms();
+    eng_old_images_collect();   /* what an earlier rescale retired is done by now */
     eng_two_drop();   /* "two sizes": the frame-size images, made again at the new size on use */
     memset(s_samp_last, 0, sizeof s_samp_last);   /* (the mip bias may be another) */
+    g_rsx_backend_scale = s_scale;
+    u32 np = 0;
     AcquireSRWLockExclusive(&s_pipe_lock);
     __atomic_add_fetch(&s_pipe_gen, 1u, __ATOMIC_RELEASE);   /* builds in progress are of the old resolution */
-    u32 np = 0;
     for (u32 i = 0; i < s_pipe_count; i++) {
         EngPipeline* p = &s_pipe[i];
         if (!p->ps_plain || !p->vs) continue;
+        /* A display buffer's frame-size module is of the old frame's size:
+         * dropped whether or not the scene's own program is rebuilt. */
+        p->fs2 = VK_NULL_HANDLE;   /* (a module of the table's) */
+        for (int k = 0; k < 3; k++) {
+            if (p->pso2[k]) vkDestroyPipeline(s_dev, p->pso2[k], NULL);
+            p->pso2[k] = VK_NULL_HANDLE; p->failed2[k] = 0;
+        }
+        if (strstr(p->ps_plain, "fp_alpha")) continue;   /* one text at every scale: left alone */
         VkShaderModule fs = eng_fp_module(p->ps_plain);   /* cached modules: not destroyed */
         if (!fs) continue;
         p->fs = fs;
@@ -3507,10 +4452,7 @@ static void eng_rescale(void)
             p->pso[k] = VK_NULL_HANDLE; p->failed[k] = 0;
             if (p->psoh[k]) vkDestroyPipeline(s_dev, p->psoh[k], NULL);
             p->psoh[k] = VK_NULL_HANDLE; p->failedh[k] = 0;
-            if (p->pso2[k]) vkDestroyPipeline(s_dev, p->pso2[k], NULL);
-            p->pso2[k] = VK_NULL_HANDLE; p->failed2[k] = 0;
         }
-        p->fs2 = VK_NULL_HANDLE;   /* (a module of the table's) */
         np++;
     }
     ReleaseSRWLockExclusive(&s_pipe_lock);
@@ -3543,14 +4485,21 @@ static void eng_rescale(void)
         MemAlloc mem;
         if (!mem_alloc(&req, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 1, &mem)) { vkDestroyImage(s_dev, img, NULL); continue; }
         vkBindImageMemory(s_dev, img, s_blk[mem.block].mem, mem.off);
-        if (o->view) vkDestroyImageView(s_dev, o->view, NULL);
-        if (o->att) vkDestroyImageView(s_dev, o->att, NULL);
-        vkDestroyImage(s_dev, o->img, NULL);
-        mem_free(&o->mem);
-        eng_ms_drop(o);   /* made again at its next MSAA pass */
+        eng_view_retire(o->view, s_fence_value + 1);
+        eng_view_retire(o->att, s_fence_value + 1);
+        /* A display surface presented lately keeps its image: frames drawn
+         * into it may not be shown yet (eng_carry_put). One nothing has drawn
+         * into has no picture to keep -- its memory is whatever was there, and
+         * showing that is worse than the black frame. */
+        if (!depth && !o->fresh && o->layout != VK_IMAGE_LAYOUT_UNDEFINED && eng_present_recent(h))
+            eng_carry_put(h, o->img, o->mem, o->layout, o->w, o->h, img);
+        else
+            eng_image_retire(o->img, o->mem);
+        eng_ms_drop_later(o);   /* made again at its next MSAA pass */
         o->img = img; o->mem = mem; o->w = nw; o->h = nh; o->layout = VK_IMAGE_LAYOUT_UNDEFINED;
+        o->fresh = 1;   /* nothing has drawn into it yet (a present of it would be black) */
         o->pend_clear_c = 0; o->pend_clear_ds = 0;
-        o->iid = eng_vid();
+        o->iid = eng_vid(); o->vid = o->iid;   /* a stale set's key must not match the new view */
         if (depth) {
             o->view = make_view(img, o->fmt, VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_DEPTH_BIT, 1, 1, k_identity);
             o->att = make_view(img, o->fmt, VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT, 1, 1, k_identity);
@@ -3562,18 +4511,18 @@ static void eng_rescale(void)
             if (s_view[v].surface == h) {
                 EngObj* vo = eng_obj(s_view[v].view);
                 if (!vo) continue;
-                if (vo->view) vkDestroyImageView(s_dev, vo->view, NULL);
-                if (vo->view2) vkDestroyImageView(s_dev, vo->view2, NULL);
+                eng_view_retire(vo->view, s_fence_value + 1);
+                eng_view_retire(vo->view2, s_fence_value + 1);
                 vo->view = vo->view2 = VK_NULL_HANDLE;   /* made when it is next used (eng_view_follow) */
+                vo->vid = vo->vid2 = 0;                  /* no set may match a gone view */
                 vo->iid = vo->iid2 = 0;
                 vo->w = nw; vo->h = nh;
             }
         eng_clear_new(h);
         nt++;
     }
-    eng_sets_drop();
-    fprintf(stderr, "[RSX vulkan] internal resolution x%.2f (%ux%u): %u targets and %u programs rebuilt\n",
-            s_scale, sc_dim(s_width), sc_dim(s_height), nt, np);
+    fprintf(stderr, "[RSX vulkan] internal resolution x%.2f (%ux%u): %u targets remade, %u programs rebuilt, %.2f ms\n",
+            s_scale, sc_dim(s_width), sc_dim(s_height), nt, np, eng_now_ms() - t0);
 }
 
 /* g_rsx_display_reload: RSX_VSYNC / RSX_DISPLAY / RSX_WINDOW / RSX_SCALE /
@@ -3581,7 +4530,7 @@ static void eng_rescale(void)
 static void eng_display_reload(void)
 {
     g_rsx_display_reload = 0;
-    if (s_cmd_open) eng_submit(0, 1);   /* (a command buffer half recorded names what is remade here) */
+    if (s_rec_count && s_cmd_open) eng_submit(0, 1);   /* (a command buffer half recorded names what is remade here; the present and the pump both hand a frame's end over) */
     const EngDisplayMode od = s_display;
     const u32 ow = s_win_w, oh = s_win_h;
     const int ov = s_vsync;
@@ -3596,6 +4545,7 @@ static void eng_display_reload(void)
     if (!hdr_new && s_hdr_on) { const rsx_hdr_display d = rsx_hdr_display_query(s_hwnd); eng_hdr_levels(&d); }
     { const char* v = getenv("RSX_VSYNC"); s_vsync = (v && *v) ? (atoi(v) ? 1 : 0) : 1; }
     eng_read_scale();
+    g_rsx_backend_scale = s_scale;   /* eng_rescale below, then fp_alpha.w at the next draw */
     { const char* dm = getenv("RSX_DISPLAY");
       const char* fs = getenv("RSX_FULLSCREEN");
       s_display = DISP_WINDOWED;
@@ -3679,7 +4629,11 @@ int rsx_vulkan_engine_pump_messages(void)
 {
     if (s_headless) return 0;
     if (s_ready && s_swap) eng_hdr_poll();
-    if (g_rsx_display_reload && s_ready && s_swap) eng_display_reload();
+    /* A reload here only when nothing is recorded: eng_rescale (its RSX_SCALE
+     * part) replaces the images a frame's recorded draws name, and the rest of
+     * that frame would go to the new ones -- half a frame, or none. A frame's
+     * own end applies it first (eng_present). */
+    if (g_rsx_display_reload && s_ready && s_swap && (!s_cmd_open || !s_rec_count)) eng_display_reload();
 #ifdef _WIN32
     MSG msg;
     while (PeekMessageA(&msg, NULL, 0, 0, PM_REMOVE)) {

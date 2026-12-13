@@ -42,7 +42,14 @@
  * with MSAA, HDR or the scene-feedback switches below that look ahead.
  * RSX_UPSCALE=taa|fsr3 and RSX_UPSCALE_QUALITY: the scene drawn smaller than
  * the frame and rebuilt at its size by the engine's own accumulation or by
- * AMD's FSR 3.1, as on Direct3D 12 (rsx_vulkan_upscale.inc).
+ * AMD's FSR 3.1, as on Direct3D 12 (rsx_vulkan_upscale.inc); =fsr or =sgsr2:
+ * FSR 1.0 or Qualcomm's SGSR2 in the present path instead (rsx_vulkan_fsr.inc,
+ * rsx_vulkan_sgsr2.inc). RSX_DYNRES=1 (rsx_dynres.h): the internal scale set
+ * while the title runs.
+ * RSX_DEPTH_DONT_CARE=1 only reports, once a second, what the depth stores
+ * of a frame could have skipped; =2 skips them, but only when the records of
+ * the same submit show a whole depth+stencil clear before anything reads the
+ * image again (it turns the encoder thread off). Off by default.
  *
  * The scene-feedback copies (a draw that samples the target it draws into
  * samples a snapshot of it; Drakengard 3's Chapter 5 bosses ask for 200 to
@@ -112,6 +119,11 @@
 #include "win32_compat.h"
 #define VK_NO_PROTOTYPES
 #include <vulkan/vulkan.h>
+#if defined(__ANDROID__)
+#include <android/native_window.h>
+#include <vulkan/vulkan_android.h>
+#include <dirent.h>
+#endif
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_vulkan.h>
 #include <dlfcn.h>
@@ -136,6 +148,7 @@
 #include "rsx_vp_decompiler.h"   /* the point-size blocks of a vertex program's text */
 #include "rsx_texture_layout.h"
 #include "rsx_bc_decode.h"      /* BC textures on a GPU without them */
+#include "rsx_dynres.h"         /* RSX_DYNRES: the scale, set while the title runs */
 #include "rsx_shader_spirv.h"
 #include "rsx_vulkan_engine.h"
 #include "rsx_warmup.h"
@@ -233,7 +246,11 @@ static VkImageUsageFlags eng_depth_usage(void)
 #ifdef _WIN32
 static HMODULE s_vk_dll;
 #else
-static void* s_vk_dll;   /* libvulkan.so.1 */
+static void* s_vk_dll;   /* libvulkan.so.1, or the custom driver's loader */
+#endif
+#if defined(__ANDROID__)
+static int s_vk_custom;              /* the driver came from files/drivers/<name> */
+static PFN_vkCreateAndroidSurfaceKHR s_vk_android_surface;
 #endif
 static PFN_vkGetInstanceProcAddr vkGetInstanceProcAddr;
 #define VK_DECL(n) static PFN_##n n;
@@ -253,6 +270,7 @@ static float s_out_scale = 1.0f;
 static int s_split, s_up_mode;
 static int eng_object_motion_wanted(void);   /* rsx_vulkan_upscale.inc */
 extern volatile int g_rsx_display_reload;   /* rsx_draw_engine.c */
+extern float g_rsx_backend_scale;           /* rsx_draw_engine.c */
 /* Colour and depth targets made without a seed, zeroed before anything else
  * in the next list (eng_encode_records). A D3D12 committed resource arrives
  * zeroed and the title relies on it: its 322x182 bloom targets have a
@@ -289,36 +307,61 @@ static void eng_read_scale(void)
      * and FSR 3.1 where it is built in (fsr3; xess and dlss, the Direct3D 12
      * engine's libraries, mean it too) -- or a scene fraction below 1 alone
      * (RSX_UPSCALE_QUALITY), which the composite enlarges. HDR wins: its
-     * highlight plane is the composite's own size. */
+     * highlight plane is the composite's own size. FSR 1.0 and SGSR2 run in
+     * this engine's present path (rsx_vulkan_fsr.inc, rsx_vulkan_sgsr2.inc),
+     * not in the record stream's upscaler: they keep the scene where it is
+     * and enlarge the frame at present, whole. */
     s_out_scale = s_scale;
-    s_up_mode = rsx_upscale_mode();
+    const int asked = rsx_upscale_mode();
+    s_up_mode = asked;
     { static int said_mode = -1;
-      const int asked = s_up_mode;
-      if (s_up_mode == RSX_UPSCALE_FSR1) s_up_mode = RSX_UPSCALE_OFF;
+      const int present_up = asked == RSX_UPSCALE_FSR1 || asked == RSX_UPSCALE_SGSR2;
+      if (present_up) s_up_mode = RSX_UPSCALE_OFF;
       if (s_up_mode == RSX_UPSCALE_XESS || s_up_mode == RSX_UPSCALE_DLSS) s_up_mode = RSX_UPSCALE_FSR3;
 #ifndef PS3RECOMP_VK_FSR3
       if (s_up_mode == RSX_UPSCALE_FSR3) s_up_mode = RSX_UPSCALE_TAA;
 #endif
-      if (asked != s_up_mode && said_mode != asked) {
+      if (asked != s_up_mode && !present_up && said_mode != asked) {
           said_mode = asked;
           fprintf(stderr, "[RSX vulkan] RSX_UPSCALE: %s here\n",
-                  s_up_mode == RSX_UPSCALE_OFF ? "FSR 1.0 is the Direct3D 12 engine's; off"
-                  : s_up_mode == RSX_UPSCALE_FSR3 ? "XeSS and DLSS are the Direct3D 12 engine's; FSR 3.1"
+                  s_up_mode == RSX_UPSCALE_FSR3 ? "XeSS and DLSS are the Direct3D 12 engine's; FSR 3.1"
                   : "FSR 3.1 is not built in; the engine's own accumulation");
-      } }
+      }
+    }
     const char* hdr = getenv("RSX_HDR");
     const int hdr_on = hdr && *hdr && hdr[0] != '0';
     const float frac = rsx_render_fraction();
+    /* RSX_DYNRES: the controller's rung, an absolute scale, over the top
+     * above (which stays the ladder's maximum). 0 when it is off. A step
+     * remakes the targets, so it is not combined with an upscaler: dynamic
+     * resolution alone is the combination the port offers. */
+    const float d = rsx_dynres_scale();
+    const int present_up = asked == RSX_UPSCALE_FSR1 || asked == RSX_UPSCALE_SGSR2;
+    s_scale = s_out_scale;
     s_split = 0;
-    if (frac < 0.999f || s_up_mode >= RSX_UPSCALE_TAA) {
-        if (hdr_on) {
+    if (hdr_on) {
+        /* The highlight plane is the composite's own size: no scene fraction
+         * and no upscaler (the present path's included), as before. Dynamic
+         * resolution still applies, as a plain scale of the frame. */
+        if (s_up_mode != RSX_UPSCALE_OFF || (present_up && frac < 0.999f)) {
             static int said;
             if (!said++) fprintf(stderr, "[RSX vulkan] upscaling stays off while HDR is on (RSX_HDR)\n");
-            s_up_mode = RSX_UPSCALE_OFF;
-        } else {
-            s_scale = s_out_scale * frac;
-            s_split = 1;
         }
+        s_up_mode = RSX_UPSCALE_OFF;
+        if (d > 0.0f) s_scale = d;
+    } else if (d > 0.0f) {
+        if (s_up_mode != RSX_UPSCALE_OFF) {
+            static int said;
+            if (!said++) fprintf(stderr, "[RSX vulkan] RSX_DYNRES is on: no upscaler (dynamic resolution alone)\n");
+            s_up_mode = RSX_UPSCALE_OFF;
+        }
+        s_scale = d;
+    } else if (frac < 0.999f || s_up_mode >= RSX_UPSCALE_TAA) {
+        s_scale = s_out_scale * frac;
+        /* The record stream's upscaler makes `out` from the scene, at the
+         * frame's size; FSR 1.0 and SGSR2 enlarge the frame at present, so
+         * for them the scene is the frame and the two sizes stay one. */
+        s_split = !present_up;
     }
     /* each surface's own motion (rsx_vulkan_upscale.inc, "object motion") */
     g_rsx_motion_on = s_split && s_up_mode >= RSX_UPSCALE_TAA && eng_object_motion_wanted();
@@ -378,6 +421,9 @@ typedef struct {
      * the object is such a frame-size image. */
     u32 out, view_out;
     u8 disp, out_draw, out_cur, res_fresh, res_full, is_out;
+    /* A rescale (RSX_SCALE) gave it a new, empty image: 1 until something
+     * draws into it. A present of one still 1 is a black frame. */
+    u8 fresh;
 } EngObj;
 
 typedef struct {
@@ -1182,6 +1228,17 @@ static EngObj* eng_owner(u32 handle)
     if (o && o->kind == OBJ_VIEW) o = eng_obj(o->alias);
     return obj_made(o) ? o : NULL;
 }
+/* RSX_DEPTH_DONT_CARE: the object slot a handle names (a view follows its
+ * surface), whether or not it has an image yet. Records of a submit name the
+ * same slot even after an object was released, because release only retires
+ * while records live; the scan can then tell that a record touches a target
+ * whose image is not made. */
+static u32 eng_dc_slot(u32 handle)
+{
+    EngObj* o = eng_obj(handle);
+    if (o && o->kind == OBJ_VIEW) o = eng_obj(o->alias);
+    return o ? (u32)(o - s_obj) + 1u : 0u;
+}
 static int eng_obj_scaled(u32 handle)
 {
     const EngObj* o = eng_owner(handle);
@@ -1756,6 +1813,12 @@ static volatile LONG s_escape_closes = 1;
  * height from the top left, and whether it is over it at all
  * (rsx_vulkan_engine_cursor): from the motion while the cursor is free. */
 static volatile LONG s_cur_x, s_cur_y, s_cur_in;
+#ifdef __ANDROID__
+/* The touch screen's pointer. SDL relays every finger as a mouse, marked
+ * SDL_TOUCH_MOUSEID: the on-screen pad reads the touches themselves, but the
+ * photo mode's panel has no mouse on a phone and takes this one. */
+static volatile LONG s_touch_x, s_touch_y, s_touch_buttons, s_touch_seen;
+#endif
 
 static int eng_sdl_video(void)
 {
@@ -1889,6 +1952,10 @@ static void eng_sdl_event(const SDL_Event* e)
         s_focused = 0;
         memset((void*)s_key_down, 0, sizeof s_key_down);
         InterlockedExchange(&s_mouse_buttons, 0);
+#ifdef __ANDROID__
+        InterlockedExchange(&s_touch_buttons, 0);
+        InterlockedExchange(&s_touch_seen, 0);
+#endif
         break;
     case SDL_EVENT_KEY_DOWN:
     case SDL_EVENT_KEY_UP:
@@ -1904,19 +1971,56 @@ static void eng_sdl_event(const SDL_Event* e)
          * touch it relays, marked with SDL_TOUCH_MOUSEID, and the port's
          * on-screen pad reads the touches themselves: taken for the mouse's,
          * a tap anywhere presses whatever Mouse1 is bound to (the pad's
-         * square), so every touch outside the pad attacked. */
-        if (e->button.which == SDL_TOUCH_MOUSEID) break;
+         * square), so every touch outside the pad attacked. The photo mode's
+         * panel is the one place a finger is a mouse (Android has no other):
+         * its own state is kept apart. */
         /* SDL's 1 left, 2 middle, 3 right, 4 and 5 the side buttons */
         static const int map[6] = { -1, 0, 2, 1, 3, 4 };
         const int b = e->button.button < 6 ? map[e->button.button] : -1;
         if (b < 0) break;
+        if (e->button.which == SDL_TOUCH_MOUSEID) {
+#ifdef __ANDROID__
+            if (s_hwnd) {
+                int ww = 0, wh = 0;
+                SDL_GetWindowSize(s_hwnd, &ww, &wh);
+                if (ww > 0 && wh > 0) {
+                    InterlockedExchange(&s_touch_x, (LONG)(e->button.x / (float)ww * 1e6f));
+                    InterlockedExchange(&s_touch_y, (LONG)(e->button.y / (float)wh * 1e6f));
+                }
+            }
+            LONG t = s_touch_buttons;
+            t = e->type == SDL_EVENT_MOUSE_BUTTON_DOWN ? (t | (1 << b)) : (t & ~(1 << b));
+            InterlockedExchange(&s_touch_buttons, t);
+            InterlockedExchange(&s_touch_seen, 1);
+#endif
+            break;
+        }
+#ifdef __ANDROID__
+        InterlockedExchange(&s_touch_seen, 0);   /* a real mouse's: it is the panel's now */
+#endif
         LONG m = s_mouse_buttons;
         m = e->type == SDL_EVENT_MOUSE_BUTTON_DOWN ? (m | (1 << b)) : (m & ~(1 << b));
         InterlockedExchange(&s_mouse_buttons, m);
         break;
     }
     case SDL_EVENT_MOUSE_MOTION:
-        if (e->motion.which == SDL_TOUCH_MOUSEID) break;   /* a finger's, as above */
+        if (e->motion.which == SDL_TOUCH_MOUSEID) {   /* a finger's, as above */
+#ifdef __ANDROID__
+            if (s_hwnd) {
+                int ww = 0, wh = 0;
+                SDL_GetWindowSize(s_hwnd, &ww, &wh);
+                if (ww > 0 && wh > 0) {
+                    InterlockedExchange(&s_touch_x, (LONG)(e->motion.x / (float)ww * 1e6f));
+                    InterlockedExchange(&s_touch_y, (LONG)(e->motion.y / (float)wh * 1e6f));
+                    InterlockedExchange(&s_touch_seen, 1);
+                }
+            }
+#endif
+            break;
+        }
+#ifdef __ANDROID__
+        InterlockedExchange(&s_touch_seen, 0);   /* a real mouse's: it is the panel's now */
+#endif
         if (s_m_held) {
             InterlockedExchangeAdd(&s_m_dx, eng_whole(&s_m_frac_x, e->motion.xrel));
             InterlockedExchangeAdd(&s_m_dy, eng_whole(&s_m_frac_y, e->motion.yrel));
@@ -1950,6 +2054,17 @@ int rsx_vulkan_engine_mouse_button_down(unsigned button) { return button < 5 && 
 int rsx_vulkan_engine_window_focused(void) { return s_hwnd && s_focused; }
 int rsx_vulkan_engine_cursor(float* x, float* y, unsigned* buttons)
 {
+#ifdef __ANDROID__
+    /* A finger over the photo mode's panel: the panel's own mouse (see the
+     * touch state above). A real mouse, if one is plugged in, uses the
+     * window's below. */
+    if (s_hwnd && s_touch_seen) {
+        *x = (float)s_touch_x / 1e6f;
+        *y = (float)s_touch_y / 1e6f;
+        *buttons = (unsigned)s_touch_buttons;
+        return 1;
+    }
+#endif
     if (!s_hwnd || !s_focused || s_m_held || !s_cur_in) return 0;
     *x = (float)s_cur_x / 1e6f;
     *y = (float)s_cur_y / 1e6f;
@@ -2231,26 +2346,39 @@ static VkPipeline eng_build_pso(const EngPipeline* p, int cls, VkShaderModule fs
 
 /* A fragment program at an internal resolution: `scale`, s_scale for the
  * scene's targets (eng_fp_module), s_out_scale for a display buffer's
- * frame-size image (eng_pso_out). */
+ * frame-size image (eng_pso_out). One that reads WPOS (input.position) takes
+ * the backend's scale from fp_alpha.w -- the row the draw engine writes at
+ * every draw -- at any scale, 1.0 included, where the multiply is exact, so
+ * a rescale does not rebuild it. A program whose text has no PSConstants
+ * block (no fp_alpha) has no lane to read and keeps the literal, baked here,
+ * which still makes it change with the scale. */
 static VkShaderModule eng_fp_module_at(const char* ps_hlsl, float scale)
 {
-    /* WPOS (input.position) arrives in host pixels at a raised internal
-     * resolution: divide it back, as the D3D12 backend does, and keep the
-     * plain text for passes into a target kept at the guest size. */
     VkShaderModule fs = VK_NULL_HANDLE;
-    const char* wp = (scale != 1.0f) ? strstr(ps_hlsl, "input.position") : NULL;
-    if (wp) {
+    if (strstr(ps_hlsl, "input.position")) {
         const char* needle = "input.position";
-        const char* repl = "(input.position*RSX_WPOS)";
+        /* The constant block means fp_alpha.w exists (rsx_fp_decompiler.c). */
+        const int live = strstr(ps_hlsl, "fp_alpha") != NULL;
+        const char* repl = live ? "(input.position*float4(fp_alpha.w, fp_alpha.w, 1.0, 1.0))"
+                                : "(input.position*RSX_WPOS)";
         const size_t nl = strlen(needle), rl = strlen(repl), src_len = strlen(ps_hlsl);
         size_t n = 0;
-        for (const char* q = wp; (q = strstr(q, needle)) != NULL; q += nl) n++;
-        char head[96];
-        snprintf(head, sizeof head, "static const float4 RSX_WPOS = float4(%.8f, %.8f, 1.0, 1.0);\n",
-                 1.0 / (double)scale, 1.0 / (double)scale);
-        char* text = (char*)malloc(src_len + n * (rl - nl) + strlen(head) + 1);
+        for (const char* q = ps_hlsl; (q = strstr(q, needle)) != NULL; q += nl) n++;
+        char head[96]; size_t hl = 0;
+        if (!live) {
+            snprintf(head, sizeof head, "static const float4 RSX_WPOS = float4(%.8f, %.8f, 1.0, 1.0);\n",
+                     1.0 / (double)scale, 1.0 / (double)scale);
+            hl = strlen(head);
+            static int logged;
+            if (!logged) {
+                logged = 1;
+                fprintf(stderr, "[RSX vulkan] WPOS baked at x%.2f (program has no fp_alpha)\n", (double)scale);
+            }
+        }
+        char* text = (char*)malloc(src_len + n * (rl - nl) + hl + 1);
         if (text) {
-            char* d = text + sprintf(text, "%s", head);
+            char* d = text;
+            if (hl) { memcpy(d, head, hl); d += hl; }
             for (const char* q = ps_hlsl;;) {
                 const char* hit = strstr(q, needle);
                 if (!hit) { strcpy(d, q); break; }
@@ -2373,7 +2501,7 @@ static u32 eng_pipeline_entry(const char* vs_hlsl, const char* ps_hlsl, const rs
     memset(p, 0, sizeof *p);
     p->vs = vs; p->fs = fs;
     p->layout_mask = layout->mask;
-    if (wp) p->ps_plain = _strdup(ps_hlsl);   /* at any scale: a rescale rebuilds from it */
+    if (wp) p->ps_plain = _strdup(ps_hlsl);   /* untransformed: the unscaled pass's program (and the rescale's, where it bakes) */
     p->rs = *rs;
     p->nattr = nattr;
     p->stride = vertex_stride;

@@ -551,6 +551,15 @@ int rsx_dispatch_upload_run(rsx_dispatch* rsx, u32 method, u32 count, const u8* 
     if (log < 0) log = getenv("RSX_CONST_LOG") ? 1 : 0;
     if (log || !count) return 0;
     const u32 end = method + count * 4u;
+    /* UE3 emits the load pointer and the constants it addresses in one run:
+     * store the ID, then treat the rest as the constant upload it selects. */
+    if (method == M_VP_UPLOAD_CONST_ID && count >= 2u && end <= M_VP_UPLOAD_CONST + 32u * 4u) {
+        const u32 id = dsp_be32(be);
+        rsx->regs[M_VP_UPLOAD_CONST_ID >> 2] = id;
+        method = M_VP_UPLOAD_CONST;
+        be += 4u;
+        count -= 1u;
+    }
     if (method >= M_VP_UPLOAD_CONST && end <= M_VP_UPLOAD_CONST + 32u * 4u) {
         const u32 slot0 = rsx->regs[M_VP_UPLOAD_CONST_ID >> 2];
         const u32 mark = g_rsx_canvas_mark;
