@@ -100,6 +100,12 @@ file(GLOB_RECURSE HLE_SOURCES
 # Exclude test harnesses (e.g. libs/video/tests/*): they define their own main().
 list(FILTER HLE_SOURCES EXCLUDE REGEX "/tests/")
 
+# The dynamic-resolution controller (libs/video/rsx_dynres.c: RSX_DYNRES, the
+# scale the Vulkan engine's eng_read_scale takes). The glob above takes it on a
+# configure; naming it here too is what a build tree made before the file
+# existed sees, and CMake reduces the two to the one object either way.
+list(APPEND HLE_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/rsx_dynres.c")
+
 # The AArch64 switch is two files that only make sense together: the assembly
 # implements the ABI, the C file maps stacks and states onto it.
 if(PS3RECOMP_FIBER_BACKEND STREQUAL "aarch64")

@@ -24,6 +24,9 @@
 #include <glslang/Public/ShaderLang.h>
 #include <glslang/Public/ResourceLimits.h>
 #include <glslang/SPIRV/GlslangToSpv.h>
+#if defined(__ANDROID__)
+#include <spirv-tools/optimizer.hpp>
+#endif
 
 namespace {
 
@@ -35,6 +38,35 @@ void put_log(char* log, u32 log_size, const char* what, const char* detail)
 
 std::once_flag s_init_once;
 bool s_init_ok;
+
+#if defined(__ANDROID__)
+/* SPIR-V optimization after glslang, for the phones: on Adreno the HLSL
+ * legalization passes leave spills and long live ranges that cost registers
+ * in a fragment shader's hot loop, so the Android build runs SPIRV-Tools'
+ * performance passes over every module (PDG3Android v0.7.0's r58 does the
+ * same). RSX_SPV_OPT picks them: unset or 1 the full set, 2 a cheap subset,
+ * 0 off. The mode is read once, thread-safely. */
+static int spv_opt_mode()
+{
+    static const int mode = []() {
+        const char* e = getenv("RSX_SPV_OPT");
+        if (e && e[0] == '0') return 0;          /* off */
+        if (e && e[0] == '2') return 2;          /* fast subset */
+        return 1;                                /* full performance passes */
+    }();
+    return mode;
+}
+
+void log_opt_mode_once()
+{
+    static std::once_flag once;
+    std::call_once(once, [] {
+        const int mode = spv_opt_mode();
+        fprintf(stderr, "[rsx spirv] Android: SPIR-V performance passes %s\n",
+                mode == 0 ? "off" : (mode == 2 ? "subset (RSX_SPV_OPT=2)" : "on"));
+    });
+}
+#endif
 
 /* One translation through glslang. False with the reason in `log`. */
 bool translate(const char* hlsl, int stage, std::vector<unsigned int>& spirv, char* log, u32 log_size)
@@ -75,6 +107,33 @@ bool translate(const char* hlsl, int stage, std::vector<unsigned int>& spirv, ch
     opts.disableOptimizer = false;      /* the HLSL legalization passes */
     glslang::GlslangToSpv(*program.getIntermediate(lang), spirv, &logger, &opts);
     if (spirv.empty()) { put_log(log, log_size, "SPIR-V generation", logger.getAllMessages().c_str()); return false; }
+#ifdef __ANDROID__
+    /* Adreno: the legalization passes alone leave register pressure high.
+     * A fresh Optimizer per call, so build threads do not share state. */
+    const int opt_mode = spv_opt_mode();
+    log_opt_mode_once();
+    if (opt_mode > 0) {
+        spvtools::Optimizer spv_opt(SPV_ENV_VULKAN_1_1);
+        if (opt_mode == 1) {
+            spv_opt.RegisterPerformancePasses();
+        } else {
+            spv_opt.RegisterPass(spvtools::CreateInlineExhaustivePass())
+                   .RegisterPass(spvtools::CreateMergeReturnPass())
+                   .RegisterPass(spvtools::CreateLocalAccessChainConvertPass())
+                   .RegisterPass(spvtools::CreateScalarReplacementPass(100))
+                   .RegisterPass(spvtools::CreateLocalSingleBlockLoadStoreElimPass())
+                   .RegisterPass(spvtools::CreateLocalSingleStoreElimPass())
+                   .RegisterPass(spvtools::CreateLocalMultiStoreElimPass())
+                   .RegisterPass(spvtools::CreateSSARewritePass())
+                   .RegisterPass(spvtools::CreateDeadBranchElimPass())
+                   .RegisterPass(spvtools::CreateAggressiveDCEPass())
+                   .RegisterPass(spvtools::CreateCFGCleanupPass());
+        }
+        std::vector<unsigned int> opt_spirv;
+        if (spv_opt.Run(spirv.data(), spirv.size(), &opt_spirv) && !opt_spirv.empty())
+            spirv.swap(opt_spirv);
+    }
+#endif
     return true;
 }
 

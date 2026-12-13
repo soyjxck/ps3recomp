@@ -41,9 +41,21 @@
  * answer from the pointer-keyed cache (ps3emu/env_cache.h). */
 #include "ps3emu/vm_watch.h"
 #include "ps3emu/env_cache.h"
+/* The real getenv, taken before the macro below shadows the name. The
+ * upscaler's settings change while the title runs -- rsx_upscale_reload, the
+ * settings page, the Android drawer -- and the cache answers with the value
+ * they had at launch, so those reads below use this. */
+static char* (*const rsx_env_live)(const char*) = getenv;
 #define getenv(name) ps3_env(name)
 #include "ps3emu/log_first.h"
 #include "ps3emu/endian.h"
+
+#if defined(__ANDROID__)
+/* src/os/android/gpu_drivers.cpp: SGSR2 is Qualcomm's, and the port offers it
+ * on an Adreno GPU only. A settings file that still names it elsewhere gets
+ * FSR 1.0 instead. */
+extern int dod3_android_sgsr2_supported(void);
+#endif
 
 /* Guest memory and the RSX offset resolvers, declared the way every backend
  * that reads guest data declares them (rsx_vertex_fetch.h). */
@@ -1802,11 +1814,23 @@ int g_rsx_upscale = -1;
 int rsx_upscale_mode(void)
 {
     if (g_rsx_upscale < 0) {
-        const char* e = getenv("RSX_UPSCALE");
+        const char* e = rsx_env_live("RSX_UPSCALE");
         g_rsx_upscale = RSX_UPSCALE_OFF;
         if (!e || !*e) return g_rsx_upscale;
         if (!strcmp(e, "fsr") || !strcmp(e, "fsr1") || !strcmp(e, "FSR")) g_rsx_upscale = RSX_UPSCALE_FSR1;
         else if (!strcmp(e, "taa")) g_rsx_upscale = RSX_UPSCALE_TAA;
+        else if (!strcmp(e, "sgsr2") || !strcmp(e, "sgsr")) {
+#if defined(__ANDROID__)
+            if (dod3_android_sgsr2_supported()) {
+                g_rsx_upscale = RSX_UPSCALE_SGSR2;
+            } else {
+                g_rsx_upscale = RSX_UPSCALE_FSR1;
+                fprintf(stderr, "[RSX vulkan] SGSR2 needs an Adreno GPU; using FSR 1.0\n");
+            }
+#else
+            g_rsx_upscale = RSX_UPSCALE_SGSR2;
+#endif
+        }
         else if (!strcmp(e, "fsr3") || !strcmp(e, "fsr2")) g_rsx_upscale = RSX_UPSCALE_FSR3;
         else if (!strcmp(e, "xess")) g_rsx_upscale = RSX_UPSCALE_XESS;
         else if (!strcmp(e, "dlss")) g_rsx_upscale = RSX_UPSCALE_DLSS;
@@ -1834,10 +1858,16 @@ int rsx_framegen_mode(void)
  * smaller and enlarged by the composite's own filtered reads, the interface
  * still at the frame's size. Negative until read; a port may set it. */
 float g_rsx_render_fraction = -1.0f;
+/* The backend's internal-resolution factor: host pixels per guest pixel.
+ * A fragment program that divides the host position (WPOS) multiplies by its
+ * reciprocal, which is handed over in fp_alpha.w below, so the scale is a
+ * value read each draw and not a program text. 1 when the scene is drawn at
+ * the guest's own size. */
+float g_rsx_backend_scale = 1.0f;
 float rsx_render_fraction(void)
 {
     if (g_rsx_render_fraction < 0.0f) {
-        const char* e = getenv("RSX_UPSCALE_QUALITY");
+        const char* e = rsx_env_live("RSX_UPSCALE_QUALITY");
         const int mode = rsx_upscale_mode();
         float f = mode >= RSX_UPSCALE_TAA ? 1.0f / 1.5f : 1.0f;   /* (frame generation alone: the frame's own size) */
         if (e && *e) {
@@ -1855,6 +1885,57 @@ float rsx_render_fraction(void)
         g_rsx_render_fraction = f;
     }
     return g_rsx_render_fraction;
+}
+
+/* RSX_UPSCALE_SHARPNESS: how much an upscaler's output is sharpened, 0 (none)
+ * to 1 (the most). Unset: 0.3, the Direct3D 12 engine's default. Read once;
+ * rsx_upscale_reload takes it again. */
+float g_rsx_upscale_sharpness = -1.0f;
+float rsx_upscale_sharpness_amount(void)
+{
+    if (g_rsx_upscale_sharpness < 0.0f) {
+        const char* e = rsx_env_live("RSX_UPSCALE_SHARPNESS");
+        float s = e && *e ? (float)atof(e) : 0.3f;
+        if (!(s >= 0.0f && s <= 1.0f)) s = 0.3f;
+        g_rsx_upscale_sharpness = s;
+    }
+    return g_rsx_upscale_sharpness;
+}
+
+/* The same for RCAS, whose dial is in stops of *less* sharpening: 0 the most,
+ * 2 the least. RSX_FSR_SHARPNESS sets it alone (FSR 1.0's own setting); else
+ * the amount above as (1 - s) stops, so that the setting's top end is the
+ * most RCAS can do. Negative: no sharpening at all -- the pass is left out. */
+float rsx_fsr_sharpness_stops(void)
+{
+    const char* e = rsx_env_live("RSX_FSR_SHARPNESS");
+    if (e && *e) {
+        const float v = (float)atof(e);
+        if (v >= 0.0f && v <= 2.0f) return v;
+    }
+    const float s = rsx_upscale_sharpness_amount();
+    return s <= 0.0f ? -1.0f : 1.0f - s;
+}
+
+/* RSX_FSR_SHARPNESS set and in its range: the caller keeps RCAS at the dial
+ * the setting names and adds none of the amount's own sharpening. */
+int rsx_fsr_sharpness_overridden(void)
+{
+    const char* e = rsx_env_live("RSX_FSR_SHARPNESS");
+    if (!e || !*e) return 0;
+    const float v = (float)atof(e);
+    return v >= 0.0f && v <= 2.0f;
+}
+
+/* RSX_UPSCALE, RSX_UPSCALE_QUALITY or RSX_UPSCALE_SHARPNESS changed while the
+ * title ran (a port's settings page, the Android drawer): the next question
+ * reads the environment again, and the renderer's next display reload takes
+ * the new scale. */
+void rsx_upscale_reload(void)
+{
+    g_rsx_upscale = -1;
+    g_rsx_render_fraction = -1.0f;
+    g_rsx_upscale_sharpness = -1.0f;
 }
 
 /* The title's view, for a temporal upscaler (rsx_draw_engine.h). */
@@ -6412,7 +6493,11 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
       const u32 win = wpos_window ? rsx_dsp_reg(&g.rsx, 0x1D88) : 0u;
       alpha[1] = ((win >> 12) & 0xFu) ? (float)(win & 0xFFFu) : 0.0f;
       alpha[2] = ((win >> 16) & 0xFu) ? -0.5f : 0.0f;
-      alpha[3] = 0.0f; }
+      /* fp_alpha.w: the reciprocal of the backend's internal resolution. A
+       * WPOS-dividing fragment program multiplies the host position by it
+       * (PSConstants, rsx_vulkan_engine.c), so a rescale changes a value and
+       * not the program. 1.0 at the guest's own size, and exact there. */
+      alpha[3] = g_rsx_backend_scale > 0.0f ? 1.0f / g_rsx_backend_scale : 1.0f; }
 
     /* The depth attachment is cleared the first time it is bound, so a title
      * that never clears its shadow zeta still tests against something. */
@@ -7369,7 +7454,8 @@ int rsx_draw_engine_upload_window(u32 method, u32 count)
 {
     if (!count) return 0;
     const u32 m = method & 0x1FFCu, end = m + count * 4u;
-    return (m >= 0x1F00u && end <= 0x1F80u) || (m >= 0x0B80u && end <= 0x0C00u);
+    return (m >= 0x1F00u && end <= 0x1F80u) || (m == 0x1EFCu && count >= 2u && end <= 0x1F80u) ||
+           (m >= 0x0B80u && end <= 0x0C00u);
 }
 
 void rsx_draw_engine_upload_run(u32 method, u32 count, const u8* be)

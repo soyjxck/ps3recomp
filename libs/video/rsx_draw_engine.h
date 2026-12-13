@@ -507,6 +507,7 @@ enum {
     RSX_UPSCALE_OFF = 0,
     RSX_UPSCALE_FSR1,     /* FidelityFX Super Resolution 1.0 (third_party/fsr1) */
     RSX_UPSCALE_TAA,      /* the engine's own accumulation */
+    RSX_UPSCALE_SGSR2,    /* Snapdragon Game Super Resolution 2 (third_party/sgsr2) */
     RSX_UPSCALE_FSR3,     /* FidelityFX Super Resolution 3 (the vendor's library, loaded at run time) */
     RSX_UPSCALE_XESS,     /* Intel XeSS */
     RSX_UPSCALE_DLSS      /* NVIDIA DLSS */
@@ -514,6 +515,20 @@ enum {
 int   rsx_upscale_mode(void);
 /* The scene's size as a fraction of the frame's, each way (RSX_UPSCALE_QUALITY). */
 float rsx_render_fraction(void);
+/* RSX_UPSCALE, RSX_UPSCALE_QUALITY or RSX_UPSCALE_SHARPNESS set while the
+ * title runs: all are read again next time they are asked for. The caller then
+ * has the renderer re-read its scale (g_rsx_display_reload). */
+void  rsx_upscale_reload(void);
+/* RSX_UPSCALE_SHARPNESS: 0 (none) to 1 (the most), 0.3 when unset -- how much
+ * an upscaler's output is sharpened. */
+float rsx_upscale_sharpness_amount(void);
+/* The same as RCAS's stops of less sharpening (0 the most, 2 the least), from
+ * RSX_FSR_SHARPNESS when that is set; negative when the sharpening is off and
+ * the pass is to be left out. */
+float rsx_fsr_sharpness_stops(void);
+/* RSX_FSR_SHARPNESS is set (and valid): the RCAS dial is that alone, so the
+ * amount's extra sharpening past RCAS's con=1 is left out. */
+int   rsx_fsr_sharpness_overridden(void);
 /* RSX_FRAMEGEN: 1 (fsr) -- a frame made between each two the title draws, by
  * the FidelityFX library's own swap chain (rsx_upscalers.h; Direct3D 12); 2
  * (dlss) -- NVIDIA's DLSS Frame Generation through Streamline, one or more
@@ -549,6 +564,10 @@ int   rsx_framegen_mode(void);
  * outputs alone. */
 void rsx_view_constants_set(int first, int translation);
 extern float g_rsx_jitter[2];
+/* The backend's internal-resolution factor, host pixels per guest pixel. The
+ * draw engine hands its reciprocal to a WPOS-dividing fragment program in
+ * fp_alpha.w; a backend keeps it at its own scale (1.0 when it has none). */
+extern float g_rsx_backend_scale;
 /* 1 while the draw being handed to the backend is a draw of the view that
  * writes depth: its depth target is the scene's. */
 extern int g_rsx_view_draw;
