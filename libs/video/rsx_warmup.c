@@ -10,6 +10,13 @@
 static rsx_warmup_progress_fn volatile s_progress;
 static rsx_warmup_skip_fn volatile s_skip;
 
+/* Set once by the port before the backend starts, read by the backend. */
+static volatile int s_blocking;
+
+void rsx_warmup_set_blocking(int on) { s_blocking = on ? 1 : 0; }
+
+int rsx_warmup_blocking(void) { return s_blocking; }
+
 void rsx_warmup_register(rsx_warmup_progress_fn progress, rsx_warmup_skip_fn skip)
 {
     s_progress = progress;

@@ -1817,7 +1817,7 @@ static volatile LONG s_pso_next, s_pso_done, s_pso_built, s_pso_had, s_pso_missi
 static volatile LONG s_pso_failed;    /* entries whose build failed */
 static volatile LONG s_pso_live;      /* builders not yet returned */
 static volatile LONG s_pso_skipped;   /* the warm-up was skipped (rsx_warmup_skip) */
-static HANDLE s_pso_threads[8];
+static HANDLE s_pso_threads[16];
 static u32 s_pso_nthreads;
 static LARGE_INTEGER s_pso_t0;
 
@@ -2180,13 +2180,19 @@ static void pso_programs_read(void)
 static DWORD WINAPI pso_prewarm_worker(LPVOID arg)
 {
     (void)arg;
-    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
+    /* under the game's threads, unless the game waits for the list */
+    if (!rsx_warmup_blocking()) SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
     InitOnceExecuteOnce(&s_pso_scan_once, pso_scan, NULL, NULL);
     pso_programs_read();
+    /* RSX_WARMUP_DELAY_US=<n>: a test's -- n us more per entry, a slow warm-up
+     * (a warm driver cache makes one take a second) for the port's bar */
+    const char* dly = getenv("RSX_WARMUP_DELAY_US");
+    const DWORD delay_ms = dly ? (DWORD)(atol(dly) / 1000) : 0;
     for (;;) {
         if (s_pso_quit) break;
         const LONG i = InterlockedIncrement(&s_pso_next) - 1;
         if (i >= (LONG)s_pso_list_n) break;
+        if (delay_ms) Sleep(delay_ms);
         pso_build(s_pso_list[i]);
         if (InterlockedIncrement(&s_pso_done) == (LONG)s_pso_list_n) {
             LARGE_INTEGER t1, f; QueryPerformanceCounter(&t1); QueryPerformanceFrequency(&f);
@@ -2294,9 +2300,12 @@ static void eng_pso_list_init(void)
     if (!s_pso_list_n || (pw && pw[0] == '0')) return;
     snprintf(s_pso_dir, sizeof s_pso_dir, "%s", dir);   /* the builders find the programs (pso_scan) */
     SYSTEM_INFO si; GetSystemInfo(&si);
-    u32 n = si.dwNumberOfProcessors * 2u / 3u;
+    /* two thirds of the cores beside the game, all but one while it waits
+     * (rsx_warmup_set_blocking). The driver keeps what is built in its own
+     * shader cache, written by itself: nothing for the engine to save. */
+    u32 n = rsx_warmup_blocking() ? si.dwNumberOfProcessors - 1u : si.dwNumberOfProcessors * 2u / 3u;
     if (n < 1) n = 1;
-    if (n > 8) n = 8;
+    if (n > 16) n = 16;
     QueryPerformanceCounter(&s_pso_t0);
     for (u32 t = 0; t < n; t++) {
         InterlockedIncrement(&s_pso_live);
@@ -2306,8 +2315,8 @@ static void eng_pso_list_init(void)
         s_pso_threads[s_pso_nthreads++] = th;
     }
     if (s_pso_nthreads) rsx_warmup_register(eng_warmup_progress, eng_warmup_skip);
-    fprintf(stderr, "[rsx engine/d3d12] pipeline list: %u states to build ahead on %u threads\n", s_pso_list_n,
-            s_pso_nthreads);
+    fprintf(stderr, "[rsx engine/d3d12] pipeline list: %u states to build ahead on %u threads%s\n", s_pso_list_n,
+            s_pso_nthreads, rsx_warmup_blocking() ? ", the game waiting for them" : "");
 }
 
 /* The builds stopped and the table's references dropped (eng_shutdown). */

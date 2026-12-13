@@ -2750,6 +2750,10 @@ static u32 eng_pipeline_create(void* user, const char* vs_hlsl, const char* ps_h
 static char** s_wu_lines;
 static u32 s_wu_total, s_wu_next, s_wu_built, s_wu_failed, s_wu_threads_left;
 static int s_wu_running, s_wu_quit;
+/* 1 from the warm-up's start until the pipeline cache's saver has written
+ * what it built (rsx_vulkan_encode.inc): a port that waits for the warm-up
+ * (rsx_warmup_set_blocking) waits for that too. */
+static int s_wu_save_wait;
 static struct timespec s_wu_t0;
 #ifdef _WIN32
 static HANDLE s_wu_threads[ENG_WU_MAX_THREADS];
@@ -2764,13 +2768,19 @@ static void* eng_warmup_thread(void* arg)
     (void)arg;
 #if defined(__linux__) && !defined(PS3RECOMP_VULKAN_ENGINE_CONSOLE)   /* a console's branch above has no sys/resource.h */
     pthread_setname_np(pthread_self(), "vk warm-up");
-    /* under the game's own threads: the boot goes on at its pace */
-    (void)setpriority(PRIO_PROCESS, (id_t)syscall(SYS_gettid), 10);
+    /* under the game's own threads: the boot goes on at its pace (a port
+     * that waits for the warm-up runs nothing else meanwhile) */
+    if (!rsx_warmup_blocking()) (void)setpriority(PRIO_PROCESS, (id_t)syscall(SYS_gettid), 10);
 #endif
+    /* RSX_WARMUP_DELAY_US=<n>: a test's -- n us more per entry, a slow warm-up
+     * (a warm driver cache makes one take half a second) for the port's bar */
+    const char* dly = getenv("RSX_WARMUP_DELAY_US");
+    const long delay_us = dly ? atol(dly) : 0;
     for (;;) {
         if (__atomic_load_n(&s_wu_quit, __ATOMIC_ACQUIRE)) break;   /* skipped: the rest when first drawn */
         const u32 i = __atomic_fetch_add(&s_wu_next, 1u, __ATOMIC_ACQ_REL);
         if (i >= s_wu_total) break;
+        if (delay_us > 0) Sleep((DWORD)(delay_us / 1000 > 0 ? delay_us / 1000 : 1));
         char vsn[24], psn[24];
         rsx_be_render_state rs;
         rsx_vertex_layout_plan l;
@@ -2808,8 +2818,9 @@ static void* eng_warmup_thread(void* arg)
 #ifdef _WIN32
 static DWORD WINAPI eng_warmup_thread_win(LPVOID arg)
 {
-    /* under the game's own threads, as the D3D12 engine's prewarm */
-    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
+    /* under the game's own threads, as the D3D12 engine's prewarm, unless
+     * the game waits for it */
+    if (!rsx_warmup_blocking()) SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
     eng_warmup_thread(arg);
     return 0;
 }
@@ -2826,10 +2837,13 @@ static void eng_warmup_start(void)
 #ifdef _WIN32
     SYSTEM_INFO si;
     GetSystemInfo(&si);
-    long threads = (long)si.dwNumberOfProcessors * 2 / 3;
+    const long cpus = (long)si.dwNumberOfProcessors;
 #else
-    long threads = sysconf(_SC_NPROCESSORS_ONLN) * 2 / 3;
+    const long cpus = sysconf(_SC_NPROCESSORS_ONLN);
 #endif
+    /* two thirds of the cores beside the game; all but one (the window's and
+     * the present's) while the game waits for it */
+    long threads = rsx_warmup_blocking() ? cpus - 1 : cpus * 2 / 3;
     { const char* e = getenv("RSX_VK_WARMUP_THREADS"); if (e && *e) threads = atol(e); }
     if (threads < 1) threads = 1;
     if (threads > 16) threads = 16;
@@ -2862,7 +2876,8 @@ static void eng_warmup_start(void)
         return;
     }
     rsx_warmup_register(eng_warmup_progress, eng_warmup_skip);
-    fprintf(stderr, "[rsx engine/vulkan] warm-up: %u listed pipelines, on %d thread(s)\n", n, s_wu_nthreads);
+    fprintf(stderr, "[rsx engine/vulkan] warm-up: %u listed pipelines, on %d thread(s)%s\n", n, s_wu_nthreads,
+            rsx_warmup_blocking() ? ", the game waiting for them" : "");
 }
 /* rsx_warmup.h's answers: the "Preparing shaders" bar's. */
 static int eng_warmup_progress(rsx_warmup_state* out)
@@ -2871,7 +2886,8 @@ static int eng_warmup_progress(rsx_warmup_state* out)
     out->total = s_wu_total;
     out->built = __atomic_load_n(&s_wu_built, __ATOMIC_ACQUIRE);
     out->failed = __atomic_load_n(&s_wu_failed, __ATOMIC_ACQUIRE);
-    out->running = __atomic_load_n(&s_wu_running, __ATOMIC_ACQUIRE);
+    out->running = __atomic_load_n(&s_wu_running, __ATOMIC_ACQUIRE) ||
+                   __atomic_load_n(&s_wu_save_wait, __ATOMIC_ACQUIRE);   /* built, not yet saved */
     return 1;
 }
 static void eng_warmup_skip(void)

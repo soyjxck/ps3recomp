@@ -5180,15 +5180,15 @@ static void eng_warmup_run(void)
     timespec_get(&t0, TIME_UTC);
     const u32 funcs0 = s_eng_func_count, hits0 = s_eng_arch_hits, added0 = s_eng_arch_added;
     __block u32 built = 0, no_msl = 0, failed = 0;
-    __atomic_store_n(&s_wu_total, n, __ATOMIC_RELEASE);
-    __atomic_store_n(&s_wu_running, 1, __ATOMIC_RELEASE);
-    rsx_warmup_register(eng_wu_progress, eng_wu_skip);
+    __atomic_store_n(&s_wu_total, n, __ATOMIC_RELEASE);   /* (registered, running, by eng_warmup_start) */
     /* PS3RECOMP_METAL_WARMUP_DELAY_US=<n>: a test's -- n us more per entry, a
      * slow first start (macOS's own Metal cache makes a warm one 0.3 s) for
      * the port's "Preparing shaders" bar to show. */
     const char* dly = getenv("PS3RECOMP_METAL_WARMUP_DELAY_US");
     const useconds_t delay_us = dly ? (useconds_t)atoi(dly) : 0;
-    dispatch_apply(n, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^(size_t k) {
+    /* under the game beside it; at the game's own class while it waits (rsx_warmup_set_blocking) */
+    dispatch_apply(n, dispatch_get_global_queue(rsx_warmup_blocking() ? QOS_CLASS_USER_INITIATED : QOS_CLASS_UTILITY, 0),
+                   ^(size_t k) {
         if (__atomic_load_n(&s_wu_skip, __ATOMIC_ACQUIRE)) return;   /* built when first drawn */
         if (delay_us) usleep(delay_us);
         @autoreleasepool {
@@ -5209,7 +5209,8 @@ static void eng_warmup_run(void)
         }
     });
     timespec_get(&t1, TIME_UTC);
-    __atomic_store_n(&s_wu_running, 0, __ATOMIC_RELEASE);
+    /* s_wu_running stays 1 until the archive is saved (eng_warmup_start): a
+     * port that waits for the warm-up waits for the save too */
     eng_archive_save();
     if (s_eng_arch_fold) {
         pthread_mutex_lock(&s_eng_arch_mu);
@@ -5242,9 +5243,16 @@ static void eng_warmup_start(void)
     const char* e = getenv("PS3RECOMP_METAL_WARMUP");
     if ((e && *e == '0') || !s_guest_shaders || !eng_msl_cache_dir()) return;
     __atomic_store_n(&s_eng_warmup_running, 1, __ATOMIC_RELEASE);
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+    /* registered here, before the list is read on the queue: a port that
+     * waits for the warm-up from the backend's start on sees it (total 0
+     * until the list is read) */
+    __atomic_store_n(&s_wu_total, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&s_wu_running, 1, __ATOMIC_RELEASE);
+    rsx_warmup_register(eng_wu_progress, eng_wu_skip);
+    dispatch_async(dispatch_get_global_queue(rsx_warmup_blocking() ? QOS_CLASS_USER_INITIATED : QOS_CLASS_UTILITY, 0), ^{
         eng_warmup_run();
         __atomic_store_n(&s_eng_warmup_running, 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&s_wu_running, 0, __ATOMIC_RELEASE);   /* built and saved, or nothing listed */
     });
 }
 

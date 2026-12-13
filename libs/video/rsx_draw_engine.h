@@ -671,6 +671,13 @@ void rsx_draw_engine_present(void);
 void rsx_draw_engine_present_buffer(u32 buffer_id);
 /* Re-present the last flipped buffer unconditionally (ignoring host-present gating). */
 void rsx_draw_engine_present_last(void);
+/* A black frame, for a port to show while the title has drawn nothing --
+ * its start held while the shaders it waits for are built (rsx_warmup.h):
+ * the window's own layer (the port's progress bar) is drawn over it by the
+ * backend's present, as over any frame. The engine's own 1280x720 target,
+ * made at the first call and let go at the shutdown. Nothing before the
+ * engine is up. */
+void rsx_draw_engine_present_blank(void);
 /* A flip the GCM drain decoded from the FIFO (a 0xFEADxxxx word): presented
  * here, in order with the draws, exactly as a 0xE944 flip is. Returns 1 when
  * the engine presented; from then on the host clock's presents are ignored. */

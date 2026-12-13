@@ -2125,9 +2125,14 @@ double rsx_draw_engine_run_seconds(void)
 }
 
 /* A present at `now` (s), `ft` ms after the last (below 0: the first). */
+/* Set by rsx_draw_engine_present_blank: the title was held at its start
+ * (the shaders it waits for), and the frame times start again at its first
+ * frame -- the wait is not a frame of the game's, nor part of its run. */
+static volatile int s_ft_restart;
 static void eng_session_frame(double now, double ft)
 {
-    if (!s_run.armed) { s_run.armed = 1; s_run.t0 = now; atexit(rsx_draw_engine_session_report); }
+    if (!s_run.armed) { s_run.armed = 1; atexit(rsx_draw_engine_session_report); }
+    if (s_run.t0 <= 0.0) s_run.t0 = now;
     s_run.t1 = now;
     if (ft < 0.0) return;
     s_run.frames++;
@@ -7001,6 +7006,13 @@ static void eng_present(u32 buffer_id)
       if (on) {
           struct timespec ts; timespec_get(&ts, TIME_UTC);
           const double now = (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+          if (s_ft_restart) {   /* after the wait for the shaders: from here, as at a first frame */
+              s_ft_restart = 0;
+              last = 0.0; n = 0; slow = 0; worst = 0.0;
+              const int armed = s_run.armed;
+              memset(&s_run, 0, sizeof s_run);
+              s_run.armed = armed;
+          }
           if (last > 0.0) {
               const double ft = (now - last) * 1000.0;
               eng_session_frame(now, ft);
@@ -7265,6 +7277,8 @@ int rsx_draw_engine_init(u32 width, u32 height)
     return 0;
 }
 
+static u32 s_blank_target;   /* rsx_draw_engine_present_blank's, until the shutdown */
+
 void rsx_draw_engine_shutdown(void)
 {
     if (!g.be) return;
@@ -7287,6 +7301,8 @@ void rsx_draw_engine_shutdown(void)
         if (g.pipelines[i].handle) g.be->pipeline_release(g.be->user, g.pipelines[i].handle);
     for (u32 i = 0; i < g.n_surfaces; i++)
         if (g.surfaces[i].handle) g.be->color_target_release(g.be->user, g.surfaces[i].handle);
+    if (s_blank_target) g.be->color_target_release(g.be->user, s_blank_target);
+    s_blank_target = 0;
     for (u32 i = 0; i < g.n_zdepths; i++)
         if (g.zdepths[i].handle) g.be->depth_target_release(g.be->user, g.zdepths[i].handle);
     if (s_vc) {
@@ -7532,6 +7548,19 @@ void rsx_draw_engine_present_last(void)
 {
     if (!g.ready || !g.be || !g.be->present) return;
     eng_present(g.last_flip_buffer);
+}
+
+void rsx_draw_engine_present_blank(void)
+{
+    if (!g.ready || !g.be || !g.be->present || !g.be->color_target_create || !g.be->clear_color) return;
+    if (!s_blank_target) {
+        s_blank_target = g.be->color_target_create(g.be->user, RSX_BE_FMT_R8G8B8A8, 1280, 720, NULL, 0);
+        if (!s_blank_target) return;
+    }
+    static const float black[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+    g.be->clear_color(g.be->user, s_blank_target, black);
+    g.be->present(g.be->user, s_blank_target);
+    s_ft_restart = 1;
 }
 
 int rsx_draw_engine_fifo_flip(u32 buffer_id)

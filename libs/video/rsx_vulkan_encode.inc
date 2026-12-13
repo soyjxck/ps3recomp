@@ -4207,12 +4207,16 @@ static void* eng_pc_saver_thread(void* arg)
     }
     if (!__atomic_load_n(&s_pc_quit, __ATOMIC_ACQUIRE))
         eng_pc_save(&saved_gen);
+    /* what the warm-up built is on disk (or could not be put there: said in
+     * the log): a port waiting for the warm-up lets the game start */
+    __atomic_store_n(&s_wu_save_wait, 0, __ATOMIC_RELEASE);
     while (!__atomic_load_n(&s_pc_quit, __ATOMIC_ACQUIRE)) {
         eng_pc_sleep_ms(15000);
         if (!__atomic_load_n(&s_pc_quit, __ATOMIC_ACQUIRE))
             eng_pc_save(&saved_gen);
     }
     eng_pc_save(&saved_gen);
+    __atomic_store_n(&s_wu_save_wait, 0, __ATOMIC_RELEASE);
     return NULL;
 }
 #ifdef _WIN32
@@ -4228,8 +4232,13 @@ static void eng_pc_saver_start(void)
 {
     if (s_pc_thread_on || !s_pipeline_cache || !s_pc_path[0]) return;
     s_pc_quit = 0;
+    /* the warm-up is over for a waiting port once the saver has written it */
+    __atomic_store_n(&s_wu_save_wait, s_wu_total ? 1 : 0, __ATOMIC_RELEASE);   /* (a warm-up started: its lines read) */
 #ifdef _WIN32
-    if (!s_pc_wake && !(s_pc_wake = CreateEventA(NULL, TRUE, FALSE, NULL))) return;
+    if (!s_pc_wake && !(s_pc_wake = CreateEventA(NULL, TRUE, FALSE, NULL))) {
+        __atomic_store_n(&s_wu_save_wait, 0, __ATOMIC_RELEASE);
+        return;
+    }
     ResetEvent(s_pc_wake);
     if ((s_pc_thread = CreateThread(NULL, 0, eng_pc_saver_thread_win, NULL, 0, NULL)) != NULL) {
         SetThreadDescription(s_pc_thread, L"vk pipeline cache");
@@ -4239,6 +4248,7 @@ static void eng_pc_saver_start(void)
     if (pthread_create(&s_pc_thread, NULL, eng_pc_saver_thread, NULL) == 0)
         s_pc_thread_on = 1;
 #endif
+    if (!s_pc_thread_on) __atomic_store_n(&s_wu_save_wait, 0, __ATOMIC_RELEASE);
 }
 
 static void eng_pc_saver_stop(void)
