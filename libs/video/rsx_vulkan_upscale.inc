@@ -263,11 +263,15 @@ static float eng_halton(u32 i, u32 base)
     while (i) { f /= (float)base; r += f * (float)(i % base); i /= base; }
     return r;
 }
+/* 1 while SGSR2, in the present path (rsx_vulkan_sgsr2.inc), sets the
+ * draws' offset itself (eng_sgsr2_jitter, before the present's end here). */
+static int s_jit_foreign;
 /* The next frame's offset: after each present. */
 static void eng_jitter_next(void)
 {
     if (!s_split || s_up_mode < RSX_UPSCALE_TAA) {
-        s_jit_px[0] = s_jit_px[1] = 0.0f; g_rsx_jitter[0] = g_rsx_jitter[1] = 0.0f;
+        s_jit_px[0] = s_jit_px[1] = 0.0f;
+        if (!s_jit_foreign) g_rsx_jitter[0] = g_rsx_jitter[1] = 0.0f;
         return;
     }
     const float ratio = s_out_scale / s_scale;

@@ -312,7 +312,19 @@ static void eng_read_scale(void)
      * not in the record stream's upscaler: they keep the scene where it is
      * and enlarge the frame at present, whole. */
     s_out_scale = s_scale;
-    const int asked = rsx_upscale_mode();
+    int asked = rsx_upscale_mode();
+#ifndef __ANDROID__
+    /* FSR 1.0 and SGSR2 in the present path have been tried on phones only:
+     * elsewhere fsr stays off, as before them (the Direct3D 12 engine has its
+     * own FSR 1.0), and sgsr2 too */
+    if (asked == RSX_UPSCALE_FSR1 || asked == RSX_UPSCALE_SGSR2) {
+        static int said;
+        if (!said++)
+            fprintf(stderr, "[RSX vulkan] RSX_UPSCALE: %s is Android's here; off\n",
+                    asked == RSX_UPSCALE_FSR1 ? "FSR 1.0" : "SGSR2");
+        asked = RSX_UPSCALE_OFF;
+    }
+#endif
     s_up_mode = asked;
     { static int said_mode = -1;
       const int present_up = asked == RSX_UPSCALE_FSR1 || asked == RSX_UPSCALE_SGSR2;
@@ -429,6 +441,7 @@ typedef struct {
 typedef struct {
     VkShaderModule vs, fs, fs1;           /* fs1: WPOS undivided (see eng_pso_for) */
     char* ps_plain;
+    u8 fs_live;   /* fs reads the scale from fp_alpha.w (eng_fp_module_at): a rescale leaves it */
     VkPipeline pso[3], pso1[3];
     VkPipeline psoms[3]; int failedms[3];   /* the MSAA build (s_ms_n samples) */
     int failed[3], failed1[3];
@@ -2346,19 +2359,24 @@ static VkPipeline eng_build_pso(const EngPipeline* p, int cls, VkShaderModule fs
 
 /* A fragment program at an internal resolution: `scale`, s_scale for the
  * scene's targets (eng_fp_module), s_out_scale for a display buffer's
- * frame-size image (eng_pso_out). One that reads WPOS (input.position) takes
- * the backend's scale from fp_alpha.w -- the row the draw engine writes at
- * every draw -- at any scale, 1.0 included, where the multiply is exact, so
- * a rescale does not rebuild it. A program whose text has no PSConstants
- * block (no fp_alpha) has no lane to read and keeps the literal, baked here,
- * which still makes it change with the scale. */
-static VkShaderModule eng_fp_module_at(const char* ps_hlsl, float scale)
+ * frame-size image (eng_pso_out). WPOS (input.position) arrives in host
+ * pixels at a raised internal resolution: divided back, as the D3D12 backend
+ * does, by a literal baked into the text -- at 1.0 the text is the
+ * translator's own, the one the shipped SPIR-V caches hold -- and a rescale
+ * rebuilds the program. With dynamic resolution on (RSX_DYNRES: the scale
+ * moves while the title runs) a scene program (`live_ok`) whose text has the
+ * PSConstants block takes the scale from fp_alpha.w instead, the row the
+ * draw engine writes at every draw, at any scale, 1.0 included, so a step
+ * does not rebuild it (*live_out 1). A frame-size image's program always
+ * bakes: fp_alpha.w is the scene's scale. */
+static VkShaderModule eng_fp_module_at(const char* ps_hlsl, float scale, int live_ok, int* live_out)
 {
     VkShaderModule fs = VK_NULL_HANDLE;
-    if (strstr(ps_hlsl, "input.position")) {
+    /* The constant block means fp_alpha.w exists (rsx_fp_decompiler.c). */
+    const int live = live_ok && rsx_dynres_active() && strstr(ps_hlsl, "fp_alpha") != NULL;
+    if (live_out) *live_out = 0;
+    if ((live || scale != 1.0f) && strstr(ps_hlsl, "input.position")) {
         const char* needle = "input.position";
-        /* The constant block means fp_alpha.w exists (rsx_fp_decompiler.c). */
-        const int live = strstr(ps_hlsl, "fp_alpha") != NULL;
         const char* repl = live ? "(input.position*float4(fp_alpha.w, fp_alpha.w, 1.0, 1.0))"
                                 : "(input.position*RSX_WPOS)";
         const size_t nl = strlen(needle), rl = strlen(repl), src_len = strlen(ps_hlsl);
@@ -2370,7 +2388,7 @@ static VkShaderModule eng_fp_module_at(const char* ps_hlsl, float scale)
                      1.0 / (double)scale, 1.0 / (double)scale);
             hl = strlen(head);
             static int logged;
-            if (!logged) {
+            if (!logged && live_ok && rsx_dynres_active()) {
                 logged = 1;
                 fprintf(stderr, "[RSX vulkan] WPOS baked at x%.2f (program has no fp_alpha)\n", (double)scale);
             }
@@ -2388,12 +2406,16 @@ static VkShaderModule eng_fp_module_at(const char* ps_hlsl, float scale)
             }
             fs = eng_module(text, RSX_SPV_STAGE_FRAGMENT, "fp");
             free(text);
+            if (fs && live_out) *live_out = live;
         }
     }
     if (!fs) fs = eng_module(ps_hlsl, RSX_SPV_STAGE_FRAGMENT, "fp");
     return fs;
 }
-static VkShaderModule eng_fp_module(const char* ps_hlsl) { return eng_fp_module_at(ps_hlsl, s_scale); }
+static VkShaderModule eng_fp_module(const char* ps_hlsl, int* live_out)
+{
+    return eng_fp_module_at(ps_hlsl, s_scale, 1, live_out);
+}
 
 /* The programs the snapshot switches know are recognised by the text the
  * translator made of them when they were looked at (its length and FNV-1a).
@@ -2479,9 +2501,10 @@ static u32 eng_pipeline_entry(const char* vs_hlsl, const char* ps_hlsl, const rs
     const u32 nattr = layout->count < RSX_DSP_NUM_VERTEX_ATTR ? layout->count : RSX_DSP_NUM_VERTEX_ATTR;
     const VkFormat fmt = eng_vkfmt(rt_fmt);
     VkShaderModule fs;
+    int fs_live = 0;
     for (;;) {
         const u32 gen = __atomic_load_n(&s_pipe_gen, __ATOMIC_ACQUIRE);
-        fs = eng_fp_module(ps_hlsl);
+        fs = eng_fp_module(ps_hlsl, &fs_live);
         if (!fs) return 0;
         AcquireSRWLockExclusive(&s_pipe_lock);
         if (gen == s_pipe_gen) break;   /* else made for another resolution: again */
@@ -2499,7 +2522,7 @@ static u32 eng_pipeline_entry(const char* vs_hlsl, const char* ps_hlsl, const rs
     if (s_pipe_count >= ENG_MAX_PIPES) { ReleaseSRWLockExclusive(&s_pipe_lock); return 0; }
     EngPipeline* p = &s_pipe[s_pipe_count];
     memset(p, 0, sizeof *p);
-    p->vs = vs; p->fs = fs;
+    p->vs = vs; p->fs = fs; p->fs_live = (u8)fs_live;
     p->layout_mask = layout->mask;
     if (wp) p->ps_plain = _strdup(ps_hlsl);   /* untransformed: the unscaled pass's program (and the rescale's, where it bakes) */
     p->rs = *rs;

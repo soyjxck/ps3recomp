@@ -826,6 +826,9 @@ static int eng_upscaler_on(void)
 {
     const int m = rsx_upscale_mode();
     if (m == RSX_UPSCALE_OFF) return 0;
+#ifndef __ANDROID__
+    if (m == RSX_UPSCALE_FSR1 || m == RSX_UPSCALE_SGSR2) return 0;   /* Android's only (eng_read_scale) */
+#endif
     if (rsx_dynres_active()) {
         static int said = 0;
         if (!said) {
@@ -1293,7 +1296,7 @@ static VkPipeline eng_pso_out(u32 pipeline, int cls)
     { const VkPipeline have = __atomic_load_n(&p->pso2[cls], __ATOMIC_ACQUIRE);
       if (have) return have; }
     if (p->failed2[cls] || !p->vs) return VK_NULL_HANDLE;
-    const VkShaderModule fs2 = p->fs2 ? p->fs2 : eng_fp_module_at(p->ps_plain, s_out_scale);
+    const VkShaderModule fs2 = p->fs2 ? p->fs2 : eng_fp_module_at(p->ps_plain, s_out_scale, 0, NULL);
     VkPipeline pso = fs2 ? eng_build_pso(p, cls, fs2, VK_SAMPLE_COUNT_1_BIT, 0) : VK_NULL_HANDLE;
     AcquireSRWLockExclusive(&s_pipe_lock);
     if (!p->fs2) p->fs2 = fs2;
@@ -2480,18 +2483,22 @@ static void eng_submit(u32 present_surface, int wait)
                  * below when it can (eng_swap_rcas_pass): one full-window
                  * pass fewer than the upscaler's own RCAS plus the blit. The
                  * upscalers are told to leave their sharpening out then. */
-                const float sharp_stops = rsx_fsr_sharpness_stops();
+                /* (read only with a present-path upscaler on: the setting is
+                 * an environment variable, and this runs every frame) */
+                const int up_present = eng_upscaler_on();
+                const int sharp_on = up_present == RSX_UPSCALE_FSR1 || up_present == RSX_UPSCALE_SGSR2;
+                const float sharp_stops = sharp_on ? rsx_fsr_sharpness_stops() : -1.0f;
                 /* Above half, the swap pass adds a small unsharp mask over the
                  * RCAS neighbours: RCAS's own con is 1 at the setting's top,
                  * and the extra pass of contrast is what makes it bite. */
-                const float sharp_amount = rsx_upscale_sharpness_amount();
+                const float sharp_amount = sharp_on ? rsx_upscale_sharpness_amount() : 0.0f;
                 const float sharp_ums =
-                    !rsx_fsr_sharpness_overridden() && sharp_amount > 0.5f
+                    sharp_on && !rsx_fsr_sharpness_overridden() && sharp_amount > 0.5f
                         ? 0.40f * powf((sharp_amount - 0.5f) * 2.0f, 1.5f)
                         : 0.0f;
                 {   /* What the present path will use, once a change: the drawer
                      * and the settings page apply the amount live. */
-                    static float said = -2.0f;
+                    static float said = -1.0f;
                     if (sharp_stops != said) {
                         said = sharp_stops;
                         fprintf(stderr, "[RSX vulkan] present: sharpness %.2f (%s)\n", (double)sharp_stops,
@@ -2501,8 +2508,8 @@ static void eng_submit(u32 present_surface, int wait)
                 {   /* The upscaler the present path takes: the drawer's and the
                      * settings page's choice, applied live (RSX_UPSCALE_* in
                      * rsx_draw_engine.h: 0 off, 1 FSR 1.0, 3 SGSR2). */
-                    static int said_up = -1;
-                    const int up_now = eng_upscaler_on();
+                    static int said_up = 0;   /* (nothing said for none) */
+                    const int up_now = up_present;
                     if (up_now != said_up) {
                         said_up = up_now;
                         fprintf(stderr, "[RSX vulkan] present: upscaler %d\n", up_now);
@@ -3189,6 +3196,13 @@ static VkResult eng_window_surface(VkSurfaceKHR* surface)
     ci.sType = VK_STRUCTURE_TYPE_ANDROID_SURFACE_CREATE_INFO_KHR;
     ci.window = win;
     return s_vk_android_surface(s_inst, &ci, NULL, surface);
+}
+#elif !defined(_WIN32) && !defined(PS3RECOMP_VULKAN_ENGINE_CONSOLE)
+/* Linux and macOS: the window's surface through SDL (no custom driver). */
+static VkResult eng_window_surface(VkSurfaceKHR* surface)
+{
+    if (!s_hwnd || !SDL_Vulkan_CreateSurface(s_hwnd, s_inst, NULL, surface)) return VK_ERROR_INITIALIZATION_FAILED;
+    return VK_SUCCESS;
 }
 #endif
 
@@ -4414,11 +4428,12 @@ int rsx_vulkan_engine_active(void) { return s_active; }
  * colour and depth target at the internal resolution is made again at the new
  * one under the same handle, its views included; the old image, its views and
  * its memory are retired by fence rather than waited for, so a submit in
- * flight keeps reading what it was recorded with and the device is not idled.
- * The fragment programs are untouched: a WPOS reader divides by fp_alpha.w,
- * which the draw engine keeps at the reciprocal of this scale -- only a rare
- * program with no PSConstants block still has a literal baked, and only those
- * are rebuilt here. Descriptor sets stay too: a key holds a view's vid, never
+ * flight keeps reading what it was recorded with. A WPOS reader's program
+ * has the scale baked and is rebuilt here, the device idled first (its old
+ * pipelines go); under dynamic resolution one with the PSConstants block
+ * divides by fp_alpha.w instead, which the draw engine keeps at the
+ * reciprocal of this scale, and is untouched, so a step idles nothing
+ * (eng_fp_module_at). Descriptor sets stay too: a key holds a view's vid, never
  * reused, and every view made again gets a new one, so no stale set can match;
  * a pool is reset only by eng_set_room's rotation, once its fence is done.
  * The fallback depths are released, deferred as objects always are. The
@@ -4433,6 +4448,19 @@ static void eng_rescale(void)
     u32 np = 0;
     AcquireSRWLockExclusive(&s_pipe_lock);
     __atomic_add_fetch(&s_pipe_gen, 1u, __ATOMIC_RELEASE);   /* builds in progress are of the old resolution */
+    /* A pipeline to be destroyed below may be in a submit still running (the
+     * frame just presented used it): the device is idled first when there is
+     * one -- a frame-size image's, or a scene program with its scale baked.
+     * Dynamic resolution's steps, whose programs read fp_alpha.w and which
+     * never have frame-size images (no upscaler with it), destroy none. */
+    { int destroys = 0;
+      for (u32 i = 0; i < s_pipe_count && !destroys; i++) {
+          const EngPipeline* p = &s_pipe[i];
+          if (!p->ps_plain || !p->vs) continue;
+          for (int k = 0; k < 3; k++)
+              if (p->pso2[k] || (!p->fs_live && (p->pso[k] || p->psoh[k]))) destroys = 1;
+      }
+      if (destroys) vkDeviceWaitIdle(s_dev); }
     for (u32 i = 0; i < s_pipe_count; i++) {
         EngPipeline* p = &s_pipe[i];
         if (!p->ps_plain || !p->vs) continue;
@@ -4443,10 +4471,12 @@ static void eng_rescale(void)
             if (p->pso2[k]) vkDestroyPipeline(s_dev, p->pso2[k], NULL);
             p->pso2[k] = VK_NULL_HANDLE; p->failed2[k] = 0;
         }
-        if (strstr(p->ps_plain, "fp_alpha")) continue;   /* one text at every scale: left alone */
-        VkShaderModule fs = eng_fp_module(p->ps_plain);   /* cached modules: not destroyed */
+        if (p->fs_live) continue;   /* one text at every scale: left alone */
+        int live = 0;
+        VkShaderModule fs = eng_fp_module(p->ps_plain, &live);   /* cached modules: not destroyed */
         if (!fs) continue;
         p->fs = fs;
+        p->fs_live = (u8)live;
         for (int k = 0; k < 3; k++) {
             if (p->pso[k]) vkDestroyPipeline(s_dev, p->pso[k], NULL);
             p->pso[k] = VK_NULL_HANDLE; p->failed[k] = 0;

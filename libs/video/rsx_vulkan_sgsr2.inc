@@ -42,6 +42,7 @@ static float eng_sgsr2_halton(u32 i, u32 base)
  * frame's. `rw, rh` the frame's size, `ow, oh` the window's. */
 static void eng_sgsr2_jitter(u32 rw, u32 rh, u32 ow, u32 oh, int on)
 {
+    s_jit_foreign = on && rw && rh;   /* eng_jitter_next leaves the offset set here */
     if (!on || !rw || !rh) {
         s_sgsr2_jit_px[0] = s_sgsr2_jit_px[1] = 0.0f;
         g_rsx_jitter[0] = g_rsx_jitter[1] = 0.0f;
