@@ -2244,8 +2244,16 @@ static volatile LONG s_enc_sleeps, s_enc_quit;
 static SRWLOCK s_enc_lock = SRWLOCK_INIT;
 static CONDITION_VARIABLE s_enc_cond = CONDITION_VARIABLE_INIT;
 
+#ifdef __ANDROID__
+__attribute__((weak)) void dod3_adpf_register_thread(int32_t tid);
+__attribute__((weak)) void dod3_adpf_register_thread(int32_t tid) { (void)tid; }
+#endif
+
 static DWORD WINAPI eng_encoder_main(LPVOID arg)
 {
+#ifdef __ANDROID__
+    dod3_adpf_register_thread((int32_t)syscall(SYS_gettid));
+#endif
     SetThreadPriority(GetCurrentThread(), (int)(intptr_t)arg);   /* the walker's, which waits for it */
     SetThreadDescription(GetCurrentThread(), L"rsx encoder");
     u32 spins = 0, spin_max = ENG_FEED_SPIN;
@@ -2436,6 +2444,10 @@ static void eng_submit(u32 present_surface, int wait)
                 const int anew = s_surface_lost || !s_surface;
                 if (eng_swapchain_create_ex(anew) == 0) {
                     s_surface_lost = s_chain_stale = 0;
+#ifdef __ANDROID__
+                    if (__atomic_exchange_n(&s_fg_turbo_pending, 0, __ATOMIC_ACQ_REL))
+                        dod3_android_on_foreground();
+#endif
                 } else {
                     if (anew) s_surface_lost = 1;
                     s_chain_stale = 1;
@@ -2444,6 +2456,11 @@ static void eng_submit(u32 present_surface, int wait)
             }
         }
         if (src && s_swap && !s_surface_lost && !s_chain_stale) {
+#ifdef __ANDROID__
+            if (!__atomic_load_n(&s_fg_resume, __ATOMIC_ACQUIRE) &&
+                __atomic_exchange_n(&s_fg_turbo_pending, 0, __ATOMIC_ACQ_REL))
+                dod3_android_on_foreground();
+#endif
             /* A quarter of a second, not two: a surface the compositor is not
              * consuming must not hold the walker, and with no image this frame
              * is left unpresented and the next one asks again. */
@@ -4330,16 +4347,23 @@ static void eng_release_device(void)
     s_inst = VK_NULL_HANDLE; s_dev = VK_NULL_HANDLE; s_surface = VK_NULL_HANDLE; s_swap = VK_NULL_HANDLE;
     s_swap_n = 0;
     s_surface_lost = s_chain_stale = 0; s_surface_next_try = 0.0;
-#if !defined(_WIN32) && !defined(PS3RECOMP_VULKAN_ENGINE_CONSOLE)
-    s_fg_resume = 0;
-#endif
     rsx_hdr_display_release();
 #ifdef _WIN32
     if (s_hwnd) { DestroyWindow(s_hwnd); s_hwnd = NULL; }
 #elif defined(PS3RECOMP_VULKAN_ENGINE_CONSOLE)
     s_hwnd = NULL;
 #else
-    if (s_hwnd) { SDL_DestroyWindow(s_hwnd); s_hwnd = NULL; }
+    if (s_hwnd) {
+        SDL_RemoveEventWatch(eng_sdl_lifecycle_watch, NULL);
+        SDL_DestroyWindow(s_hwnd);
+        s_hwnd = NULL;
+    }
+#endif
+#if !defined(_WIN32) && !defined(PS3RECOMP_VULKAN_ENGINE_CONSOLE)
+    __atomic_store_n(&s_fg_resume, 0, __ATOMIC_RELEASE);
+#endif
+#ifdef __ANDROID__
+    __atomic_store_n(&s_fg_turbo_pending, 0, __ATOMIC_RELEASE);
 #endif
 }
 
