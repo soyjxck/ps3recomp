@@ -3103,7 +3103,8 @@ static int s_eng_arch_saving;            /* a tick's save is on its way (eng_arc
 static char s_eng_arch_mark[1100];
 static FILE* s_eng_list;                 /* pipelines.list, append */
 static u64* s_eng_list_known; static u32 s_eng_list_known_n, s_eng_list_known_cap;
-static void eng_archive_save(void);
+static void eng_archive_save(int from_warmup);
+static int s_wu_running;   /* the warm-up's, for a port that waits for it (defined with it below) */
 static EngFunc s_eng_func[ENG_MAX_FUNCS];
 static u32 s_eng_func_count;
 
@@ -4039,7 +4040,7 @@ static void eng_shutdown(void* user)
     (void)user;
     eng_pt_stop();   /* joins the present thread before anything it uses goes */
     if (s_eng_vel_q) dispatch_sync(s_eng_vel_q, ^{});   /* and the object-motion builds still running */
-    eng_archive_save();
+    eng_archive_save(0);
     pthread_mutex_lock(&s_eng_arch_mu);
     if (s_eng_list) { fclose(s_eng_list); s_eng_list = NULL; }
     pthread_mutex_unlock(&s_eng_arch_mu);
@@ -4871,7 +4872,7 @@ static void eng_archive_open_locked(void)
  * in place under the lock and the full one serialised outside it: a first
  * launch's warm-up saves ~1,900 pipelines at once, and every build (which
  * takes the lock to add, and to read the set) waited that long. */
-static void eng_archive_save(void)
+static void eng_archive_save(int from_warmup)
 {
     if (@available(macOS 11.0, *)) {} else return;
     pthread_mutex_lock(&s_eng_arch_mu);
@@ -4887,6 +4888,11 @@ static void eng_archive_save(void)
     snprintf(tmp, sizeof tmp, "%s.tmp", path);
     if ([full serializeToURL:[NSURL fileURLWithPath:[NSString stringWithUTF8String:tmp]] error:&err]) {
         rename(tmp, path);
+        /* The warm-up's archive is on disk: a port waiting for the warm-up
+         * (rsx_warmup_set_blocking) lets the game start here. The reload
+         * below serves this session only (the next start reads the file)
+         * and can take minutes, as noted above: it goes on beside the game. */
+        if (from_warmup) __atomic_store_n(&s_wu_running, 0, __ATOMIC_RELEASE);
         MTLBinaryArchiveDescriptor* d = [MTLBinaryArchiveDescriptor new];
         d.url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:path]];
         id<MTLBinaryArchive> back = [s_dev newBinaryArchiveWithDescriptor:d error:&err];
@@ -4921,7 +4927,7 @@ static void eng_archive_tick(void)
     if (__atomic_exchange_n(&s_eng_arch_saving, 1, __ATOMIC_ACQ_REL)) return;
     first_unsaved = 0;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-        eng_archive_save();
+        eng_archive_save(0);
         __atomic_store_n(&s_eng_arch_saving, 0, __ATOMIC_RELEASE);
     });
 }
@@ -5209,9 +5215,9 @@ static void eng_warmup_run(void)
         }
     });
     timespec_get(&t1, TIME_UTC);
-    /* s_wu_running stays 1 until the archive is saved (eng_warmup_start): a
-     * port that waits for the warm-up waits for the save too */
-    eng_archive_save();
+    /* s_wu_running stays 1 until the archive is written (eng_archive_save,
+     * eng_warmup_start): a port that waits for the warm-up waits for that */
+    eng_archive_save(1);
     if (s_eng_arch_fold) {
         pthread_mutex_lock(&s_eng_arch_mu);
         NSArray<NSString*>* names = [NSFileManager.defaultManager contentsOfDirectoryAtPath:[NSString stringWithUTF8String:s_eng_arch_dir] error:nil];
