@@ -38,14 +38,21 @@ cbuffer Sgsr2Params : register(b1) {
     float  minLerpContribution;// 2-pass history weight floor (0.3 when still)
     float  reset;              // 1: drop the history
     uint   bSameCamera;        // camera unchanged since the last frame
+    float4 activeBounds;       // inclusive active scene bounds (ax0, ay0, ax1, ay1)
 };
 
 Texture2D<float>  InputDepth    : register(t0);
 Texture2D<float2> InputVelocity : register(t1);
 
+static int2 ClampTap(int2 p) {
+    const int2 bmin = (activeBounds.z > activeBounds.x && activeBounds.w > activeBounds.y)
+                    ? int2(activeBounds.xy) : int2(0, 0);
+    const int2 bmax = (activeBounds.z > activeBounds.x && activeBounds.w > activeBounds.y)
+                    ? int2(activeBounds.zw) : int2(renderSize) - 1;
+    return clamp(p, bmin, bmax);
+}
 static float DepthTap(int2 p) {
-    const int2 last = int2(renderSize) - 1;
-    return InputDepth.Load(int3(clamp(p, int2(0, 0), last), 0));
+    return InputDepth.Load(int3(ClampTap(p), 0));
 }
 static float Min4(float a, float b, float c, float d) {
     return min(min(a, b), min(c, d));
@@ -90,7 +97,7 @@ float4 main(VSOut i) : SV_Target {
 
     float2 motion;
 #if SGSR2_VELOCITY_UV
-    const float2 velocity = InputVelocity.Load(int3(ip, 0)).xy;
+    const float2 velocity = InputVelocity.Load(int3(ClampTap(ip), 0)).xy;
     if (any(velocity != 0.0)) {
         // UV (y down), previous - current -> clip-space NDC (y up),
         // current - previous. REQUEST_NDC_Y_UP is folded in here.

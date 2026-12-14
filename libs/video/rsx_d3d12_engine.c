@@ -6006,6 +6006,7 @@ static int eng_vendor_upscale(u32 dh, const EngTemporal* t, u32 hdr_in)
         res_transition(d->res, &d->state, ENG_SHADER_READ);
         res_transition(io->res, &io->state, D3D12_RESOURCE_STATE_RENDER_TARGET);
         bar_flush();
+        { const float kz[4] = { 0 }; eng_helper_constants(kz, 4); }
         eng_fullscreen_pass(s_up_in_pso, obj_rtv(ic), t->rw, t->rh, obj_srv(dh));
     }
     res_transition(io->res, &io->state, ENG_SHADER_READ);

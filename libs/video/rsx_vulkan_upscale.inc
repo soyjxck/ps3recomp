@@ -57,7 +57,17 @@
 #include "rsx_temporal_passes.h"
 
 static int eng_up_fsr3_failed;             /* FSR could not run: the accumulation from the next frame */
+static int s_up_fsr3_used;                 /* FSR 3.1's context is up (it holds the SDK's images) */
 static void eng_up_release_objects(void);  /* below */
+typedef struct EngUpInfo EngUpInfo;
+static int  eng_sgsr2_pipelines(VkFormat hist_fmt);
+static int  eng_sgsr2_info_fill(EngUpInfo* u, const double m[16], const double ml[16],
+                                const double inv[16], const double unxf[16],
+                                const double rexf[16], int have_last);
+static int  eng_up_sgsr2(const EngRecord* r, const EngUpInfo* u);
+static void eng_sgsr2_release_objects(void);
+static void eng_sgsr2_release_device(void);
+static u64  eng_sgsr2_memory_bytes(void);
 
 /* ---- the passes ------------------------------------------------------------------
  * kTemporalHLSL's entries as fragment shaders of the engine's binding plan:
@@ -114,25 +124,28 @@ static VkShaderModule eng_up_module(const char* entry, const char* what)
 /* Made once, on the walker, as the upscaler is first wanted (or at start). */
 static int eng_up_passes_ready(void)
 {
-    if (s_up_passes) return s_up_passes > 0;
-    s_up_passes = -1;
-    if (!s_helper_vs) return 0;
-    s_up_ps_motion  = eng_up_module("float2 ps_motion(", "temporal motion");
-    s_up_ps_taa     = eng_up_module("float4 ps_taa(", "temporal accumulation");
-    s_up_ps_taa_out = eng_up_module("float4 ps_taa_out(", "temporal output");
-    s_up_ps_in      = eng_up_module("float4 ps_up_in(", "upscaler input");
-    s_up_ps_show    = eng_up_module("float4 ps_motion_show(", "motion shown");
-    s_motion_pso  = s_up_ps_motion ? eng_helper_pso(s_up_ps_motion, VK_FORMAT_R16G16_SFLOAT) : VK_NULL_HANDLE;
-    s_taa_pso     = s_up_ps_taa ? eng_helper_pso(s_up_ps_taa, VK_FORMAT_R16G16B16A16_SFLOAT) : VK_NULL_HANDLE;
-    s_taa_out_pso = s_up_ps_taa_out ? eng_helper_pso(s_up_ps_taa_out, VK_FORMAT_R8G8B8A8_UNORM) : VK_NULL_HANDLE;
-    s_up_in_pso   = s_up_ps_in ? eng_helper_pso(s_up_ps_in, VK_FORMAT_R16G16B16A16_SFLOAT) : VK_NULL_HANDLE;
-    s_show_pso    = s_up_ps_show ? eng_helper_pso(s_up_ps_show, VK_FORMAT_R8G8B8A8_UNORM) : VK_NULL_HANDLE;
-    if (!s_motion_pso || !s_taa_pso || !s_taa_out_pso) {
-        fprintf(stderr, "[rsx engine/vulkan] the temporal upscaler's passes did not build: the scene is enlarged plainly\n");
-        return 0;
+    if (!s_up_passes) {
+        s_up_passes = -1;
+        if (!s_helper_vs) return 0;
+        s_up_ps_motion  = eng_up_module("float2 ps_motion(", "temporal motion");
+        s_up_ps_taa     = eng_up_module("float4 ps_taa(", "temporal accumulation");
+        s_up_ps_taa_out = eng_up_module("float4 ps_taa_out(", "temporal output");
+        s_up_ps_in      = eng_up_module("float4 ps_up_in(", "upscaler input");
+        s_up_ps_show    = eng_up_module("float4 ps_motion_show(", "motion shown");
+        s_motion_pso  = s_up_ps_motion ? eng_helper_pso(s_up_ps_motion, VK_FORMAT_R16G16_SFLOAT) : VK_NULL_HANDLE;
+        s_taa_pso     = s_up_ps_taa ? eng_helper_pso(s_up_ps_taa, VK_FORMAT_R16G16B16A16_SFLOAT) : VK_NULL_HANDLE;
+        s_taa_out_pso = s_up_ps_taa_out ? eng_helper_pso(s_up_ps_taa_out, VK_FORMAT_R8G8B8A8_UNORM) : VK_NULL_HANDLE;
+        s_up_in_pso   = s_up_ps_in ? eng_helper_pso(s_up_ps_in, VK_FORMAT_R16G16B16A16_SFLOAT) : VK_NULL_HANDLE;
+        s_show_pso    = s_up_ps_show ? eng_helper_pso(s_up_ps_show, VK_FORMAT_R8G8B8A8_UNORM) : VK_NULL_HANDLE;
+        if (!s_motion_pso || !s_taa_pso || !s_taa_out_pso) {
+            fprintf(stderr, "[rsx engine/vulkan] the temporal upscaler's passes did not build: the scene is enlarged plainly\n");
+            return 0;
+        }
+        if (s_up_show < 0) { const char* e = getenv("RSX_TEMPORAL_SHOW"); s_up_show = e && !strcmp(e, "motion"); }
+        s_up_passes = 1;
     }
-    if (s_up_show < 0) { const char* e = getenv("RSX_TEMPORAL_SHOW"); s_up_show = e && !strcmp(e, "motion"); }
-    s_up_passes = 1;
+    if (s_up_passes <= 0) return 0;
+    if (s_up_mode == RSX_UPSCALE_SGSR2) return eng_sgsr2_pipelines(VK_FORMAT_R8G8B8A8_UNORM);
     return 1;
 }
 
@@ -208,7 +221,7 @@ static u32 eng_up_target(u32* slot, VkFormat fmt, u32 w, u32 h, int storage)
 static void eng_up_log_memory(void)
 {
     const u32 objs[7] = { s_up_z_obj, s_mv_obj, s_hist_obj[0], s_hist_obj[1], s_up_in_obj, s_up_out_obj, s_om_obj };
-    u64 bytes = 0;
+    u64 bytes = eng_sgsr2_memory_bytes();
     for (u32 i = 0; i < 7; i++) { const EngObj* o = eng_obj(objs[i]); if (o) bytes += (u64)o->w * o->h * eng_bpp(o->fmt); }
     static u64 said;
     if (bytes != said) {
@@ -240,17 +253,19 @@ static int s_hist_at; static u32 s_hist_frame;   /* the accumulation's last resu
 static u32 s_om_frame;                           /* the surfaces' own motion: the present + 1 it was cleared for */
 static u64 s_up_time;                            /* the last upscale's time (eng_now_us), for FSR */
 /* An upscale's numbers, made at record time for its encode. */
-typedef struct {
-    int mode;                  /* RSX_UPSCALE_TAA or _FSR3 */
+struct EngUpInfo {
+    int mode;                  /* RSX_UPSCALE_TAA, _SGSR2, or _FSR3 */
     float k[12];               /* the motion matrix's rows for x, y, w */
     float jit[2], jit_uv[2];   /* the offset in scene pixels and in UV */
     u32 rw, rh, ow, oh;
+    u32 ax0, ay0, ax1, ay1;    /* active composite scissor bounds (inclusive, scene pixels) */
     int reset;                 /* no frame before it to go on from */
     float fov_y, z_near, z_far, dt_ms;
     u32 zkeep, mv, own;        /* the kept depth, the motion, the surfaces' own motion (0: none) */
-    u32 hist_prev, hist_next;  /* the accumulation's (taa) */
+    u32 hist_prev, hist_next;  /* the accumulation's (taa, sgsr2) */
     u32 up_in, up_out;         /* FSR's */
-} EngUpInfo;
+    float sgsr2_k[36];         /* SGSR2's 144-byte cbuffer */
+};
 #define ENG_UP_INFOS 16u
 static EngUpInfo s_up_info[ENG_UP_INFOS];
 static u32 s_up_next;
@@ -263,15 +278,12 @@ static float eng_halton(u32 i, u32 base)
     while (i) { f /= (float)base; r += f * (float)(i % base); i /= base; }
     return r;
 }
-/* 1 while SGSR2, in the present path (rsx_vulkan_sgsr2.inc), sets the
- * draws' offset itself (eng_sgsr2_jitter, before the present's end here). */
-static int s_jit_foreign;
 /* The next frame's offset: after each present. */
 static void eng_jitter_next(void)
 {
     if (!s_split || s_up_mode < RSX_UPSCALE_TAA) {
         s_jit_px[0] = s_jit_px[1] = 0.0f;
-        if (!s_jit_foreign) g_rsx_jitter[0] = g_rsx_jitter[1] = 0.0f;
+        g_rsx_jitter[0] = g_rsx_jitter[1] = 0.0f;
         return;
     }
     const float ratio = s_out_scale / s_scale;
@@ -335,7 +347,7 @@ static u64 eng_now_us(void)
  * host clip position, as the Direct3D 12 engine's eng_temporal_inputs makes
  * it, with the view's own numbers for FSR; and the images it uses. -1 when
  * the frame has no view or no depth: there is nothing to accumulate with. */
-static int eng_up_info_make(u32 dh)
+static int eng_up_info_make(u32 dh, const u32 sc[4])
 {
     EngObj* d = eng_obj(dh);
     EngObj* o = d ? eng_obj(d->out) : NULL;
@@ -380,37 +392,91 @@ static int eng_up_info_make(u32 dh)
     eng_m4_mul(rexf, a, a);
     /* the images */
     const int fsr = s_up_mode == RSX_UPSCALE_FSR3 && !eng_up_fsr3_failed;
+    const int sgsr2 = s_up_mode == RSX_UPSCALE_SGSR2;
     const u32 zk = eng_up_target(&s_up_z_obj, VK_FORMAT_R32_SFLOAT, rw, rh, 0);
-    const u32 mv = eng_up_target(&s_mv_obj, VK_FORMAT_R16G16_SFLOAT, rw, rh, 0);
-    u32 hp = 0, hn = 0, ui = 0, uo = 0;
-    if (fsr) {
-        ui = eng_up_target(&s_up_in_obj, VK_FORMAT_R16G16B16A16_SFLOAT, rw, rh, 0);
-        uo = eng_up_target(&s_up_out_obj, VK_FORMAT_R16G16B16A16_SFLOAT, ow, oh, 1);
-    } else {
-        hp = eng_up_target(&s_hist_obj[s_hist_at], VK_FORMAT_R16G16B16A16_SFLOAT, ow, oh, 0);
-        hn = eng_up_target(&s_hist_obj[!s_hist_at], VK_FORMAT_R16G16B16A16_SFLOAT, ow, oh, 0);
+    if (!zk) return -1;
+    EngUpInfo tmp;
+    memset(&tmp, 0, sizeof tmp);
+    tmp.mode = fsr ? RSX_UPSCALE_FSR3 : sgsr2 ? RSX_UPSCALE_SGSR2 : RSX_UPSCALE_TAA;
+    tmp.jit[0] = s_jit_px[0]; tmp.jit[1] = s_jit_px[1];
+    tmp.jit_uv[0] = s_jit_px[0] / (float)rw; tmp.jit_uv[1] = s_jit_px[1] / (float)rh;
+    tmp.rw = rw; tmp.rh = rh; tmp.ow = ow; tmp.oh = oh;
+    {
+        u32 ax0 = 0, ay0 = 0, ax1 = rw - 1u, ay1 = rh - 1u;
+        if (sc && sc[2] && sc[3]) {
+            int sx0 = (int)ceilf((float)sc[0] * s_scale - 0.5f);
+            int sy0 = (int)ceilf((float)sc[1] * s_scale - 0.5f);
+            int sx1 = (int)floorf((float)(sc[0] + sc[2]) * s_scale - 0.5f);
+            int sy1 = (int)floorf((float)(sc[1] + sc[3]) * s_scale - 0.5f);
+            if (sx0 < 0) sx0 = 0;
+            if (sy0 < 0) sy0 = 0;
+            if (sx1 >= (int)rw) sx1 = (int)rw - 1;
+            if (sy1 >= (int)rh) sy1 = (int)rh - 1;
+            if (sx0 < sx1 && sy0 < sy1) {
+                ax0 = (u32)sx0; ay0 = (u32)sy0;
+                ax1 = (u32)sx1; ay1 = (u32)sy1;
+            }
+        }
+        const double ca = rsx_present_content_aspect();
+        const double fa = (double)rw / (double)rh;
+        if (ca > 0.0 && fabs(ca - 16.0 / 9.0) > 1e-3 && (ca / fa <= 0.99 || ca / fa >= 1.01)) {
+            double pic[4];
+            if ((double)rw > (double)rh * ca) { pic[2] = (double)rh * ca; pic[3] = (double)rh; }
+            else { pic[2] = (double)rw; pic[3] = (double)rw / ca; }
+            pic[0] = ((double)rw - pic[2]) * 0.5;
+            pic[1] = ((double)rh - pic[3]) * 0.5;
+            int px0 = pic[0] > 1e-3 ? (int)ceil(pic[0] + 1e-3) : 0;
+            int py0 = pic[1] > 1e-3 ? (int)ceil(pic[1] + 1e-3) : 0;
+            int px1 = pic[0] + pic[2] < (double)rw - 1e-3 ? (int)floor(pic[0] + pic[2] - 1e-3) - 1 : (int)rw - 1;
+            int py1 = pic[1] + pic[3] < (double)rh - 1e-3 ? (int)floor(pic[1] + pic[3] - 1e-3) - 1 : (int)rh - 1;
+            if (px0 < 0) px0 = 0;
+            if (py0 < 0) py0 = 0;
+            if (px1 >= (int)rw) px1 = (int)rw - 1;
+            if (py1 >= (int)rh) py1 = (int)rh - 1;
+            if (px0 < px1 && py0 < py1) {
+                if ((u32)px0 > ax0) ax0 = (u32)px0;
+                if ((u32)py0 > ay0) ay0 = (u32)py0;
+                if ((u32)px1 < ax1) ax1 = (u32)px1;
+                if ((u32)py1 < ay1) ay1 = (u32)py1;
+                if (ax0 >= ax1 || ay0 >= ay1) {
+                    ax0 = (u32)px0; ay0 = (u32)py0;
+                    ax1 = (u32)px1; ay1 = (u32)py1;
+                }
+            }
+        }
+        tmp.ax0 = ax0; tmp.ay0 = ay0; tmp.ax1 = ax1; tmp.ay1 = ay1;
     }
-    if (!zk || !mv || (fsr ? !ui || !uo : !hp || !hn)) return -1;
-    const u32 id = s_up_next++ % ENG_UP_INFOS;
-    EngUpInfo* u = &s_up_info[id];
-    memset(u, 0, sizeof *u);
-    u->mode = fsr ? RSX_UPSCALE_FSR3 : RSX_UPSCALE_TAA;
-    for (int j = 0; j < 4; j++) { u->k[j] = (float)a[j]; u->k[4 + j] = (float)a[4 + j]; u->k[8 + j] = (float)a[12 + j]; }
-    u->jit[0] = s_jit_px[0]; u->jit[1] = s_jit_px[1];
-    u->jit_uv[0] = s_jit_px[0] / (float)rw; u->jit_uv[1] = s_jit_px[1] / (float)rh;
-    u->rw = rw; u->rh = rh; u->ow = ow; u->oh = oh;
-    u->reset = !have_last;
-    u->zkeep = zk; u->mv = mv;
+    tmp.reset = !have_last;
+    tmp.zkeep = zk;
     /* each surface's own motion, where this frame drew any (and none carried over a cut) */
     { const EngObj* om = eng_obj(s_om_obj);
-      u->own = om && s_om_frame == s_present_no + 1u && om->w == rw && om->h == rh && have_last ? s_om_obj : 0; }
-    if (fsr) { u->up_in = ui; u->up_out = uo; }
-    else {
-        u->hist_prev = hp; u->hist_next = hn;
-        if (!(s_hist_frame && s_hist_frame == s_present_no)) u->reset = 1;   /* (no result of the frame before) */
-        s_hist_at = !s_hist_at;
-        s_hist_frame = s_present_no + 1u;
+      tmp.own = om && s_om_frame == s_present_no + 1u && om->w == rw && om->h == rh && have_last ? s_om_obj : 0; }
+    if (sgsr2) {
+        if (!eng_sgsr2_info_fill(&tmp, m, ml, inv, unxf, rexf, have_last)) return -1;
+    } else {
+        const u32 mv = eng_up_target(&s_mv_obj, VK_FORMAT_R16G16_SFLOAT, rw, rh, 0);
+        u32 hp = 0, hn = 0, ui = 0, uo = 0;
+        if (fsr) {
+            ui = eng_up_target(&s_up_in_obj, VK_FORMAT_R16G16B16A16_SFLOAT, rw, rh, 0);
+            uo = eng_up_target(&s_up_out_obj, VK_FORMAT_R16G16B16A16_SFLOAT, ow, oh, 1);
+        } else {
+            hp = eng_up_target(&s_hist_obj[s_hist_at], VK_FORMAT_R16G16B16A16_SFLOAT, ow, oh, 0);
+            hn = eng_up_target(&s_hist_obj[!s_hist_at], VK_FORMAT_R16G16B16A16_SFLOAT, ow, oh, 0);
+        }
+        if (!mv || (fsr ? !ui || !uo : !hp || !hn)) return -1;
+        for (int j = 0; j < 4; j++) { tmp.k[j] = (float)a[j]; tmp.k[4 + j] = (float)a[4 + j]; tmp.k[8 + j] = (float)a[12 + j]; }
+        tmp.mv = mv;
+        if (fsr) { tmp.up_in = ui; tmp.up_out = uo; }
+        else {
+            tmp.hist_prev = hp; tmp.hist_next = hn;
+            if (!(s_hist_frame && s_hist_frame == s_present_no)) tmp.reset = 1;   /* (no result of the frame before) */
+            s_hist_at = !s_hist_at;
+            s_hist_frame = s_present_no + 1u;
+        }
     }
+    const u32 id = s_up_next++ % ENG_UP_INFOS;
+    EngUpInfo* u = &s_up_info[id];
+    *u = tmp;
     /* The view's own numbers, for FSR: a perspective matrix's rows for y and
      * w are the view's up and forward axes, the first scaled by cot(fov / 2);
      * near and far, the centre of the screen at depth 0 and 1 taken back. */
@@ -448,7 +514,8 @@ static int eng_up_info_make(u32 dh)
           fprintf(stderr, "[temporal] present %u: %s, scene %ux%u -> %ux%u, offset %.3f %.3f, reset %d, own motion %d, "
                           "fov %.3f, near %.4g, far %.4g, motion rows x (%.4g %.4g %.4g %.4g) y (%.4g %.4g %.4g %.4g) "
                           "w (%.4g %.4g %.4g %.4g)\n",
-                  s_present_no, fsr ? "FSR 3.1" : "accumulation", rw, rh, ow, oh, (double)u->jit[0], (double)u->jit[1],
+                  s_present_no, fsr ? "FSR 3.1" : sgsr2 ? "SGSR2" : "accumulation",
+                  rw, rh, ow, oh, (double)u->jit[0], (double)u->jit[1],
                   u->reset, u->own != 0, (double)u->fov_y, (double)u->z_near, (double)u->z_far,
                   a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[12], a[13], a[14], a[15]); }
     eng_up_log_memory();
@@ -612,7 +679,7 @@ static void eng_two_draw(void)
                             so->gw == d->gw && so->gh == d->gh;
             }
         if (composite && eng_up_ready(d) && s_rec_count + 2 <= ENG_MAX_RECORDS) {
-            const int id = eng_up_info_make(dh);
+            const int id = eng_up_info_make(dh, r->sc);
             if (id >= 0) {
                 eng_depth_keep_before_last();
                 d = eng_obj(dh);
@@ -714,6 +781,7 @@ static void eng_two_drop(void)
     eng_up_release_objects();
     s_view_last_frame = 0; s_hist_frame = 0; s_om_frame = 0;
     s_zscene = s_zdraws = s_zkept = 0;
+    eng_jitter_next();
     s_read_epoch++;
 }
 
@@ -753,11 +821,12 @@ static float eng_knob01(const char* name, float dflt)
 static int eng_up_taa(const EngRecord* r, const EngUpInfo* u)
 {
     if (!u->hist_prev || !u->hist_next) return 0;
-    const float k[12] = { (float)u->rw, (float)u->rh, 1.0f / (float)u->rw, 1.0f / (float)u->rh,
+    const float k[16] = { (float)u->rw, (float)u->rh, 1.0f / (float)u->rw, 1.0f / (float)u->rh,
                           (float)u->ow, (float)u->oh, 1.0f / (float)u->ow, 1.0f / (float)u->oh,
-                          u->jit[0], u->jit[1], u->reset ? 1.0f : 0.0f, (float)u->ow / (float)u->rw };
+                          u->jit[0], u->jit[1], u->reset ? 1.0f : 0.0f, (float)u->ow / (float)u->rw,
+                          (float)u->ax0, (float)u->ay0, (float)u->ax1, (float)u->ay1 };
     const u32 t[4] = { r->rt[0], u->hist_prev, u->mv, u->zkeep };
-    if (!eng_up_pass(s_taa_pso, u->hist_next, t, 4, k, 12)) return 0;
+    if (!eng_up_pass(s_taa_pso, u->hist_next, t, 4, k, 16)) return 0;
     static float sharp = -1.0f;
     if (sharp < 0.0f) sharp = eng_knob01("RSX_TAA_SHARPNESS", 0.5f);
     const float ko[4] = { sharp, 0.0f, 0.0f, 0.0f };
@@ -784,7 +853,8 @@ static int eng_up_fsr3(const EngRecord* r, const EngUpInfo* u)
 {
 #ifdef PS3RECOMP_VK_FSR3
     if (eng_up_fsr3_failed || !s_up_in_pso || !u->up_in || !u->up_out) return 0;
-    if (!eng_up_pass(s_up_in_pso, u->up_in, &r->rt[0], 1, NULL, 0)) return 0;
+    const float kin[4] = { (float)u->ax0, (float)u->ay0, (float)u->ax1, (float)u->ay1 };
+    if (!eng_up_pass(s_up_in_pso, u->up_in, &r->rt[0], 1, kin, 4)) return 0;
     EngObj* ci = eng_obj(u->up_in); EngObj* zi = eng_obj(u->zkeep);
     EngObj* mi = eng_obj(u->mv); EngObj* oi = eng_obj(u->up_out);
     if (!ci || !zi || !mi || !oi) return 0;
@@ -828,6 +898,7 @@ static int eng_up_fsr3(const EngRecord* r, const EngUpInfo* u)
         fprintf(stderr, "[rsx engine/vulkan] FSR 3.1 off: the engine's own accumulation from the next frame\n");
         return 0;
     }
+    s_up_fsr3_used = 1;
     const float ko[4] = { 0.0f, 1.0f, 0.0f, 0.0f };   /* (sharpened by FSR; linear light encoded) */
     return eng_up_pass(s_taa_out_pso, r->resolve_dst, &u->up_out, 1, ko, 4);
 #else
@@ -836,31 +907,50 @@ static int eng_up_fsr3(const EngRecord* r, const EngUpInfo* u)
 #endif
 }
 
+/* FSR 3.1's context taken down: the SDK's shared images, its internal
+ * allocations and the backend scratch go (the GPU idle: its dispatches were
+ * recorded into submits that may still run). Another upscaler -- or none --
+ * does not carry them until shutdown. */
+static void eng_up_fsr3_drop(void)
+{
+#ifdef PS3RECOMP_VK_FSR3
+    if (!s_up_fsr3_used) return;
+    vkDeviceWaitIdle(s_dev);
+    rsx_vk_fsr3_release();
+#endif
+    s_up_fsr3_used = 0;
+}
+
 /* ENG_REC_UPSCALE: the frame-size image (resolve_dst) made from the
  * scene-sized one (rt[0]) the composite was just drawn into; enlarged plainly
  * when that cannot be. */
 static void eng_encode_upscale(const EngRecord* r)
 {
     const EngUpInfo* u = &s_up_info[r->clear_flags % ENG_UP_INFOS];
+    if (u->mode != RSX_UPSCALE_FSR3 || eng_up_fsr3_failed) eng_up_fsr3_drop();
     const EngObj* res = eng_owner(r->rt[0]);
     const EngObj* out = eng_obj(r->resolve_dst);
     if (!res || !out) return;
     if (res->w == u->rw && res->h == u->rh && out->w == u->ow && out->h == u->oh) {
-        /* this frame's motion: the camera's from the kept depth, a surface's own where it was drawn */
-        float k[20];
-        memset(k, 0, sizeof k);
-        memcpy(k, u->k, 12 * sizeof(float));
-        k[12] = u->jit_uv[0]; k[13] = u->jit_uv[1];
-        k[14] = u->own ? 1.0f : 0.0f; k[15] = 4e-6f;   /* (depth: the same surface) */
-        k[16] = (float)u->rw; k[17] = (float)u->rh; k[18] = 1.0f / (float)u->rw; k[19] = 1.0f / (float)u->rh;
-        const u32 mt[2] = { u->zkeep, u->own };
-        if (eng_up_pass(s_motion_pso, u->mv, mt, 2, k, 20)) {
-            if (s_up_show > 0 && s_show_pso) {   /* RSX_TEMPORAL_SHOW=motion: that in the frame */
-                const float ks[4] = { (float)u->rw, (float)u->rh, 0.0f, 0.0f };
-                if (eng_up_pass(s_show_pso, r->resolve_dst, &u->mv, 1, ks, 4)) return;
+        if (u->mode == RSX_UPSCALE_SGSR2) {
+            if (eng_up_sgsr2(r, u)) return;
+        } else {
+            /* this frame's motion: the camera's from the kept depth, a surface's own where it was drawn */
+            float k[20];
+            memset(k, 0, sizeof k);
+            memcpy(k, u->k, 12 * sizeof(float));
+            k[12] = u->jit_uv[0]; k[13] = u->jit_uv[1];
+            k[14] = u->own ? 1.0f : 0.0f; k[15] = 4e-6f;   /* (depth: the same surface) */
+            k[16] = (float)u->rw; k[17] = (float)u->rh; k[18] = 1.0f / (float)u->rw; k[19] = 1.0f / (float)u->rh;
+            const u32 mt[2] = { u->zkeep, u->own };
+            if (eng_up_pass(s_motion_pso, u->mv, mt, 2, k, 20)) {
+                if (s_up_show > 0 && s_show_pso) {   /* RSX_TEMPORAL_SHOW=motion: that in the frame */
+                    const float ks[4] = { (float)u->rw, (float)u->rh, 0.0f, 0.0f };
+                    if (eng_up_pass(s_show_pso, r->resolve_dst, &u->mv, 1, ks, 4)) return;
+                }
+                if (u->mode == RSX_UPSCALE_FSR3 && eng_up_fsr3(r, u)) return;
+                if (eng_up_taa(r, u)) return;
             }
-            if (u->mode == RSX_UPSCALE_FSR3 && eng_up_fsr3(r, u)) return;
-            if (eng_up_taa(r, u)) return;
         }
     }
     eng_encode_res_to_out(r->rt[0], r->resolve_dst);
@@ -1223,6 +1313,7 @@ static void eng_up_release_objects(void)
         if (*slots[i] && eng_obj(*slots[i])) eng_obj_release(NULL, *slots[i]);
         *slots[i] = 0;
     }
+    eng_sgsr2_release_objects();
     s_vel_pend_n = 0;
 }
 
@@ -1252,6 +1343,7 @@ static void eng_two_release_device(void)
     if (s_up_cb) vkDestroyBuffer(s_dev, s_up_cb, NULL);
     s_up_cb = VK_NULL_HANDLE;
     memset(&s_up_cb_mem, 0, sizeof s_up_cb_mem);   /* (its block is freed with the rest) */
+    eng_sgsr2_release_device();
 #ifdef PS3RECOMP_VK_FSR3
     rsx_vk_fsr3_release();
 #endif

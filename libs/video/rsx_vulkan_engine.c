@@ -303,18 +303,18 @@ static void eng_read_scale(void)
         else fprintf(stderr, "[RSX vulkan] RSX_SCALE=%s ignored (0.5 to 8)\n", e);
     }
     /* The frame's size, and the scene's within it (rsx_vulkan_upscale.inc):
-     * the temporal upscalers this engine has -- its own accumulation (taa)
-     * and FSR 3.1 where it is built in (fsr3; xess and dlss, the Direct3D 12
-     * engine's libraries, mean it too) -- or a scene fraction below 1 alone
-     * (RSX_UPSCALE_QUALITY), which the composite enlarges. HDR wins: its
-     * highlight plane is the composite's own size. FSR 1.0 and SGSR2 run in
-     * this engine's present path (rsx_vulkan_fsr.inc, rsx_vulkan_sgsr2.inc),
-     * not in the record stream's upscaler: they keep the scene where it is
-     * and enlarge the frame at present, whole. */
+     * the temporal upscalers this engine has -- its own accumulation (taa),
+     * Qualcomm's SGSR2 (sgsr2, on Android), and FSR 3.1 where it is built in
+     * (fsr3; xess and dlss, the Direct3D 12 engine's libraries, mean it too) --
+     * or a scene fraction below 1 alone (RSX_UPSCALE_QUALITY), which the
+     * composite enlarges. HDR wins: its highlight plane is the composite's own
+     * size. FSR 1.0 runs in this engine's present path (rsx_vulkan_fsr.inc),
+     * not in the record stream's upscaler: it keeps the scene where it is and
+     * enlarges the frame at present, whole. */
     s_out_scale = s_scale;
     int asked = rsx_upscale_mode();
 #ifndef __ANDROID__
-    /* FSR 1.0 and SGSR2 in the present path have been tried on phones only:
+    /* FSR 1.0 and SGSR2 have been tried on phones only:
      * elsewhere fsr stays off, as before them (the Direct3D 12 engine has its
      * own FSR 1.0), and sgsr2 too */
     if (asked == RSX_UPSCALE_FSR1 || asked == RSX_UPSCALE_SGSR2) {
@@ -327,7 +327,7 @@ static void eng_read_scale(void)
 #endif
     s_up_mode = asked;
     { static int said_mode = -1;
-      const int present_up = asked == RSX_UPSCALE_FSR1 || asked == RSX_UPSCALE_SGSR2;
+      const int present_up = asked == RSX_UPSCALE_FSR1;
       if (present_up) s_up_mode = RSX_UPSCALE_OFF;
       if (s_up_mode == RSX_UPSCALE_XESS || s_up_mode == RSX_UPSCALE_DLSS) s_up_mode = RSX_UPSCALE_FSR3;
 #ifndef PS3RECOMP_VK_FSR3
@@ -348,7 +348,7 @@ static void eng_read_scale(void)
      * remakes the targets, so it is not combined with an upscaler: dynamic
      * resolution alone is the combination the port offers. */
     const float d = rsx_dynres_scale();
-    const int present_up = asked == RSX_UPSCALE_FSR1 || asked == RSX_UPSCALE_SGSR2;
+    const int present_up = asked == RSX_UPSCALE_FSR1;
     s_scale = s_out_scale;
     s_split = 0;
     if (hdr_on) {
@@ -371,8 +371,8 @@ static void eng_read_scale(void)
     } else if (frac < 0.999f || s_up_mode >= RSX_UPSCALE_TAA) {
         s_scale = s_out_scale * frac;
         /* The record stream's upscaler makes `out` from the scene, at the
-         * frame's size; FSR 1.0 and SGSR2 enlarge the frame at present, so
-         * for them the scene is the frame and the two sizes stay one. */
+         * frame's size; FSR 1.0 enlarges the frame at present, so for it
+         * the scene is the frame and the two sizes stay one. */
         s_split = !present_up;
     }
     /* each surface's own motion (rsx_vulkan_upscale.inc, "object motion") */

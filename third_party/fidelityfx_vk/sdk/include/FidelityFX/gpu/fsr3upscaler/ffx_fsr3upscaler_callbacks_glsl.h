@@ -302,7 +302,7 @@ layout (set = 0, binding = FSR3UPSCALER_BIND_SRV_INPUT_DEPTH) uniform texture2D 
 
 FfxFloat32 LoadInputDepth(FfxInt32x2 iPxPos)
 {
-	return texelFetch(r_input_depth, iPxPos, 0).r;
+	return texelFetch(r_input_depth, clamp(iPxPos, FfxInt32x2(0, 0), textureSize(r_input_depth, 0).xy - 1), 0).r;
 }
 
 FfxFloat32 SampleInputDepth(FfxFloat32x2 fUV)
@@ -424,7 +424,7 @@ layout (set = 0, binding = FSR3UPSCALER_BIND_SRV_RCAS_INPUT) uniform texture2D  
 
 FfxFloat32x4 LoadRCAS_Input(FfxInt32x2 iPxPos)
 {
-    return texelFetch(r_rcas_input, iPxPos, 0);
+    return texelFetch(r_rcas_input, clamp(iPxPos, FfxInt32x2(0, 0), textureSize(r_rcas_input, 0).xy - 1), 0);
 }
 
 FfxFloat32x3 SampleRCAS_Input(FfxFloat32x2 fUV)
