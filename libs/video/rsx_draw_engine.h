@@ -437,6 +437,8 @@ void rsx_canvas_remap_set(u32 mark, float k, float x, float y);
 /* The window's width over its height, as the last present found it; 0 before
  * the first. Any thread. */
 float rsx_present_window_aspect(void);
+/* The content's aspect ratio set by the host (0: same as frame). Any thread. */
+double rsx_present_content_aspect(void);
 
 /* A host overlay over each frame presented to the window: the port's own UI
  * (a trophy pop-up, a menu) drawn by the port with the backend's own objects,

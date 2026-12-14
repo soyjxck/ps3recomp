@@ -82,7 +82,8 @@ static const char kTemporalHLSL[] =
     /* ---- accumulation: k0.xy the scene's size, k0.zw its inverse; k1.xy
      * the frame's size, k1.zw its inverse; k2.xy the sub-pixel offset in
      * scene pixels, k2.z 1 when there is no history, k2.w the frame's size
-     * over the scene's ---- */
+     * over the scene's; k3 active scene bounds (ax0, ay0, ax1, ay1) when
+     * k3.z > k3.x && k3.w > k3.y ---- */
     "Texture2D<float4> cur : register(t0);\n"
     "Texture2D<float4> hist : register(t1);\n"
     "Texture2D<float2> mvt : register(t2);\n"
@@ -110,17 +111,20 @@ static const char kTemporalHLSL[] =
     "float4 ps_taa(VSOut i) : SV_Target {\n"
     "    const float2 uv = i.uv;\n"
     "    const int2 top = int2(k0.xy) - 1;\n"
+    "    const int2 bmin = (k3.z > k3.x && k3.w > k3.y) ? int2(k3.xy) : int2(0, 0);\n"
+    "    const int2 bmax = (k3.z > k3.x && k3.w > k3.y) ? int2(k3.zw) : top;\n"
     /* this output pixel in the scene's texels (which hold the scene moved by the offset) */
     "    const float2 s = uv * k0.xy + k2.xy;\n"
-    "    const int2 kc = clamp(int2(floor(s)), int2(0, 0), top);\n"
+    "    const int2 kc = clamp(int2(floor(s)), bmin, bmax);\n"
     "    const float2 away = (float2(kc) + 0.5 - s) * k2.w;\n"   /* in output pixels */
-    "    const float3 now = cur.SampleLevel(lin, s * k0.zw, 0).rgb;\n"
+    "    const float2 suv = clamp(s * k0.zw, (float2(bmin) + 0.5) * k0.zw, (float2(bmax) + 0.5) * k0.zw);\n"
+    "    const float3 now = cur.SampleLevel(lin, suv, 0).rgb;\n"
     /* the scene's 3x3 around it: its range, and the motion of its nearest surface */
     "    float3 mn = 1e9, mx = -1e9, m1 = 0.0, m2 = 0.0;\n"
     "    float zbest = 2.0; int2 zat = kc;\n"
     "    for (int y = -1; y <= 1; y++)\n"
     "        for (int x = -1; x <= 1; x++) {\n"
-    "            const int2 q = clamp(kc + int2(x, y), int2(0, 0), top);\n"
+    "            const int2 q = clamp(kc + int2(x, y), bmin, bmax);\n"
     "            const float3 c = to_ycc(cur.Load(int3(q, 0)).rgb);\n"
     "            mn = min(mn, c); mx = max(mx, c); m1 += c; m2 += c * c;\n"
     "            const float z = zt.Load(int3(q, 0));\n"
@@ -222,9 +226,12 @@ static const char kTemporalHLSL[] =
     "    const float2 m = cur.SampleLevel(pt, i.uv, 0).rg * k0.xy;\n"
     "    return float4(saturate(0.5 + m / 32.0), 0.5, 1.0);\n"
     "}\n"
-    /* ---- the scene for a library: the frame's 8-bit encoding to linear light ---- */
+    /* ---- the scene for a library: the frame's 8-bit encoding to linear light;
+     * k0 = (ax0, ay0, ax1, ay1) active scene bounds when k0.z > k0.x && k0.w > k0.y ---- */
     "float4 ps_up_in(VSOut i) : SV_Target {\n"
-    "    return float4(pow(saturate(cur.Load(int3(int2(i.pos.xy), 0)).rgb), 2.2), 1.0);\n"
+    "    int2 p = int2(i.pos.xy);\n"
+    "    if (k0.z > k0.x && k0.w > k0.y) p = clamp(p, int2(k0.xy), int2(k0.zw));\n"
+    "    return float4(pow(saturate(cur.Load(int3(p, 0)).rgb), 2.2), 1.0);\n"
     "}\n"
     /* ---- frame generation: how much of the scene the title's interface
      * covers. t0 the frame before the interface, t1 the frame with it (8-bit,

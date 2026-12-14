@@ -274,8 +274,13 @@ extern "C" FfxErrorCode ffxGetPermutationBlobByIndex(FfxEffect effect, FfxPass p
     }
     /* the 16-bit version where the SDK asks for it (the device reports
      * shaderFloat16) and the engine enabled what its SPIR-V declares (Float16,
-     * Int16); the pyramids with quad operations where the device has them */
-    const int half = (options & FU_PERM_FP16) && F.dev.fp16;
+     * Int16); the pyramids with quad operations where the device has them.
+     * luma_pyramid and shading_change_pyramid only implement FP32 SPD callbacks
+     * (SpdLoadSourceImageH / SpdLoadH / SpdStoreH are empty stubs), so keep
+     * those two passes on the 32-bit blobs even when FP16 is enabled. */
+    const int spd_pass = pass == FFX_FSR3UPSCALER_PASS_LUMA_PYRAMID ||
+                         pass == FFX_FSR3UPSCALER_PASS_SHADING_CHANGE_PYRAMID;
+    const int half = !spd_pass && (options & FU_PERM_FP16) && F.dev.fp16;
     const FfxShaderBlob* b = &ffx_fu_blobs[half][pass];
     if (F.dev.wave && (!half || F.dev.wave_fp16) && ffx_fu_wave_blobs[half][pass].data) b = &ffx_fu_wave_blobs[half][pass];
     memcpy((void*)out, b, sizeof(FfxShaderBlob));

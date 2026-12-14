@@ -825,10 +825,10 @@ static int eng_helper_set3(const EngObj* t0, int smp0, const EngObj* t1, int smp
 static int eng_upscaler_on(void)
 {
     const int m = rsx_upscale_mode();
-    if (m == RSX_UPSCALE_OFF) return 0;
+    if (m != RSX_UPSCALE_FSR1) return 0;   /* present-path upscaler is FSR 1.0 on Android only (eng_read_scale) */
 #ifndef __ANDROID__
-    if (m == RSX_UPSCALE_FSR1 || m == RSX_UPSCALE_SGSR2) return 0;   /* Android's only (eng_read_scale) */
-#endif
+    return 0;
+#else
     if (rsx_dynres_active()) {
         static int said = 0;
         if (!said) {
@@ -838,6 +838,7 @@ static int eng_upscaler_on(void)
         return 0;
     }
     return m;
+#endif
 }
 
 /* A view of a surface is of the image the surface has now. A target and its
@@ -1055,12 +1056,36 @@ static VkImageAspectFlags eng_ms_aspect(const EngObj* o)
 {
     return o->kind == OBJ_DEPTH ? VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
 }
+/* eng_ms_refresh's pipelines: one a format at the sample count in use, kept
+ * for the twins refreshed every frame. Dropped when the count changes
+ * (eng_ms_apply, the device idle) and at release. Past 16 formats the oldest
+ * goes, the GPU waited for first: a submit of an earlier frame may still use
+ * it (and a new one was made every call before this table had a bound). */
+static struct { VkFormat f; u32 n; VkPipeline pso; } s_ms_rpso[16];
+static u32 s_ms_rpso_n, s_ms_rpso_next;
+static void eng_ms_refresh_pso_release(void)
+{
+    for (u32 i = 0; i < s_ms_rpso_n; i++)
+        if (s_ms_rpso[i].pso) vkDestroyPipeline(s_dev, s_ms_rpso[i].pso, NULL);
+    s_ms_rpso_n = s_ms_rpso_next = 0;
+}
 static VkPipeline eng_ms_refresh_pso(VkFormat f)
 {
-    static struct { VkFormat f; u32 n; VkPipeline pso; } cache[16]; static u32 nc;
-    for (u32 i = 0; i < nc; i++) if (cache[i].f == f && cache[i].n == s_ms_n) return cache[i].pso;
+    for (u32 i = 0; i < s_ms_rpso_n; i++)
+        if (s_ms_rpso[i].f == f && s_ms_rpso[i].n == s_ms_n) return s_ms_rpso[i].pso;
     const VkPipeline pso = eng_helper_pso_n(s_helper_ps_copy, f, (VkSampleCountFlagBits)s_ms_n);
-    if (nc < 16) { cache[nc].f = f; cache[nc].n = s_ms_n; cache[nc].pso = pso; nc++; }
+    if (!pso) return VK_NULL_HANDLE;
+    u32 slot = s_ms_rpso_n;
+    if (slot >= 16) {
+        slot = s_ms_rpso_next++ % 16u;
+        if (s_ms_rpso[slot].pso) {
+            vkDeviceWaitIdle(s_dev);
+            vkDestroyPipeline(s_dev, s_ms_rpso[slot].pso, NULL);
+        }
+    } else {
+        s_ms_rpso_n++;
+    }
+    s_ms_rpso[slot].f = f; s_ms_rpso[slot].n = s_ms_n; s_ms_rpso[slot].pso = pso;
     return pso;
 }
 /* A stale twin: a colour one drawn over with its target, a depth one cleared. */
@@ -1119,6 +1144,7 @@ static VkPipeline eng_pso_ms(u32 pipeline, int cls)
 static void eng_ms_apply(int want)
 {
     vkDeviceWaitIdle(s_dev);
+    eng_ms_refresh_pso_release();   /* one a sample count: the old ones are of no use */
     for (u32 i = 0; i < s_obj_count; i++) eng_ms_drop(&s_obj[i]);
     AcquireSRWLockExclusive(&s_pipe_lock);
     for (u32 i = 0; i < s_pipe_count; i++)
@@ -1383,10 +1409,6 @@ static int eng_pass_of(const EngRecord* r, EngPassOf* p)
     return 1;
 }
 
-/* rsx_vulkan_sgsr2.inc: the scene's depth target, which the draws of the
- * title's view that write depth name (eng_encode_draw below). */
-static u32 s_sgsr2_scene_depth;
-
 static void eng_encode_draw(const EngRecord* r)
 {
     if (eng_rebind()) { st_reset(); s_pass.valid = 0; }
@@ -1409,11 +1431,6 @@ static void eng_encode_draw(const EngRecord* r)
     const u32 nrt = p.nrt;
     EngObj* const z = p.z;
     const EngPipeline* pp = &s_pipe[r->pipeline - 1];
-    /* The scene's depth: the target a draw of the title's view that writes
-     * depth uses. A temporal upscaler reprojects with it (rsx_vulkan_sgsr2.inc);
-     * a shadow map drawn into a corner of a frame-sized target is no part of
-     * the scene, and the view flag leaves those out. */
-    if (r->view && nrt && r->depth && pp->rs.depth_write) s_sgsr2_scene_depth = r->depth;
 
     const EngStage* vs_st = r->vs_cb_bytes ? eng_stage_at(r->vs_cb_off) : NULL;
     const EngStage* fs_st = r->ps_cb_bytes ? eng_stage_at(r->ps_cb_off) : NULL;
@@ -1546,17 +1563,6 @@ static void eng_helper_constants_at(const float* v, u32 n, u32 off)
     s_helper_cb = 1; s_helper_cb_off = off;
 }
 static void eng_helper_constants(const float* v, u32 n) { eng_helper_constants_at(v, n, 0u); }
-/* A whole block -- 32 floats, as SGSR2's 128-byte cbuffer -- at `off`. The
- * slot is 256 bytes: the FSR passes use 0 and 64, so this one is 128. */
-static void eng_helper_constants_at32(const float* v, u32 off)
-{
-    u8* base = s_hdr_cb ? mem_ptr(&s_hdr_cb_mem) : NULL;
-    if (!base) return;
-    float* dst = (float*)(base + s_slot * 256u + off);
-    memset(dst, 0, 128);
-    memcpy(dst, v, 32 * sizeof(float));
-    s_helper_cb = 1; s_helper_cb_off = off;
-}
 
 /* ---- what a rescale keeps of a frame it cannot remake in place -------------
  *
@@ -1755,10 +1761,20 @@ static int eng_swap_rcas_pass(u32 src_h, u32 img_index, const float lvp[4], cons
     if (!src || !pso || img_index >= 8 || !s_swap_view[img_index] || !s_hdr_cb) return 0;
     /* The same rounding as the blit's source offsets (below). */
     const float kx = (float)src->w / lvp[2], ky = (float)src->h / lvp[3];
-    const float sx0 = (float)lroundf((lrect[0] - lvp[0]) * kx);
-    const float sy0 = (float)lroundf((lrect[1] - lvp[1]) * ky);
-    const float sx1 = (float)lroundf((lrect[0] + lrect[2] - lvp[0]) * kx);
-    const float sy1 = (float)lroundf((lrect[1] + lrect[3] - lvp[1]) * ky);
+    float sx0 = (float)lroundf((lrect[0] - lvp[0]) * kx);
+    float sy0 = (float)lroundf((lrect[1] - lvp[1]) * ky);
+    float sx1 = (float)lroundf((lrect[0] + lrect[2] - lvp[0]) * kx);
+    float sy1 = (float)lroundf((lrect[1] + lrect[3] - lvp[1]) * ky);
+    if (lvp[2] > (float)lrect[2] + 1.0f) {
+        const float cx0 = ceilf((lrect[0] - lvp[0]) * kx) + 1.0f;
+        const float cx1 = floorf((lrect[0] + lrect[2] - lvp[0]) * kx) - 1.0f;
+        if (cx1 > cx0 + 1.0f) { sx0 = cx0; sx1 = cx1; }
+    }
+    if (lvp[3] > (float)lrect[3] + 1.0f) {
+        const float cy0 = ceilf((lrect[1] - lvp[1]) * ky) + 1.0f;
+        const float cy1 = floorf((lrect[1] + lrect[3] - lvp[1]) * ky) - 1.0f;
+        if (cy1 > cy0 + 1.0f) { sy0 = cy0; sy1 = cy1; }
+    }
     /* c0: source offset and the blit's scale; c1: the place shown, RCAS's
      * con and the extra sharpening past con=1 (ums, 0 unless the setting's
      * top half asks for it). */
@@ -1829,10 +1845,13 @@ static u32 eng_present_target_fmt(u32* slot, u32 w, u32 h, VkFormat fmt)
     if (o && o->w == w && o->h == h && o->fmt == fmt) return *slot;
     if (o) eng_obj_release(NULL, *slot);
     *slot = eng_image(OBJ_COLOR, fmt, w, h, 1, 1,
-                      VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+                      VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+                      VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
     o = eng_obj(*slot);
     if (!o) return 0;
     o->gw = o->gh = 0;
+    o->pend_clear_c = 1;
+    memset(o->pend_clear_rgba, 0, sizeof o->pend_clear_rgba);
     o->view = make_view(o->img, fmt, VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_COLOR_BIT, 1, 1, k_identity);
     o->att = make_view(o->img, fmt, VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_COLOR_BIT, 1, 1, k_identity);
     return *slot;
@@ -2383,7 +2402,6 @@ static void eng_submit(u32 present_surface, int wait)
     const double enc0 = s_stats_every ? eng_now_ms() : 0.0;
     s_chain_enc = s_chain_n;
     eng_pre_copies(s_copy_n);
-    s_sgsr2_scene_depth = 0;   /* the frame's draws name it again (eng_encode_draw) */
     eng_encode_range(s_fed - s_fed_base, s_rec_count, s_clear_new_n);
     eng_encode_end();
     if (present_surface) {
@@ -2503,7 +2521,7 @@ static void eng_submit(u32 present_surface, int wait)
                 /* (read only with a present-path upscaler on: the setting is
                  * an environment variable, and this runs every frame) */
                 const int up_present = eng_upscaler_on();
-                const int sharp_on = up_present == RSX_UPSCALE_FSR1 || up_present == RSX_UPSCALE_SGSR2;
+                const int sharp_on = up_present == RSX_UPSCALE_FSR1;
                 const float sharp_stops = sharp_on ? rsx_fsr_sharpness_stops() : -1.0f;
                 /* Above half, the swap pass adds a small unsharp mask over the
                  * RCAS neighbours: RCAS's own con is 1 at the setting's top,
@@ -2536,7 +2554,7 @@ static void eng_submit(u32 present_surface, int wait)
                 {
                     const int up = eng_upscaler_on();
                     if (!carried && !s_hdr_on && sharp_stops >= 0.0f && eng_present_merge_on() &&
-                        (up == RSX_UPSCALE_FSR1 || up == RSX_UPSCALE_SGSR2) &&
+                        up == RSX_UPSCALE_FSR1 &&
                         img_index < 8 && s_swap_view[img_index] &&
                         vw <= 16384 && vh <= 16384 &&
                         (src->w < vw || src->h < vh) &&
@@ -2550,35 +2568,6 @@ static void eng_submit(u32 present_surface, int wait)
                     if (eng_fsr1_upscale(shown, vw, vh, &fsr, merge_sharp)) {
                         shown = fsr; fsr1 = 1; sharp_in_swap = merge_sharp;
                     }
-                }
-                /* RSX_UPSCALE=sgsr2: the temporal upscaler -- the frame's depth
-                 * and the view of this frame against the last -- into an image
-                 * of the window's size (rsx_vulkan_sgsr2.inc). A frame larger
-                 * than its place in the window keeps the old path, and so does
-                 * one whose view, depth or history is not there. */
-                int sgsr2 = 0;
-                if (!carried && !fsr1 && !s_hdr_on && eng_upscaler_on() == RSX_UPSCALE_SGSR2 &&
-                    vw <= 16384 && vh <= 16384 && src->w <= vw && src->h <= vh &&
-                    (src->w < vw || src->h < vh)) {
-                    u32 up = 0;
-                    if (eng_sgsr2_upscale(shown, vw, vh, &up, merge_sharp)) {
-                        shown = up; sgsr2 = 1; sharp_in_swap = merge_sharp;
-                    }
-                }
-                { /* The sub-pixel offset the next frame's draws of the view
-                   * take: this frame's when SGSR2 will enlarge it, none
-                   * otherwise (a jittered picture with no upscaler that
-                   * consumes it shimmers). */
-                  /* A camera that has not moved takes no offset either: the
-                   * history is already resolved, and the offset is what makes
-                   * the interface -- which the title draws at the frame's own
-                   * pixels, without one -- crawl a little as the taps under
-                   * its edges move. Stillness comes back as motion does. */
-                  const int want = !s_hdr_on && eng_upscaler_on() == RSX_UPSCALE_SGSR2 &&
-                                   s_sgsr2_still < 6 &&
-                                   src->w < vw && src->h < vh && vw && vh;
-                  eng_sgsr2_jitter(src->w, src->h, vw, vh, want);
-                  (void)sgsr2;
                 }
                 if (s_hdr_on && s_present_hdr_pso && vw <= 16384 && vh <= 16384) {
                     /* RSX_HDR: the HDR pass -- decoded, area-averaged, the
@@ -2604,7 +2593,7 @@ static void eng_submit(u32 present_surface, int wait)
                     if (ar2) { eng_present_pass(s_area_pso, shown, ar2); shown = ar2; }
                 }
                 VkImageLayout sl = VK_IMAGE_LAYOUT_UNDEFINED;
-                if (sharp_in_swap && (fsr1 || sgsr2) &&
+                if (sharp_in_swap && fsr1 &&
                     eng_swap_rcas_pass(shown, img_index, lvp, lrect, part,
                                        exp2f(-sharp_stops), sharp_ums, &sl)) {
                     /* The upscaler's output, sharpened as it goes into the
@@ -2623,14 +2612,29 @@ static void eng_submit(u32 present_surface, int wait)
                     }
                     /* lrect, in the source's pixels */
                     const float kx = (float)src->w / lvp[2], ky = (float)src->h / lvp[3];
+                    const float fx0 = (lrect[0] - lvp[0]) * kx, fy0 = (lrect[1] - lvp[1]) * ky;
+                    const float fx1 = (lrect[0] + lrect[2] - lvp[0]) * kx, fy1 = (lrect[1] + lrect[3] - lvp[1]) * ky;
+                    int32_t sx0 = (int32_t)(fx0 + 0.5f), sy0 = (int32_t)(fy0 + 0.5f);
+                    int32_t sx1 = (int32_t)(fx1 + 0.5f), sy1 = (int32_t)(fy1 + 0.5f);
+                    if (lvp[2] > (float)lrect[2] + 1.0f) {
+                        const int32_t cx0 = (int32_t)ceilf(fx0);
+                        const int32_t cx1 = (int32_t)floorf(fx1);
+                        if (cx1 > cx0) { sx0 = cx0; sx1 = cx1; }
+                    }
+                    if (lvp[3] > (float)lrect[3] + 1.0f) {
+                        const int32_t cy0 = (int32_t)ceilf(fy0);
+                        const int32_t cy1 = (int32_t)floorf(fy1);
+                        if (cy1 > cy0) { sy0 = cy0; sy1 = cy1; }
+                    }
+                    if (sx0 < 0) sx0 = 0;
+                    if (sy0 < 0) sy0 = 0;
+                    if (sx1 > (int32_t)src->w) sx1 = (int32_t)src->w;
+                    if (sy1 > (int32_t)src->h) sy1 = (int32_t)src->h;
                     VkImageBlit bl = {0};
                     bl.srcSubresource.aspectMask = bl.dstSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
                     bl.srcSubresource.layerCount = bl.dstSubresource.layerCount = 1;
-                    bl.srcOffsets[0].x = (int32_t)((lrect[0] - lvp[0]) * kx + 0.5f);
-                    bl.srcOffsets[0].y = (int32_t)((lrect[1] - lvp[1]) * ky + 0.5f);
-                    bl.srcOffsets[1].x = (int32_t)((lrect[0] + lrect[2] - lvp[0]) * kx + 0.5f);
-                    bl.srcOffsets[1].y = (int32_t)((lrect[1] + lrect[3] - lvp[1]) * ky + 0.5f);
-                    bl.srcOffsets[1].z = 1;
+                    bl.srcOffsets[0].x = sx0; bl.srcOffsets[0].y = sy0;
+                    bl.srcOffsets[1].x = sx1; bl.srcOffsets[1].y = sy1; bl.srcOffsets[1].z = 1;
                     bl.dstOffsets[0].x = lrect[0]; bl.dstOffsets[0].y = lrect[1];
                     bl.dstOffsets[1].x = lrect[0] + lrect[2]; bl.dstOffsets[1].y = lrect[1] + lrect[3]; bl.dstOffsets[1].z = 1;
                     vkCmdBlitImage(s_cmd, src->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, s_swap_img[img_index],
@@ -3002,7 +3006,6 @@ static void eng_present(void* user, u32 surface)
     /* "two sizes": the frame may be the buffer's frame-size image */
     eng_two_presenting(surface);
     const u32 frame = eng_frame_handle(surface);
-    s_sgsr2_present++;
     { const u32 oslot = eng_dc_slot(surface);
       const EngObj* sf = eng_owner(frame);
       eng_present_note(oslot);   /* a rescale keeps its image (eng_carry_put) */
@@ -3783,6 +3786,8 @@ static int eng_init_device(void)
     VkPhysicalDeviceFeatures2 e2 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 };
     e2.pNext = &e12; e12.pNext = &e13; e13.pNext = (s_has_maint5 && fm5.maintenance5) ? &em5 : NULL;
     e13.dynamicRendering = VK_TRUE;
+    /* Out-of-bounds texelFetch (e.g., FSR 3 edge taps) returns (0,0,0,0) instead of undefined values. */
+    e13.robustImageAccess = f13.robustImageAccess;
     e12.timelineSemaphore = VK_TRUE;
     e12.samplerMirrorClampToEdge = f12.samplerMirrorClampToEdge;
     em5.maintenance5 = fm5.maintenance5;
@@ -4087,6 +4092,7 @@ static void eng_shutdown(void* user)
     free(s_late_ring); s_late_ring = NULL; s_late_on = -1;
     if (s_dev) vkDeviceWaitIdle(s_dev);
     eng_qa_stop();   /* the GPU is idle: what it holds lands, then it ends */
+    for (int i = 0; i < 4; i++) eng_carry_free(i);   /* (the frames a rescale kept; the trash takes them) */
     eng_trash_flush();
     eng_copy_psos_free();
     eng_views_collect();
@@ -4098,6 +4104,7 @@ static void eng_shutdown(void* user)
             if (s_pipe[i].pso1[k]) vkDestroyPipeline(s_dev, s_pipe[i].pso1[k], NULL);
             if (s_pipe[i].psoh[k]) vkDestroyPipeline(s_dev, s_pipe[i].psoh[k], NULL);
             if (s_pipe[i].pso2[k]) vkDestroyPipeline(s_dev, s_pipe[i].pso2[k], NULL);
+            if (s_pipe[i].psoms[k]) vkDestroyPipeline(s_dev, s_pipe[i].psoms[k], NULL);
             if (s_pipe[i].vel_pso[k]) vkDestroyPipeline(s_dev, s_pipe[i].vel_pso[k], NULL);
         }
         free(s_pipe[i].ps_plain);
@@ -4117,6 +4124,7 @@ static void eng_shutdown(void* user)
     for (int i = 0; i < ENG_MAX_SUBMITS; i++) { free(s_sub[i].q_vis); free(s_sub[i].reports); memset(&s_sub[i], 0, sizeof s_sub[i]); }
     s_vs_cb_seq = ~0u; s_vis_npending = 0; s_fallback_n = 0;
     s_up_z_obj = s_mv_obj = s_hist_obj[0] = s_hist_obj[1] = s_up_in_obj = s_up_out_obj = s_om_obj = 0;   /* (destroyed above) */
+    eng_sgsr2_reset_handles();
     s_vel_pend_n = 0;
     s_active = 0;
 }
@@ -4295,6 +4303,7 @@ static void eng_release_device(void)
     if (s_dev) {
         eng_warmup_stop();
         vkDeviceWaitIdle(s_dev);
+        eng_ms_refresh_pso_release();   /* (the MSAA refresh's pipelines: the device is idle) */
         eng_pc_saver_stop();
         if (s_pipeline_cache) {
             AcquireSRWLockExclusive(&s_pc_lock);
@@ -4435,7 +4444,9 @@ int rsx_vulkan_engine_init(u32 width, u32 height, const char* title)
             s_win_w, s_win_h, s_vsync, s_scale, sc_dim(s_width), sc_dim(s_height));
     if (s_split)
         fprintf(stderr, "[RSX vulkan] upscaling: %s, the scene at x%.3g, the frame at x%.3g%s\n",
-                s_up_mode == RSX_UPSCALE_FSR3 ? "FSR 3.1" : s_up_mode == RSX_UPSCALE_TAA ? "the engine's own accumulation"
+                s_up_mode == RSX_UPSCALE_FSR3 ? "FSR 3.1"
+                : s_up_mode == RSX_UPSCALE_SGSR2 ? "SGSR2"
+                : s_up_mode == RSX_UPSCALE_TAA ? "the engine's own accumulation"
                 : "a filtered enlargement", (double)s_scale, (double)s_out_scale,
                 g_rsx_motion_on ? ", each surface's own motion" : "");
     /* the listed pipelines, built while the game boots (rsx_vulkan_engine.c) */
@@ -4626,6 +4637,7 @@ static void eng_display_reload(void)
     s_display = DISP_BORDERLESS; eng_screen_size(&s_win_w, &s_win_h);
 #endif
     if (s_props.limits.maxUniformBufferRange < ENG_VEL_RANGE) g_rsx_motion_on = 0;   /* (as at the start: eng_two_init) */
+    if (s_up_mode != omode) eng_up_fsr3_drop();   /* FSR 3.1's context is not kept for another mode (or none) */
     if (s_scale != os || s_out_scale != oos || s_split != osplit || s_up_mode != omode) eng_rescale();
     if (s_split && s_up_mode >= RSX_UPSCALE_TAA) eng_up_passes_ready();
     if ((u32)eng_ms_want() != s_ms_n) eng_ms_apply(eng_ms_want());
