@@ -146,20 +146,3 @@ static u32 eng_fsr1_upscale(u32 src_handle, u32 dst_w, u32 dst_h, u32* out_handl
     *out_handle = tb;
     return tb;
 }
-
-/* RCAS alone over an image of any size, for an upscaler that has no
- * sharpening of its own (SGSR2): `src_h` into a present target `w` x `h`
- * of the same size, which is returned; 0 when it cannot (the caller keeps
- * its own image, unsharpened). */
-static u32 eng_fsr1_sharpen(u32 src_h, u32 w, u32 h, u32* slot)
-{
-    const EngObj* src = eng_owner(src_h);
-    if (!src || !w || !h || !eng_fsr1_pipelines(src->fmt)) return 0;
-    const u32 dst = eng_present_target_fmt(slot, w, h, src->fmt);
-    if (!dst) return 0;
-    float ec[16], rc[16];
-    eng_fsr1_constants(src->w, src->h, w, h, ec, rc);
-    eng_helper_constants_at(rc, 16, 64u);
-    eng_present_pass(s_fsr1_rcas_pso, src_h, dst);
-    return dst;
-}

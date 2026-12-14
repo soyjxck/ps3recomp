@@ -31,6 +31,7 @@ cbuffer Sgsr2Params : register(b1) {
     float  minLerpContribution;// 2-pass history weight floor (0.3 when still)
     float  reset;              // 1: drop the history
     uint   bSameCamera;        // camera unchanged since the last frame
+    float4 activeBounds;       // inclusive active scene bounds (ax0, ay0, ax1, ay1)
 };
 
 Texture2D<float4> PrevOutput  : register(t0);   // last frame's output, outputSize
@@ -50,8 +51,16 @@ static float FastLanczos(float base) {
     const float y2 = y * y;
     return (0.75 * y + y2) * y2;
 }
+static int2 ActiveMin() {
+    return (activeBounds.z > activeBounds.x && activeBounds.w > activeBounds.y)
+         ? int2(activeBounds.xy) : int2(0, 0);
+}
+static int2 ActiveMax() {
+    return (activeBounds.z > activeBounds.x && activeBounds.w > activeBounds.y)
+         ? int2(activeBounds.zw) : int2(renderSize) - 1;
+}
 static int2 ClampTap(int2 p) {
-    return clamp(p, int2(0, 0), int2(renderSize) - 1);
+    return clamp(p, ActiveMin(), ActiveMax());
 }
 
 float4 main(VSOut i) : SV_Target {
@@ -60,9 +69,11 @@ float4 main(VSOut i) : SV_Target {
 
     const float2 uv = i.uv;
     const float2 jitterUv = clamp(uv + jitterOffset * renderSizeRcp, 0.0, 1.0);
-    const int2 inputPos = int2(jitterUv * renderSize);
+    const int2 inputPos = ClampTap(int2(jitterUv * renderSize));
 
-    const float3 mda = MotionDepth.SampleLevel(PointClamp, jitterUv, 0.0).xyz;
+    const float2 mdaUv = clamp(jitterUv, (float2(ActiveMin()) + 0.5) * renderSizeRcp,
+                                         (float2(ActiveMax()) + 0.5) * renderSizeRcp);
+    const float3 mda = MotionDepth.SampleLevel(PointClamp, mdaUv, 0.0).xyz;
     const float2 motion = mda.xy;
     const float depthfactor = mda.z;
 

@@ -1512,6 +1512,7 @@ static int s_frame_video;        /* the frame has drawn a movie's picture */
 void rsx_present_set_content_aspect(float aspect) { s_content_aspect = aspect; }
 void rsx_present_set_screen_aspect(float aspect) { s_screen_aspect = aspect; }
 float rsx_present_window_aspect(void) { return s_window_aspect; }
+double rsx_present_content_aspect(void) { return (double)s_content_aspect; }
 
 /* the host's overlay (rsx_draw_engine.h) */
 static rsx_overlay_fn volatile s_overlay_fn;
@@ -1570,9 +1571,26 @@ static void present_layout_calc(float fw, float fh, float ww, float wh, float vp
     present_fit(ca, 0.0f, 0.0f, fw, fh, pic);
     /* ... as big as the screen takes it, in its middle. */
     present_fit(ca, scr[0], scr[1], scr[2], scr[3], dst);
-    const float k = dst[2] / pic[2];
-    vp[0] = dst[0] - pic[0] * k; vp[1] = dst[1] - pic[1] * k;
-    vp[2] = fw * k; vp[3] = fh * k;
+    /* When content is letterboxed/pillarboxed inside a pixel-sized frame
+     * (skip normalized 1.0f calls from rsx_present_window_to_frame), inset pic
+     * past the fractional 0.5px boundary (e.g. 72.5 -> 73.5..646.5 in 1280x720)
+     * so OFF / FSR 1 linear blits never sample the bar row 72. */
+    if (fw > 16.0f && fh > 16.0f && ca != fa) {
+        if (ca > fa) {
+            const float pad = 0.5f * (fh / 720.0f);
+            const float y0 = ceilf(pic[1] + pad) + 0.5f;
+            const float y1 = floorf(pic[1] + pic[3] - pad) - 0.5f;
+            if (y1 > y0 + 1.0f) { pic[1] = y0; pic[3] = y1 - y0; }
+        } else {
+            const float pad = 0.5f * (fw / 1280.0f);
+            const float x0 = ceilf(pic[0] + pad) + 0.5f;
+            const float x1 = floorf(pic[0] + pic[2] - pad) - 0.5f;
+            if (x1 > x0 + 1.0f) { pic[0] = x0; pic[2] = x1 - x0; }
+        }
+    }
+    const float kx = dst[2] / pic[2], ky = dst[3] / pic[3];
+    vp[0] = dst[0] - pic[0] * kx; vp[1] = dst[1] - pic[1] * ky;
+    vp[2] = fw * kx; vp[3] = fh * ky;
 }
 
 int rsx_present_layout(u32 fw, u32 fh, u32 ww, u32 wh, float vp[4], int rect[4])
