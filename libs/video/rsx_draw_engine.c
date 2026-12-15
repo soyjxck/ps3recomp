@@ -1857,7 +1857,9 @@ static int eng_movie_row_black(const u8* row, u32 w)
         if (v > maxv) maxv = v;
         sum += v;
     }
-    return maxv <= 34u && sum <= (u64)19u * w;
+    /* Allow lifted black bars at Y=30..31 (observed in M1040_E0010.BIK and
+     * M5120_E0900.BIK; verified across all 95 .bik files). */
+    return maxv <= 42u && sum <= (u64)33u * w;
 }
 static void eng_movie_commit(eng_movie_crop* m, u32 top, u32 bot)
 {
