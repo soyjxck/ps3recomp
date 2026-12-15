@@ -1627,24 +1627,16 @@ int rsx_present_movie_picture(float rect[4])
 /* A movie with its baked bars cut is on screen (this or the last frame):
  * on a wider view the HUD's fit stays inside the cropped picture so neither
  * top nor bottom elements are clipped. */
-int rsx_present_movie_crop_active(void)
+int rsx_present_movie_band(float* top, float* bottom)
 {
     float x0, y0, x1, y1;
-    return movie_crop_wide() &&
-           (__atomic_load_n(&s_frame_video, __ATOMIC_ACQUIRE) ||
-            __atomic_load_n(&s_last_present_video, __ATOMIC_ACQUIRE)) &&
-           eng_movie_snapshot(&x0, &y0, &x1, &y1);
-}
-/* The cropped picture's top and bottom rows in the title's 1280x720 frame. */
-float rsx_present_movie_top(void)
-{
-    float x0, y0, x1, y1;
-    return eng_movie_effective_bounds(&x0, &y0, &x1, &y1) ? y0 * 720.0f : 0.0f;
-}
-float rsx_present_movie_bottom(void)
-{
-    float x0, y0, x1, y1;
-    return eng_movie_effective_bounds(&x0, &y0, &x1, &y1) ? y1 * 720.0f : 720.0f;
+    if (!movie_crop_wide() ||
+        !(__atomic_load_n(&s_frame_video, __ATOMIC_ACQUIRE) ||
+          __atomic_load_n(&s_last_present_video, __ATOMIC_ACQUIRE)) ||
+        !eng_movie_effective_bounds(&x0, &y0, &x1, &y1)) return 0;
+    *top = y0 * 720.0f;
+    *bottom = y1 * 720.0f;
+    return 1;
 }
 
 /* the host's overlay (rsx_draw_engine.h) */
@@ -1982,7 +1974,8 @@ static u32 eng_texture_upload(u32 location, u32 offset, u32 fmt, u32 w, u32 h,
     /* A stand-in may have another size and format: never rewritten in place. */
     if (s_upload_standin) into = 0;
     /* A decoded Bink movie's Y plane: its baked black bars, for the present. */
-    if ((fmt & 0x9Fu) == 0x81u && !cube && depth <= 1 && levels <= 1)
+    if (!s_upload_standin && (fmt & 0x9Fu) == 0x81u && !cube && depth <= 1 && levels <= 1 &&
+        (u64)(pitch ? pitch : w) * h <= span)
         eng_movie_plane_sample(w, h, pitch, src);
 
     rsx_tex_level lv[RSX_MAX_TEXTURE_LEVELS];
