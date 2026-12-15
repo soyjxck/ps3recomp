@@ -443,13 +443,9 @@ double rsx_present_content_aspect(void);
  * with baked black bars cut away, as fractions of the frame (x, y, w, h); 0
  * otherwise. Any thread. */
 int rsx_present_movie_picture(float rect[4]);
-/* Whether a movie with baked bars cut is on screen (this or the last frame).
- * Any thread. */
-int rsx_present_movie_crop_active(void);
-/* The cropped picture's top and bottom rows in the title's 1280x720 frame
- * (0 and 720 when none). Any thread. */
-float rsx_present_movie_top(void);
-float rsx_present_movie_bottom(void);
+/* Visible movie band in 720-line HUD coordinates, this or the last frame.
+ * Returns zero without writing the bounds if uncropped. Any thread. */
+int rsx_present_movie_band(float* top, float* bottom);
 
 /* A host overlay over each frame presented to the window: the port's own UI
  * (a trophy pop-up, a menu) drawn by the port with the backend's own objects,
