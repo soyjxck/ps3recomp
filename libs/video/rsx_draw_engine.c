@@ -1509,10 +1509,143 @@ static volatile float s_content_aspect, s_screen_aspect, s_window_aspect;
 static volatile float s_frame_aspect;   /* the last frame presented: its width over its height */
 static unsigned s_frame_draws;   /* the frame's so far */
 static int s_frame_video;        /* the frame has drawn a movie's picture */
+static int s_last_present_video; /* the last presented frame was a movie's */
+
+/* Cross-thread snapshot of the committed movie crop (seqlock: odd = writer
+ * updating, even = stable). Only the RSX thread writes s_movie and
+ * s_movie_pub; PPU and encode threads read via eng_movie_snapshot(). */
+typedef struct {
+    u32 valid;
+    u32 x0, y0, x1, y1;     /* float bit-patterns */
+} eng_movie_pub;
+static u32 s_movie_seq;
+static eng_movie_pub s_movie_pub;
+
+static u32 eng_movie_f2u(float f) { u32 u; memcpy(&u, &f, 4); return u; }
+static float eng_movie_u2f(u32 u) { float f; memcpy(&f, &u, 4); return f; }
+
+/* A movie's picture in its frame: most of the title's Bink videos are
+ * 1280x720 with a 2.37:1 picture in rows 54..593 and baked black bars above
+ * and below. The plane upload measures the bars from the decoded Y plane
+ * (8-bit, 640 wide and 480 high and up -- Bink's colour planes are 640x360)
+ * and keeps the rect for the movie; the present cuts the bars away and fits
+ * the picture to the screen's height (the sides crop when it is wider than
+ * the screen, or get bars when narrower). */
+typedef struct {
+    int have;               /* a luma plane's geometry was seen */
+    int valid;              /* x0..y1 are the picture's rect, fractions of the plane */
+    unsigned n;             /* frames the candidate has held */
+    u32 w, h;               /* luma plane, pixels */
+    u32 top, bot;           /* the crop's bars, rows */
+    u32 ctop, cbot;         /* the candidate's bars */
+    float x0, y0, x1, y1;
+    u32 last_upload;        /* g.frames when the luma plane last uploaded */
+    u32 novideo;            /* presents since a frame drew a movie */
+    u32 nobars;             /* frames in a row with picture at both edges */
+    u32 less;               /* frames in a row with picture where the crop's bars are */
+} eng_movie_crop;
+static eng_movie_crop s_movie;
+
+static void eng_movie_publish(void)
+{
+    const u32 seq = __atomic_load_n(&s_movie_seq, __ATOMIC_RELAXED);
+    __atomic_store_n(&s_movie_seq, seq + 1u, __ATOMIC_RELAXED);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    __atomic_store_n(&s_movie_pub.valid, (u32)(s_movie.valid ? 1u : 0u), __ATOMIC_RELAXED);
+    __atomic_store_n(&s_movie_pub.x0, eng_movie_f2u(s_movie.x0), __ATOMIC_RELAXED);
+    __atomic_store_n(&s_movie_pub.y0, eng_movie_f2u(s_movie.y0), __ATOMIC_RELAXED);
+    __atomic_store_n(&s_movie_pub.x1, eng_movie_f2u(s_movie.x1), __ATOMIC_RELAXED);
+    __atomic_store_n(&s_movie_pub.y1, eng_movie_f2u(s_movie.y1), __ATOMIC_RELAXED);
+    __atomic_store_n(&s_movie_seq, seq + 2u, __ATOMIC_RELEASE);
+}
+
+static int eng_movie_snapshot(float* x0, float* y0, float* x1, float* y1)
+{
+    for (;;) {
+        const u32 s0 = __atomic_load_n(&s_movie_seq, __ATOMIC_ACQUIRE);
+        if (s0 & 1u) continue;
+        const u32 valid = __atomic_load_n(&s_movie_pub.valid, __ATOMIC_RELAXED);
+        const u32 bx0 = __atomic_load_n(&s_movie_pub.x0, __ATOMIC_RELAXED);
+        const u32 by0 = __atomic_load_n(&s_movie_pub.y0, __ATOMIC_RELAXED);
+        const u32 bx1 = __atomic_load_n(&s_movie_pub.x1, __ATOMIC_RELAXED);
+        const u32 by1 = __atomic_load_n(&s_movie_pub.y1, __ATOMIC_RELAXED);
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        const u32 s1 = __atomic_load_n(&s_movie_seq, __ATOMIC_RELAXED);
+        if (s0 == s1) {
+            if (!valid) return 0;
+            *x0 = eng_movie_u2f(bx0);
+            *y0 = eng_movie_u2f(by0);
+            *x1 = eng_movie_u2f(bx1);
+            *y1 = eng_movie_u2f(by1);
+            return 1;
+        }
+    }
+}
+
+/* Effective movie picture bounds in normalized [0, 1] frame coordinates.
+ * In Drakengard 3, Bink cutscenes have an asymmetric baked letterbox
+ * (y0 ~ 54/720, y1 ~ 594/720) because the native Bink player draws 1-2 lines
+ * of subtitles directly inside the bottom baked black bar (y ~ 610..655).
+ * When cropping a movie with a large bottom bar, keep y0 and clamp y1 up to
+ * at least 660/720 so the subtitle band stays completely visible. */
+static int eng_movie_effective_bounds(float* x0, float* y0, float* x1, float* y1)
+{
+    if (!eng_movie_snapshot(x0, y0, x1, y1)) return 0;
+    if (1.0f - *y1 > 0.10f && *y1 < 660.0f / 720.0f)
+        *y1 = 660.0f / 720.0f;
+    return 1;
+}
+
 void rsx_present_set_content_aspect(float aspect) { s_content_aspect = aspect; }
 void rsx_present_set_screen_aspect(float aspect) { s_screen_aspect = aspect; }
 float rsx_present_window_aspect(void) { return s_window_aspect; }
 double rsx_present_content_aspect(void) { return (double)s_content_aspect; }
+/* The shape of the screen the present fits the frame into. */
+static float present_screen_aspect(void)
+{
+    return s_screen_aspect > 0.0f ? s_screen_aspect : s_window_aspect;
+}
+/* A movie's baked bars are cut away and its picture fitted to the screen's
+ * height only on a screen wider than 16:9 (the ultrawide view). On a 16:9
+ * or narrower screen the title's whole-frame fit is kept: fitting the
+ * 2.37:1 picture there would crop a quarter of its width off each side. */
+static int movie_crop_wide(void)
+{
+    return present_screen_aspect() > 16.0f / 9.0f + 0.001f;
+}
+int rsx_present_movie_picture(float rect[4])
+{
+    float x0, y0, x1, y1;
+    if (!__atomic_load_n(&s_frame_video, __ATOMIC_ACQUIRE) ||
+        !movie_crop_wide() ||
+        !eng_movie_effective_bounds(&x0, &y0, &x1, &y1))
+        return 0;
+    rect[0] = x0; rect[1] = y0;
+    rect[2] = x1 - x0; rect[3] = y1 - y0;
+    return 1;
+}
+/* A movie with its baked bars cut is on screen (this or the last frame):
+ * on a wider view the HUD's fit stays inside the cropped picture so neither
+ * top nor bottom elements are clipped. */
+int rsx_present_movie_crop_active(void)
+{
+    float x0, y0, x1, y1;
+    return movie_crop_wide() &&
+           (__atomic_load_n(&s_frame_video, __ATOMIC_ACQUIRE) ||
+            __atomic_load_n(&s_last_present_video, __ATOMIC_ACQUIRE)) &&
+           eng_movie_snapshot(&x0, &y0, &x1, &y1);
+}
+/* The cropped picture's top and bottom rows in the title's 1280x720 frame. */
+float rsx_present_movie_top(void)
+{
+    float x0, y0, x1, y1;
+    return eng_movie_effective_bounds(&x0, &y0, &x1, &y1) ? y0 * 720.0f : 0.0f;
+}
+float rsx_present_movie_bottom(void)
+{
+    float x0, y0, x1, y1;
+    return eng_movie_effective_bounds(&x0, &y0, &x1, &y1) ? y1 * 720.0f : 720.0f;
+}
 
 /* the host's overlay (rsx_draw_engine.h) */
 static rsx_overlay_fn volatile s_overlay_fn;
@@ -1551,41 +1684,72 @@ static void present_layout_calc(float fw, float fh, float ww, float wh, float vp
     const float sa = s_screen_aspect > 0.0f ? s_screen_aspect : wa;
     float scr[4];
     present_fit(sa, 0.0f, 0.0f, ww, wh, scr);
-    /* The picture: the view the title boxed to the content's shape, its
-     * bars left out, or the whole frame ... */
-    float ca = s_content_aspect;
-    const float cr = ca / fa;
-    if (!(ca > 0.0f) || (cr > 0.99f && cr < 1.01f) || s_frame_video) ca = fa;
-    if (log_it) { /* RSX_PRESENT_LAYOUT_LOG=1: each change of what is shown */
-        static int log = -1;
-        static float last_ca = -1.0f, last_sa = -1.0f;
-        static unsigned n;
-        if (log < 0) log = getenv("RSX_PRESENT_LAYOUT_LOG") ? 1 : 0;
-        n++;
-        if (log && (ca != last_ca || sa != last_sa))
-            fprintf(stderr, "[present] #%u: showing %.4f (content %.4f, movie %d), screen %.4f, window %ux%u\n",
-                    n, ca, s_content_aspect, s_frame_video, sa, (unsigned)ww, (unsigned)wh);
-        last_ca = ca; last_sa = sa;
-    }
     float pic[4];
-    present_fit(ca, 0.0f, 0.0f, fw, fh, pic);
-    /* ... as big as the screen takes it, in its middle. */
-    present_fit(ca, scr[0], scr[1], scr[2], scr[3], dst);
-    /* When content is letterboxed/pillarboxed inside a pixel-sized frame
-     * (skip normalized 1.0f calls from rsx_present_window_to_frame), inset pic
-     * past the fractional 0.5px boundary (e.g. 72.5 -> 73.5..646.5 in 1280x720)
-     * so OFF / FSR 1 linear blits never sample the bar row 72. */
-    if (fw > 16.0f && fh > 16.0f && ca != fa) {
-        if (ca > fa) {
-            const float pad = 0.5f * (fh / 720.0f);
-            const float y0 = ceilf(pic[1] + pad) + 0.5f;
-            const float y1 = floorf(pic[1] + pic[3] - pad) - 0.5f;
-            if (y1 > y0 + 1.0f) { pic[1] = y0; pic[3] = y1 - y0; }
-        } else {
-            const float pad = 0.5f * (fw / 1280.0f);
-            const float x0 = ceilf(pic[0] + pad) + 0.5f;
-            const float x1 = floorf(pic[0] + pic[2] - pad) - 0.5f;
-            if (x1 > x0 + 1.0f) { pic[0] = x0; pic[2] = x1 - x0; }
+    float mx0 = 0.0f, my0 = 0.0f, mx1 = 0.0f, my1 = 0.0f;
+    const int frame_vid = __atomic_load_n(&s_frame_video, __ATOMIC_ACQUIRE);
+    int mov = frame_vid && movie_crop_wide() &&
+              eng_movie_effective_bounds(&mx0, &my0, &mx1, &my1);
+    if (mov) {
+        pic[0] = mx0 * fw; pic[1] = my0 * fh;
+        pic[2] = (mx1 - mx0) * fw;
+        pic[3] = (my1 - my0) * fh;
+        if (!(pic[2] > 0.0f) || !(pic[3] > 0.0f)) mov = 0;
+    }
+    if (mov) {
+        /* The movie's picture, its baked bars cut away, on the screen's
+         * height: wider than the screen crops the sides, narrower gets
+         * side bars. */
+        const float pa = pic[2] / pic[3];
+        dst[3] = scr[3];
+        dst[2] = scr[3] * pa;
+        dst[0] = scr[0] + (scr[2] - dst[2]) * 0.5f;
+        dst[1] = scr[1];
+        if (log_it) { /* RSX_PRESENT_LAYOUT_LOG=1: each change of what is shown */
+            static int log = -1;
+            static float last_pa = -1.0f, last_sa = -1.0f;
+            static unsigned n;
+            if (log < 0) log = getenv("RSX_PRESENT_LAYOUT_LOG") ? 1 : 0;
+            if (log && (pa != last_pa || sa != last_sa))
+                fprintf(stderr, "[present] #%u: movie picture %.4f:1 (rows %.0f..%.0f of %.0f), screen %.4f, window %ux%u\n",
+                        n++, pa, pic[1], pic[1] + pic[3], fh, sa, (unsigned)ww, (unsigned)wh);
+            last_pa = pa; last_sa = sa;
+        }
+    } else {
+        /* The picture: the view the title boxed to the content's shape, its
+         * bars left out, or the whole frame ... */
+        float ca = s_content_aspect;
+        const float cr = ca / fa;
+        if (!(ca > 0.0f) || (cr > 0.99f && cr < 1.01f) || frame_vid) ca = fa;
+        if (log_it) {
+            static int log = -1;
+            static float last_ca = -1.0f, last_sa = -1.0f;
+            static unsigned n;
+            if (log < 0) log = getenv("RSX_PRESENT_LAYOUT_LOG") ? 1 : 0;
+            n++;
+            if (log && (ca != last_ca || sa != last_sa))
+                fprintf(stderr, "[present] #%u: showing %.4f (content %.4f, movie %d), screen %.4f, window %ux%u\n",
+                        n, ca, s_content_aspect, frame_vid, sa, (unsigned)ww, (unsigned)wh);
+            last_ca = ca; last_sa = sa;
+        }
+        present_fit(ca, 0.0f, 0.0f, fw, fh, pic);
+        /* ... as big as the screen takes it, in its middle. */
+        present_fit(ca, scr[0], scr[1], scr[2], scr[3], dst);
+        /* When content is letterboxed/pillarboxed inside a pixel-sized frame
+         * (skip normalized 1.0f calls from rsx_present_window_to_frame), inset pic
+         * past the fractional 0.5px boundary (e.g. 72.5 -> 73.5..646.5 in 1280x720)
+         * so OFF / FSR 1 linear blits never sample the bar row 72. */
+        if (fw > 16.0f && fh > 16.0f && ca != fa) {
+            if (ca > fa) {
+                const float pad = 0.5f * (fh / 720.0f);
+                const float y0 = ceilf(pic[1] + pad) + 0.5f;
+                const float y1 = floorf(pic[1] + pic[3] - pad) - 0.5f;
+                if (y1 > y0 + 1.0f) { pic[1] = y0; pic[3] = y1 - y0; }
+            } else {
+                const float pad = 0.5f * (fw / 1280.0f);
+                const float x0 = ceilf(pic[0] + pad) + 0.5f;
+                const float x1 = floorf(pic[0] + pic[2] - pad) - 0.5f;
+                if (x1 > x0 + 1.0f) { pic[0] = x0; pic[2] = x1 - x0; }
+            }
         }
     }
     const float kx = dst[2] / pic[2], ky = dst[3] / pic[3];
@@ -1602,10 +1766,25 @@ int rsx_present_layout(u32 fw, u32 fh, u32 ww, u32 wh, float vp[4], int rect[4])
     s_frame_aspect = (float)fw / (float)fh;
     float dst[4];
     present_layout_calc((float)fw, (float)fh, (float)ww, (float)wh, vp, dst, 1);
-    rect[0] = (int)(dst[0] + 0.5f); rect[1] = (int)(dst[1] + 0.5f);
-    rect[2] = (int)(dst[0] + dst[2] + 0.5f) - rect[0]; rect[3] = (int)(dst[1] + dst[3] + 0.5f) - rect[1];
-    if (rect[2] > (int)ww) rect[2] = (int)ww;
-    if (rect[3] > (int)wh) rect[3] = (int)wh;
+    /* The part of the window the frame lands in: the destination rect's
+     * intersection with the window (a movie picture fitted to the screen's
+     * height is wider than the window and its sides are cropped). */
+    float x0 = dst[0] < 0.0f ? 0.0f : dst[0];
+    float y0 = dst[1] < 0.0f ? 0.0f : dst[1];
+    float x1 = dst[0] + dst[2] > (float)ww ? (float)ww : dst[0] + dst[2];
+    float y1 = dst[1] + dst[3] > (float)wh ? (float)wh : dst[1] + dst[3];
+    if (!(x1 > x0)) x1 = x0;
+    if (!(y1 > y0)) y1 = y0;
+    rect[0] = (int)(x0 + 0.5f); rect[1] = (int)(y0 + 0.5f);
+    rect[2] = (int)(x1 + 0.5f) - rect[0]; rect[3] = (int)(y1 + 0.5f) - rect[1];
+    if (rect[0] < 0) { rect[2] += rect[0]; rect[0] = 0; }
+    if (rect[1] < 0) { rect[3] += rect[1]; rect[1] = 0; }
+    if (rect[0] > (int)ww) rect[0] = (int)ww;
+    if (rect[1] > (int)wh) rect[1] = (int)wh;
+    if (rect[0] + rect[2] > (int)ww) rect[2] = (int)ww - rect[0];
+    if (rect[1] + rect[3] > (int)wh) rect[3] = (int)wh - rect[1];
+    if (rect[2] < 0) rect[2] = 0;
+    if (rect[3] < 0) rect[3] = 0;
     return rect[0] || rect[1] || rect[2] != (int)ww || rect[3] != (int)wh;
 }
 
@@ -1650,6 +1829,136 @@ static int eng_standin_ask(u32 fmt, u32 w, u32 h, u32 levels, const u8* src,
            sub->w <= ENG_MAX_TEX_DIM && sub->h <= ENG_MAX_TEX_DIM;
 }
 
+/* RSX_PRESENT_LAYOUT_LOG=1: the present and the movie crop say what they
+ * find. */
+static int present_crop_log_on(void)
+{
+    static int on = -1;
+    if (on < 0) on = getenv("RSX_PRESENT_LAYOUT_LOG") ? 1 : 0;
+    return on;
+}
+
+/* A row of a decoded video Y plane: its largest and mean values. The
+ * decoder's limited-range black is 16, with a few values up to ~30 from
+ * compression noise at a picture edge; picture rows are brighter. */
+static unsigned eng_movie_row_max(const u8* row, u32 w)
+{
+    unsigned maxv = 0;
+    for (u32 x = 0; x < w; x++)
+        if (row[x] > maxv) maxv = row[x];
+    return maxv;
+}
+static int eng_movie_row_black(const u8* row, u32 w)
+{
+    u32 maxv = 0;
+    u64 sum = 0;
+    for (u32 x = 0; x < w; x++) {
+        const u32 v = row[x];
+        if (v > maxv) maxv = v;
+        sum += v;
+    }
+    /* Allow lifted black bars at Y=30..31 (observed in M1040_E0010.BIK and
+     * M5120_E0900.BIK; verified across all 95 .bik files). */
+    return maxv <= 42u && sum <= (u64)33u * w;
+}
+static void eng_movie_commit(eng_movie_crop* m, u32 top, u32 bot)
+{
+    m->top = top; m->bot = bot;
+    m->x0 = 0.0f; m->x1 = 1.0f;
+    m->y0 = (float)top / (float)m->h;
+    m->y1 = (float)(m->h - bot) / (float)m->h;
+    m->valid = 1;
+    eng_movie_publish();
+    if (present_crop_log_on())
+        fprintf(stderr, "[present] movie picture: rows %u..%u of %u (%ux%u), %.4f:1\n",
+                top, m->h - bot - 1u, m->h, m->w, m->h,
+                (double)((m->x1 - m->x0) * (float)m->w) / (double)((m->y1 - m->y0) * (float)m->h));
+}
+
+/* Sample a decoded video plane's baked black bars (called on upload). The
+ * Y plane is the 8-bit 16:9 plane, 960 wide and 540 high and up (1280x720
+ * for the title's Bink movies); Bink's colour planes are half that. A movie
+ * starts after a gap in the uploads, a change of plane size, or frames
+ * without a movie drawn; its bars are held for the movie and confirmed over
+ * two frames. Only a cinema-shaped picture (2.28..2.46:1 with black rows
+ * above and below) is cut: a title's full-frame 16:9 movie, or a dark scene
+ * with black at an edge, keeps the whole frame. */
+static void eng_movie_plane_sample(u32 w, u32 h, u32 pitch, const u8* src)
+{
+    if (!src || w < 960u || h < 540u || (u64)w * 9u != (u64)h * 16u) return;
+    const u32 row = pitch ? pitch : w;
+    if (row < w) return;
+    eng_movie_crop* m = &s_movie;
+    const int fresh = !m->have || m->w != w || m->h != h ||
+                      g.frames - m->last_upload > 8u || m->novideo >= 4u;
+    if (fresh) {
+        memset(m, 0, sizeof *m);
+        m->have = 1; m->w = w; m->h = h;
+        eng_movie_publish();
+    }
+    m->last_upload = g.frames;
+    m->novideo = 0;
+
+    u32 top = 0;
+    while (top <= h / 3u && top < h && eng_movie_row_black(src + (size_t)top * row, w)) top++;
+    if (top > h / 3u || top >= h) { m->n = 0; return; }
+    u32 bot = 0;
+    while (bot <= h / 3u && bot < h - top && eng_movie_row_black(src + (size_t)(h - 1u - bot) * row, w)) bot++;
+    if (bot > h / 3u || top + bot >= h) { m->n = 0; return; }
+
+    /* Picture where the committed crop says there are bars: the crop was a
+     * dark scene's edge, not baked bars. Drop it (after a second frame so a
+     * block's bleed cannot do it). */
+    if (m->valid && (top + 8u < m->top || bot + 8u < m->bot)) {
+        if (++m->less >= 2u) {
+            if (present_crop_log_on())
+                fprintf(stderr, "[present] movie picture: cleared crop (picture at rows %u..%u of %u)\n",
+                        top, h - 1u - bot, h);
+            m->valid = 0; m->top = m->bot = 0; m->n = 0;
+            m->less = 0;
+            eng_movie_publish();
+        }
+        return;
+    }
+    m->less = 0;
+
+    if (top == 0 && bot == 0) {      /* picture at both edges: no baked bars */
+        m->n = 0;
+        if (++m->nobars >= 2u && m->valid) {
+            if (present_crop_log_on())
+                fprintf(stderr, "[present] movie picture: cleared crop (no bars at rows 0 and %u)\n", h - 1u);
+            m->valid = 0; m->top = m->bot = 0;
+            m->nobars = 0;
+            eng_movie_publish();
+        }
+        return;
+    }
+    m->nobars = 0;
+    if (!top || !bot || top + bot > h / 2u) { m->n = 0; return; }
+    /* Only a cinema-shaped picture is cut: the title's 1280x720 movies with
+     * a 2.37:1 picture in rows 54..593 (a 54-row top bar and a 126-row bottom
+     * bar, the bottom one holding the subtitles), or a centred 2.35:1
+     * picture such as the opening movie's (rows 88..633). Allow a few rows
+     * of dark picture at either edge (a dark scene looks like more bar). A
+     * full-frame movie's dark border or a logo's black surround is not a
+     * baked bar. */
+    const float pa = (float)w / (float)(h - top - bot);
+    const u32 diff = top > bot ? top - bot : bot - top;
+    const int standard = top >= 48u && top <= 60u && bot >= 118u && bot <= 132u;
+    if (!(pa >= 2.28f && pa <= 2.46f) || !(standard || diff <= 12u)) { m->n = 0; return; }
+    /* The rows just inside the bars must be picture (a dark frame looks
+     * like more bar; wait for a lit one). */
+    if (eng_movie_row_max(src + (size_t)top * row, w) < 56u ||
+        eng_movie_row_max(src + (size_t)(h - 1u - bot) * row, w) < 56u) { m->n = 0; return; }
+    if (top == m->ctop && bot == m->cbot) { if (m->n < 1000000u) m->n++; }
+    else { m->ctop = top; m->cbot = bot; m->n = 1; }
+    if (m->n < 2u) return;
+    if (!m->valid || m->top != top || m->bot != bot) {
+        if (!m->valid || m->n >= 30u)
+            eng_movie_commit(m, top, bot);
+    }
+}
+
 static u32 eng_texture_upload(u32 location, u32 offset, u32 fmt, u32 w, u32 h,
                               u32 levels, u32 pitch, int cube, u32 remap, u32 depth,
                               u32 into)
@@ -1672,6 +1981,9 @@ static u32 eng_texture_upload(u32 location, u32 offset, u32 fmt, u32 w, u32 h,
       } }
     /* A stand-in may have another size and format: never rewritten in place. */
     if (s_upload_standin) into = 0;
+    /* A decoded Bink movie's Y plane: its baked black bars, for the present. */
+    if ((fmt & 0x9Fu) == 0x81u && !cube && depth <= 1 && levels <= 1)
+        eng_movie_plane_sample(w, h, pitch, src);
 
     rsx_tex_level lv[RSX_MAX_TEXTURE_LEVELS];
     const u32 nlv = rsx_texture_mip_chain(fmt, w, h, levels, pitch, lv);
@@ -6569,10 +6881,10 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
     /* A movie's picture: a quad sampling two or more of its planes (8-bit,
      * 256 wide and up, as g_rsx_video_plane_uploads counts them). The
      * present shows the frame it is in whole (rsx_present_layout). */
-    if (!s_frame_video && tex_mask && dc.n_verts && dc.n_verts <= 8) {
+    if (!__atomic_load_n(&s_frame_video, __ATOMIC_RELAXED) && tex_mask && dc.n_verts && dc.n_verts <= 8) {
         u32 planes = 0;
         for (u32 m = tex_mask; m; m &= m - 1u) planes += s_unit[__builtin_ctz(m)].video;
-        if (planes >= 2) s_frame_video = 1;
+        if (planes >= 2) __atomic_store_n(&s_frame_video, 1, __ATOMIC_RELEASE);
     }
 
     /* The guest scissor intersected with the surface (eng_scissor_rect),
@@ -6972,12 +7284,12 @@ static void eng_surface_dump_now(void)
     }
 }
 static const char* s_present_src = "host";   /* "fifo": the title's own flip method */
-static void eng_present(u32 buffer_id)
+static void eng_present_ex(u32 buffer_id, int repeat)
 {
     if (!g.ready) return;
     const u32 target = eng_present_surface(buffer_id);
     if (target == ENG_INVALID) return;
-    if (getenv("PS3RECOMP_METAL_FRAME_DUMP") && g.frames % 120 == 0) {
+    if (!repeat && getenv("PS3RECOMP_METAL_FRAME_DUMP") && g.frames % 120 == 0) {
         u32 current = eng_current_surface();
         fprintf(stderr, "[rsx capture] frame=%u buffer=%u selected=%u current=%u draws=%u surfaces=%u\n",
                 g.frames, buffer_id, target, current, g.guest_draws, g.n_surfaces);
@@ -6988,10 +7300,23 @@ static void eng_present(u32 buffer_id)
     }
     g.last_present_surface = target;
     g.surfaces[target].last_use = g.frames;
+    const int saved_frame_video = __atomic_load_n(&s_frame_video, __ATOMIC_RELAXED);
+    if (repeat && !saved_frame_video) {
+        const int last_video = __atomic_load_n(&s_last_present_video, __ATOMIC_RELAXED);
+        __atomic_store_n(&s_frame_video, last_video, __ATOMIC_RELEASE);
+    }
     g.be->present(g.be->user, g.surfaces[target].handle);
+    if (repeat) {
+        __atomic_store_n(&s_frame_video, saved_frame_video, __ATOMIC_RELEASE);
+        return;
+    }
     s_view_draws = 0;
     g_rsx_frame_draws = s_frame_draws; s_frame_draws = 0;
-    s_frame_video = 0;
+    { const int was_video = saved_frame_video;
+      __atomic_store_n(&s_last_present_video, was_video, __ATOMIC_RELEASE);
+      __atomic_store_n(&s_frame_video, 0, __ATOMIC_RELEASE);
+      if (was_video) s_movie.novideo = 0;
+      else if (s_movie.novideo < 1000000u) s_movie.novideo++; }
     /* DOD3_STUTTER_MS=<n>: a frame longer than n ms says what the walker did
      * in it -- texture uploads, vertex conversions stored, pipelines built --
      * beside the guest threads' report ([stutter], ppu_hle.cpp). */
@@ -7189,6 +7514,11 @@ static void eng_present(u32 buffer_id)
     g.pass_serial++;    /* a frame ends every pass: no copy is shared into the next */
     g.last_guest_draws = g.guest_draws;
     g.guest_draws = 0;
+}
+
+static void eng_present(u32 buffer_id)
+{
+    eng_present_ex(buffer_id, 0);
 }
 
 static void sink_flip(void* user, const rsx_dispatch* r, u32 arg)
@@ -7565,7 +7895,7 @@ void rsx_draw_engine_present_buffer(u32 buffer_id)
 void rsx_draw_engine_present_last(void)
 {
     if (!g.ready || !g.be || !g.be->present) return;
-    eng_present(g.last_flip_buffer);
+    eng_present_ex(g.last_flip_buffer, 1);
 }
 
 void rsx_draw_engine_present_blank(void)
