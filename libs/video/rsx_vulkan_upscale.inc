@@ -417,9 +417,29 @@ static int eng_up_info_make(u32 dh, const u32 sc[4])
                 ax1 = (u32)sx1; ay1 = (u32)sy1;
             }
         }
+        float mrect[4];
         const double ca = rsx_present_content_aspect();
         const double fa = (double)rw / (double)rh;
-        if (ca > 0.0 && fabs(ca - 16.0 / 9.0) > 1e-3 && (ca / fa <= 0.99 || ca / fa >= 1.01)) {
+        if (rsx_present_movie_picture(mrect)) {
+            int px0 = (int)(mrect[0] * (float)rw + 0.5f);
+            int py0 = (int)(mrect[1] * (float)rh + 0.5f);
+            int px1 = (int)((mrect[0] + mrect[2]) * (float)rw + 0.5f) - 1;
+            int py1 = (int)((mrect[1] + mrect[3]) * (float)rh + 0.5f) - 1;
+            if (px0 < 0) px0 = 0;
+            if (py0 < 0) py0 = 0;
+            if (px1 >= (int)rw) px1 = (int)rw - 1;
+            if (py1 >= (int)rh) py1 = (int)rh - 1;
+            if (px0 < px1 && py0 < py1) {
+                if ((u32)px0 > ax0) ax0 = (u32)px0;
+                if ((u32)py0 > ay0) ay0 = (u32)py0;
+                if ((u32)px1 < ax1) ax1 = (u32)px1;
+                if ((u32)py1 < ay1) ay1 = (u32)py1;
+                if (ax0 >= ax1 || ay0 >= ay1) {
+                    ax0 = (u32)px0; ay0 = (u32)py0;
+                    ax1 = (u32)px1; ay1 = (u32)py1;
+                }
+            }
+        } else if (ca > 0.0 && fabs(ca - 16.0 / 9.0) > 1e-3 && (ca / fa <= 0.99 || ca / fa >= 1.01)) {
             double pic[4];
             if ((double)rw > (double)rh * ca) { pic[2] = (double)rh * ca; pic[3] = (double)rh; }
             else { pic[2] = (double)rw; pic[3] = (double)rw / ca; }
