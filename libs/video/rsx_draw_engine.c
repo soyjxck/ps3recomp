@@ -1624,6 +1624,12 @@ int rsx_present_movie_picture(float rect[4])
     rect[2] = x1 - x0; rect[3] = y1 - y0;
     return 1;
 }
+/* Whether a movie is on screen (this or the last frame). */
+int rsx_present_movie_active(void)
+{
+    return (__atomic_load_n(&s_frame_video, __ATOMIC_RELAXED) ||
+            __atomic_load_n(&s_last_present_video, __ATOMIC_RELAXED)) ? 1 : 0;
+}
 /* A movie with its baked bars cut is on screen (this or the last frame):
  * on a wider view the HUD's fit stays inside the cropped picture so neither
  * top nor bottom elements are clipped. */

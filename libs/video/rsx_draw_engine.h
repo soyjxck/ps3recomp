@@ -443,6 +443,8 @@ double rsx_present_content_aspect(void);
  * with baked black bars cut away, as fractions of the frame (x, y, w, h); 0
  * otherwise. Any thread. */
 int rsx_present_movie_picture(float rect[4]);
+/* Whether a movie is on screen (this or the last frame). Any thread. */
+int rsx_present_movie_active(void);
 /* Visible movie band in 720-line HUD coordinates, this or the last frame.
  * Returns zero without writing the bounds if uncropped. Any thread. */
 int rsx_present_movie_band(float* top, float* bottom);
