@@ -73,6 +73,7 @@ extern u32 ppu_vm_size;
 #define ENG_MAX_SURFACES   64
 #define ENG_MAX_ZDEPTHS    64
 #define ENG_MAX_TEXTURES   RSX_DRAW_ENGINE_TEXTURE_CACHE
+static u32 s_tex_cache_limit = ENG_MAX_TEXTURES;
 #define ENG_MAX_VTEXTURES  64
 #define ENG_MAX_PIPELINES  8192
 /* Open-addressed indexes over the texture and pipeline caches (entry + 1, 0
@@ -2745,7 +2746,7 @@ static u32 eng_texture_slot(u32 location, u32 offset, u32 fmt, u32 w, u32 h,
     u32 evicted = 0;
     eng_texture old_tex;
     int had_old = 0;
-    if (g.n_textures < ENG_MAX_TEXTURES) {
+    if (g.n_textures < s_tex_cache_limit) {
         index = g.n_textures++;
     } else {
         index = 0;
@@ -7587,6 +7588,8 @@ int rsx_draw_engine_init(u32 width, u32 height)
     { const char* e = getenv("PS3RECOMP_RSX_TARGET_CHURN");
       s_churn_on = e && !strcmp(e, "1");
       eng_churn_reset(s_churn_on ? eng_churn_now_ns() : 0); }
+    { const char* e = getenv("RSX_LOW_VRAM");
+      s_tex_cache_limit = (e && !strcmp(e, "1") && ENG_MAX_TEXTURES > 512u) ? 512u : ENG_MAX_TEXTURES; }
     eng_method_watch_init();
     eng_run_class_init();
     g.vp_cb_valid = 0;
@@ -7628,6 +7631,7 @@ void rsx_draw_engine_shutdown(void)
         if (g.pipelines[i].pending) eng_pipe_poll(&g.pipelines[i], 0);
     eng_churn_report(1);
     s_churn_on = 0;
+    s_tex_cache_limit = ENG_MAX_TEXTURES;
     if (g.ready && g.be->submit_and_wait)
         g.be->submit_and_wait(g.be->user, RSX_BE_FLUSH_SHUTDOWN);
     for (u32 i = 0; i < g.n_textures; i++) {
