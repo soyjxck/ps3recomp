@@ -196,7 +196,7 @@ static void st_pipeline(VkPipeline pso)
 }
 static void st_topology(VkPrimitiveTopology topo)
 {
-    if (topo == s_st.topo) return;
+    if (!s_has_dyn_topo || topo == s_st.topo) return;
     vkCmdSetPrimitiveTopology(s_cmd, topo);
     s_st.topo = topo;
 }
@@ -261,7 +261,8 @@ static void st_indices(VkBuffer ib)   /* from its start: a draw's own offset is 
 static void render_end(void)
 {
     if (!s_in_render) return;
-    vkCmdEndRendering(s_cmd);
+    if (s_has_dyn_rendering) vkCmdEndRendering(s_cmd);
+    else vkCmdEndRenderPass(s_cmd);
     s_in_render = 0;
     s_pass.valid = 0;
     s_bar_global = 1;     /* the next pass may read or write what this one wrote */
@@ -556,6 +557,7 @@ static void eng_flush_pending_clear(EngObj* o)
 static int s_cur_ms;
 static void render_begin(const u32* rt, u32 nrt, u32 depth, u32 tw, u32 th, int ms, int z_skip)
 {
+    if (!s_has_dyn_rendering) ms = 0;
     for (u32 k = 0; k < nrt; k++) {
         EngObj* o = eng_owner(rt[k]);
         if (o && o->pend_clear_c && (o->w != tw || o->h != th)) {
@@ -578,56 +580,102 @@ static void render_begin(const u32* rt, u32 nrt, u32 depth, u32 tw, u32 th, int 
                        VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
     }
     bar_flush();
+
+    VkFormat color_fmts[RSX_BE_MAX_COLOR_TARGETS];
+    u8 color_loads[RSX_BE_MAX_COLOR_TARGETS];
+    VkImageView views[RSX_BE_MAX_COLOR_TARGETS + 1];
+    VkClearValue clears[RSX_BE_MAX_COLOR_TARGETS + 1];
     VkRenderingAttachmentInfo ca[RSX_BE_MAX_COLOR_TARGETS];
     for (u32 k = 0; k < nrt; k++) {
         EngObj* o = eng_owner(rt[k]);
-        memset(&ca[k], 0, sizeof ca[k]);
-        ca[k].sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
-        ca[k].imageView = o->att ? o->att : o->view;
-        ca[k].imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        const VkImageView base_view = o->att ? o->att : o->view;
+        color_fmts[k] = o->fmt;
+        views[k] = base_view;
+        memset(&clears[k], 0, sizeof clears[k]);
         if (o->pend_clear_c) {
-            ca[k].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
-            memcpy(ca[k].clearValue.color.float32, o->pend_clear_rgba, sizeof ca[k].clearValue.color.float32);
+            color_loads[k] = (u8)VK_ATTACHMENT_LOAD_OP_CLEAR;
+            memcpy(clears[k].color.float32, o->pend_clear_rgba, sizeof clears[k].color.float32);
             o->pend_clear_c = 0;
             if (o->ms_img) o->ms_stale = (ms && o->ms_att) ? 0 : 1;
         } else {
-            ca[k].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+            color_loads[k] = (u8)VK_ATTACHMENT_LOAD_OP_LOAD;
         }
-        ca[k].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-        if (ms && o->ms_att) {
-            ca[k].resolveMode = VK_RESOLVE_MODE_AVERAGE_BIT;
-            ca[k].resolveImageView = ca[k].imageView;
-            ca[k].resolveImageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-            ca[k].imageView = o->ms_att;
+        if (s_has_dyn_rendering) {
+            memset(&ca[k], 0, sizeof ca[k]);
+            ca[k].sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+            ca[k].imageView = base_view;
+            ca[k].imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+            ca[k].loadOp = (VkAttachmentLoadOp)color_loads[k];
+            ca[k].clearValue = clears[k];
+            ca[k].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+            if (ms && o->ms_att) {
+                ca[k].resolveMode = VK_RESOLVE_MODE_AVERAGE_BIT;
+                ca[k].resolveImageView = base_view;
+                ca[k].resolveImageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+                ca[k].imageView = o->ms_att;
+            }
         }
     }
+
+    u8 depth_load = (u8)VK_ATTACHMENT_LOAD_OP_DONT_CARE;
     VkRenderingAttachmentInfo da = { VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO };
     if (z) {
-        da.imageView = z->att; da.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+        views[nrt] = z->att;
+        memset(&clears[nrt], 0, sizeof clears[nrt]);
         if (z->pend_clear_ds) {
-            da.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
-            da.clearValue.depthStencil.depth = z->pend_clear_d;
-            da.clearValue.depthStencil.stencil = z->pend_clear_s;
+            depth_load = (u8)VK_ATTACHMENT_LOAD_OP_CLEAR;
+            clears[nrt].depthStencil.depth = z->pend_clear_d;
+            clears[nrt].depthStencil.stencil = z->pend_clear_s;
             z->pend_clear_ds = 0;
             if (z->ms_img) z->ms_stale = (ms && z->ms_att) ? 0 : 1;
         } else {
-            da.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+            depth_load = (u8)VK_ATTACHMENT_LOAD_OP_LOAD;
         }
-        da.storeOp = z_skip ? VK_ATTACHMENT_STORE_OP_DONT_CARE : VK_ATTACHMENT_STORE_OP_STORE;
-        if (ms && z->ms_att) {
-            da.resolveMode = VK_RESOLVE_MODE_SAMPLE_ZERO_BIT;
-            da.resolveImageView = z->att;
-            da.resolveImageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
-            da.imageView = z->ms_att;
+        if (s_has_dyn_rendering) {
+            da.imageView = z->att;
+            da.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+            da.loadOp = (VkAttachmentLoadOp)depth_load;
+            da.clearValue = clears[nrt];
+            da.storeOp = z_skip ? VK_ATTACHMENT_STORE_OP_DONT_CARE : VK_ATTACHMENT_STORE_OP_STORE;
+            if (ms && z->ms_att) {
+                da.resolveMode = VK_RESOLVE_MODE_SAMPLE_ZERO_BIT;
+                da.resolveImageView = z->att;
+                da.resolveImageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+                da.imageView = z->ms_att;
+            }
         }
     }
+
+    if (s_has_dyn_rendering) {
+        VkRenderingInfo ri = { VK_STRUCTURE_TYPE_RENDERING_INFO };
+        ri.renderArea.extent.width = tw; ri.renderArea.extent.height = th;
+        ri.layerCount = 1;
+        ri.colorAttachmentCount = nrt; ri.pColorAttachments = ca;
+        ri.pDepthAttachment = z ? &da : NULL; ri.pStencilAttachment = z ? &da : NULL;
+        vkCmdBeginRendering(s_cmd, &ri);
+    } else {
+        const VkRenderPass rp = eng_get_rp(
+            nrt, color_fmts, color_loads,
+            VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            z ? z->fmt : VK_FORMAT_UNDEFINED,
+            depth_load, z_skip,
+            VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+            VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+            VK_SAMPLE_COUNT_1_BIT);
+        const u32 nviews = nrt + (z ? 1u : 0u);
+        const VkFramebuffer fb = rp ? eng_get_fb(rp, nviews, views, tw, th) : VK_NULL_HANDLE;
+        if (!rp || !fb) return;
+        VkRenderPassBeginInfo rpbi = { VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO };
+        rpbi.renderPass = rp;
+        rpbi.framebuffer = fb;
+        rpbi.renderArea.extent.width = tw;
+        rpbi.renderArea.extent.height = th;
+        rpbi.clearValueCount = nviews;
+        rpbi.pClearValues = clears;
+        vkCmdBeginRenderPass(s_cmd, &rpbi, VK_SUBPASS_CONTENTS_INLINE);
+    }
     s_cur_ms = ms;
-    VkRenderingInfo ri = { VK_STRUCTURE_TYPE_RENDERING_INFO };
-    ri.renderArea.extent.width = tw; ri.renderArea.extent.height = th;
-    ri.layerCount = 1;
-    ri.colorAttachmentCount = nrt; ri.pColorAttachments = ca;
-    ri.pDepthAttachment = z ? &da : NULL; ri.pStencilAttachment = z ? &da : NULL;
-    vkCmdBeginRendering(s_cmd, &ri);
     s_in_render = 1;
     s_pass.valid = 0;
     for (u32 k = 0; k < RSX_BE_MAX_COLOR_TARGETS; k++) s_cur_rt[k] = k < nrt ? rt[k] : 0;
@@ -931,8 +979,12 @@ static void eng_views_collect(void)
 {
     u32 k = 0;
     for (u32 i = 0; i < s_old_view_n; i++) {
-        if (fence_done(s_old_view[i].fence)) vkDestroyImageView(s_dev, s_old_view[i].view, NULL);
-        else s_old_view[k++] = s_old_view[i];
+        if (fence_done(s_old_view[i].fence)) {
+            eng_fb_invalidate_view(s_old_view[i].view);
+            vkDestroyImageView(s_dev, s_old_view[i].view, NULL);
+        } else {
+            s_old_view[k++] = s_old_view[i];
+        }
     }
     s_old_view_n = k;
 }
@@ -957,7 +1009,10 @@ static void eng_trash_flush(void)
         mem_free(&s_old_img[i].mem);
     }
     s_old_img_n = 0;
-    for (u32 i = 0; i < s_old_view_n; i++) vkDestroyImageView(s_dev, s_old_view[i].view, NULL);
+    for (u32 i = 0; i < s_old_view_n; i++) {
+        eng_fb_invalidate_view(s_old_view[i].view);
+        vkDestroyImageView(s_dev, s_old_view[i].view, NULL);
+    }
     s_old_view_n = 0;
 }
 
@@ -1032,13 +1087,14 @@ static VkPipeline eng_helper_pso(VkShaderModule ps, VkFormat rt);   /* below */
 static VkPipeline eng_helper_pso_n(VkShaderModule ps, VkFormat rt, VkSampleCountFlagBits samples);
 static int eng_ms_want(void)
 {
-    if (s_split) return 1;   /* "two sizes": no MSAA with an upscaler, as on Direct3D 12 and Metal */
+    if (!s_has_dyn_rendering || s_split) return 1;   /* "two sizes": no MSAA with an upscaler or classic render pass */
     const int m = rsx_aa_mode();
     return m == 2 || m == 4 || m == 8 ? m : 1;
 }
 static int eng_ms_ok(const EngObj* o)
 {
-    return s_ms_n > 1 && o && !o->retired && o->img && (o->kind == OBJ_COLOR || o->kind == OBJ_DEPTH) &&
+    return s_has_dyn_rendering && s_ms_n > 1 && o && !o->retired && o->img &&
+           (o->kind == OBJ_COLOR || o->kind == OBJ_DEPTH) &&
            o->gw >= 960 && o->gh >= 540;
 }
 static int eng_ms_make(u32 h)
@@ -1069,7 +1125,7 @@ static int eng_ms_make(u32 h)
 }
 static void eng_ms_drop(EngObj* o)
 {
-    if (o->ms_att) vkDestroyImageView(s_dev, o->ms_att, NULL);
+    if (o->ms_att) { eng_fb_invalidate_view(o->ms_att); vkDestroyImageView(s_dev, o->ms_att, NULL); }
     if (o->ms_img) { vkDestroyImage(s_dev, o->ms_img, NULL); mem_free(&o->ms_mem); }
     o->ms_att = VK_NULL_HANDLE; o->ms_img = VK_NULL_HANDLE; o->ms_stale = 0;
     memset(&o->ms_mem, 0, sizeof o->ms_mem);
@@ -1122,6 +1178,7 @@ static VkPipeline eng_ms_refresh_pso(VkFormat f)
 /* A stale twin: a colour one drawn over with its target, a depth one cleared. */
 static void eng_ms_refresh(u32 h)
 {
+    if (!s_has_dyn_rendering) return;
     EngObj* o = eng_obj(h);
     if (!o || !o->ms_img || !o->ms_stale) return;
     eng_flush_pending_clear(o);
@@ -1394,7 +1451,7 @@ static int eng_pass_targets(const EngRecord* r, EngPassOf* p)
     p->z = z; p->nrt = nrt; p->tw = tw; p->th = th; p->depth = depth;
     p->scaled = eng_obj_scale_kind(nrt ? r->rt[0] : depth);
     p->out = nrt && p->rto[0]->is_out;
-    p->ms = s_ms_n > 1 && real_depth && eng_ms_ok(z) && z->w == tw && z->h == th;
+    p->ms = s_has_dyn_rendering && s_ms_n > 1 && real_depth && eng_ms_ok(z) && z->w == tw && z->h == th;
     return 1;
 }
 static int eng_pass_of(const EngRecord* r, EngPassOf* p)
@@ -1836,18 +1893,39 @@ static int eng_swap_rcas_pass(u32 src_h, u32 img_index, const float lvp[4], cons
     img_layout(s_swap_img[img_index], swap_layout, VK_IMAGE_ASPECT_COLOR_BIT,
                VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
     bar_flush();
-    VkRenderingAttachmentInfo ca = { VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO };
-    ca.imageView = s_swap_view[img_index];
-    ca.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-    ca.loadOp = part ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_DONT_CARE;
-    ca.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-    ca.clearValue.color.float32[3] = 1.0f;
-    VkRenderingInfo ri = { VK_STRUCTURE_TYPE_RENDERING_INFO };
-    ri.renderArea.extent = s_swap_ext;
-    ri.layerCount = 1;
-    ri.colorAttachmentCount = 1;
-    ri.pColorAttachments = &ca;
-    vkCmdBeginRendering(s_cmd, &ri);
+    if (s_has_dyn_rendering) {
+        VkRenderingAttachmentInfo ca = { VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO };
+        ca.imageView = s_swap_view[img_index];
+        ca.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        ca.loadOp = part ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+        ca.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        ca.clearValue.color.float32[3] = 1.0f;
+        VkRenderingInfo ri = { VK_STRUCTURE_TYPE_RENDERING_INFO };
+        ri.renderArea.extent = s_swap_ext;
+        ri.layerCount = 1;
+        ri.colorAttachmentCount = 1;
+        ri.pColorAttachments = &ca;
+        vkCmdBeginRendering(s_cmd, &ri);
+    } else {
+        const u8 cload = part ? (u8)VK_ATTACHMENT_LOAD_OP_CLEAR : (u8)VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+        const VkRenderPass rp = eng_get_rp(1, &s_swap_fmt, &cload,
+                                           VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                                           VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                                           VK_FORMAT_UNDEFINED, (u8)VK_ATTACHMENT_LOAD_OP_DONT_CARE, 0,
+                                           VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_UNDEFINED,
+                                           VK_SAMPLE_COUNT_1_BIT);
+        const VkFramebuffer fb = rp ? eng_get_fb(rp, 1, &s_swap_view[img_index], s_swap_ext.width, s_swap_ext.height) : VK_NULL_HANDLE;
+        if (!rp || !fb) return 0;
+        VkClearValue cv; memset(&cv, 0, sizeof cv);
+        cv.color.float32[3] = 1.0f;
+        VkRenderPassBeginInfo rpbi = { VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO };
+        rpbi.renderPass = rp;
+        rpbi.framebuffer = fb;
+        rpbi.renderArea.extent = s_swap_ext;
+        rpbi.clearValueCount = 1;
+        rpbi.pClearValues = &cv;
+        vkCmdBeginRenderPass(s_cmd, &rpbi, VK_SUBPASS_CONTENTS_INLINE);
+    }
     s_in_render = 1;
     s_pass.valid = 0;
     st_pipeline(pso);
@@ -3369,7 +3447,11 @@ static void eng_swapchain_discard_new_surface(int made_surface)
 static void eng_swapchain_destroy_old(void)
 {
     for (u32 i = 0; i < 8; i++)
-        if (s_swap_view[i]) { vkDestroyImageView(s_dev, s_swap_view[i], NULL); s_swap_view[i] = VK_NULL_HANDLE; }
+        if (s_swap_view[i]) {
+            eng_fb_invalidate_view(s_swap_view[i]);
+            vkDestroyImageView(s_dev, s_swap_view[i], NULL);
+            s_swap_view[i] = VK_NULL_HANDLE;
+        }
     if (s_swap) { vkDestroySwapchainKHR(s_dev, s_swap, NULL); s_swap = VK_NULL_HANDLE; }
     s_swap_n = 0;
 }
@@ -3645,7 +3727,7 @@ static int eng_init_device(void)
     if (eng_load_vulkan() != 0) return -1;
     u32 api = VK_API_VERSION_1_0;
     if (vkEnumerateInstanceVersion) vkEnumerateInstanceVersion(&api);
-    if (api < VK_API_VERSION_1_3) { fprintf(stderr, "[RSX vulkan] the loader is Vulkan %u.%u; 1.3 is needed\n", VK_API_VERSION_MAJOR(api), VK_API_VERSION_MINOR(api)); return -1; }
+    if (api < VK_API_VERSION_1_1) { fprintf(stderr, "[RSX vulkan] the loader is Vulkan %u.%u; 1.1+ is needed\n", VK_API_VERSION_MAJOR(api), VK_API_VERSION_MINOR(api)); return -1; }
 
     const char* exts[8]; u32 next = 0;
 #ifdef _WIN32
@@ -3700,7 +3782,10 @@ static int eng_init_device(void)
         if (!nlay) fprintf(stderr, "[RSX vulkan] RSX_VK_VALIDATION: the validation layer is not installed\n");
     }
     VkApplicationInfo app = { VK_STRUCTURE_TYPE_APPLICATION_INFO };
-    app.pApplicationName = "ps3recomp"; app.pEngineName = "ps3recomp"; app.apiVersion = VK_API_VERSION_1_3;
+    app.pApplicationName = "ps3recomp"; app.pEngineName = "ps3recomp";
+    app.apiVersion = (api >= VK_API_VERSION_1_3) ? VK_API_VERSION_1_3
+                   : (api >= VK_API_VERSION_1_2) ? VK_API_VERSION_1_2
+                                                 : VK_API_VERSION_1_1;
     VkInstanceCreateInfo ici = { VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO };
     ici.pApplicationInfo = &app;
     ici.enabledExtensionCount = next; ici.ppEnabledExtensionNames = exts;
@@ -3746,15 +3831,15 @@ static int eng_init_device(void)
 #endif
     }
 
-    /* A device with Vulkan 1.3 and a graphics queue that can present; a
-     * discrete GPU first. */
+    /* A device with Vulkan 1.1+ and a graphics queue that can present; a
+     * discrete GPU first (with Vulkan 1.3 preferred on tie). */
     u32 nd = 0; vkEnumeratePhysicalDevices(s_inst, &nd, NULL);
     VkPhysicalDevice devs[16]; if (nd > 16) nd = 16;
     vkEnumeratePhysicalDevices(s_inst, &nd, devs);
     int best = -1, best_score = -1; u32 best_q = 0;
     for (u32 i = 0; i < nd; i++) {
         VkPhysicalDeviceProperties pr; vkGetPhysicalDeviceProperties(devs[i], &pr);
-        if (pr.apiVersion < VK_API_VERSION_1_3) continue;
+        if (pr.apiVersion < VK_API_VERSION_1_1) continue;
         u32 nq = 0; vkGetPhysicalDeviceQueueFamilyProperties(devs[i], &nq, NULL);
         VkQueueFamilyProperties qp[16]; if (nq > 16) nq = 16;
         vkGetPhysicalDeviceQueueFamilyProperties(devs[i], &nq, qp);
@@ -3763,13 +3848,14 @@ static int eng_init_device(void)
             VkBool32 pres = VK_TRUE;
             if (s_surface) vkGetPhysicalDeviceSurfaceSupportKHR(devs[i], q, s_surface, &pres);
             if (!pres) continue;
-            const int score = pr.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ? 2 :
-                              pr.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU ? 1 : 0;
+            const int score = (pr.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ? 4 :
+                               pr.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU ? 2 : 0) +
+                              (pr.apiVersion >= VK_API_VERSION_1_3 ? 1 : 0);
             if (score > best_score) { best = (int)i; best_score = score; best_q = q; }
             break;
         }
     }
-    if (best < 0) { fprintf(stderr, "[RSX vulkan] no Vulkan 1.3 device with a graphics queue\n"); return -1; }
+    if (best < 0) { fprintf(stderr, "[RSX vulkan] no Vulkan 1.1+ device with a graphics queue\n"); return -1; }
     s_phys = devs[best]; s_qfam = best_q;
     vkGetPhysicalDeviceProperties(s_phys, &s_props);
     vkGetPhysicalDeviceMemoryProperties(s_phys, &s_memprops);
@@ -3836,32 +3922,49 @@ static int eng_init_device(void)
         if (s_low_vram) fprintf(stderr, "[rsx engine/vulkan] RSX_LOW_VRAM=1 enabled\n");
     }
 
+    const int is_v12 = (s_props.apiVersion >= VK_API_VERSION_1_2);
+    const int is_v13 = (s_props.apiVersion >= VK_API_VERSION_1_3);
+
     u32 ne = 0; vkEnumerateDeviceExtensionProperties(s_phys, NULL, &ne, NULL);
     VkExtensionProperties* ep = (VkExtensionProperties*)calloc(ne ? ne : 1, sizeof *ep);
     vkEnumerateDeviceExtensionProperties(s_phys, NULL, &ne, ep);
-    const char* dext[6]; u32 ndext = 0;
+    const char* dext[12]; u32 ndext = 0;
     if (!s_headless) dext[ndext++] = VK_KHR_SWAPCHAIN_EXTENSION_NAME;
     s_has_maint5 = has_ext(ep, ne, "VK_KHR_maintenance5");
     if (s_has_maint5) dext[ndext++] = "VK_KHR_maintenance5";   /* point size 1 without the shader writing it */
     s_has_conservative = has_ext(ep, ne, VK_EXT_CONSERVATIVE_RASTERIZATION_EXTENSION_NAME);
     if (s_has_conservative) dext[ndext++] = VK_EXT_CONSERVATIVE_RASTERIZATION_EXTENSION_NAME;   /* eng_copy_pso */
     const int has_eds_ext = has_ext(ep, ne, VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME);
+    const int has_timeline_ext = !is_v12 && has_ext(ep, ne, VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME);
+    const int has_sampler_mirror_ext = !is_v12 && has_ext(ep, ne, VK_KHR_SAMPLER_MIRROR_CLAMP_TO_EDGE_EXTENSION_NAME);
     free(ep);
 
     VkPhysicalDeviceVulkan13Features f13 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES };
     VkPhysicalDeviceVulkan12Features f12 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES };
+    VkPhysicalDeviceTimelineSemaphoreFeaturesKHR ftl = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES_KHR };
     VkPhysicalDeviceMaintenance5FeaturesKHR fm5 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_FEATURES_KHR };
     VkPhysicalDeviceExtendedDynamicStateFeaturesEXT feds = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT };
     VkPhysicalDeviceFeatures2 f2 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 };
-    f2.pNext = &f12; f12.pNext = &f13;
     {
-        void** f_tail = &f13.pNext;
+        void** f_tail = &f2.pNext;
+        if (is_v12) { *f_tail = &f12; f_tail = &f12.pNext; }
+        else if (has_timeline_ext) { *f_tail = &ftl; f_tail = &ftl.pNext; }
+        if (is_v13) { *f_tail = &f13; f_tail = &f13.pNext; }
         if (s_has_maint5) { *f_tail = &fm5; f_tail = &fm5.pNext; }
         if (has_eds_ext)  { *f_tail = &feds; f_tail = &feds.pNext; }
         *f_tail = NULL;
     }
     vkGetPhysicalDeviceFeatures2(s_phys, &f2);
-    if (!f13.dynamicRendering || !f12.timelineSemaphore) { fprintf(stderr, "[RSX vulkan] dynamic rendering / timeline semaphores missing\n"); return -1; }
+    const int has_timeline = is_v12 ? (f12.timelineSemaphore != VK_FALSE)
+                                    : (has_timeline_ext && ftl.timelineSemaphore != VK_FALSE);
+    if (!has_timeline) { fprintf(stderr, "[RSX vulkan] timeline semaphores missing\n"); return -1; }
+    {
+        const int dyn_supported = is_v13 && f13.dynamicRendering;
+        const char* dr = getenv("RSX_VK_DYN_RENDER");
+        if (dr && dr[0] == '0') s_has_dyn_rendering = 0;
+        else s_has_dyn_rendering = dyn_supported ? 1 : 0;
+        fprintf(stderr, "[rsx engine/vulkan] dynamic rendering: %d\n", s_has_dyn_rendering);
+    }
     {
         int eds_want = 1;
         const char* e = getenv("RSX_VK_EDS");
@@ -3874,14 +3977,18 @@ static int eng_init_device(void)
             if (is_adreno8_stock) eds_want = 0;
         }
         s_has_eds = (eds_want && ((has_eds_ext && feds.extendedDynamicState) ||
-                                  (!has_eds_ext && s_props.apiVersion >= VK_API_VERSION_1_3))) ? 1 : 0;
-        if (s_has_eds && has_eds_ext) dext[ndext++] = VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME;
+                                  (!has_eds_ext && is_v13))) ? 1 : 0;
+        s_has_dyn_topo = (is_v13 || (has_eds_ext && feds.extendedDynamicState)) ? 1 : 0;
+        if (has_eds_ext && feds.extendedDynamicState && (s_has_eds || !is_v13))
+            dext[ndext++] = VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME;
     }
     {   /* SignedZeroInfNanPreserve on the shaders where the device keeps it (eng_spv_preserve_nan) */
         VkPhysicalDeviceVulkan12Properties p12 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES };
-        VkPhysicalDeviceProperties2 p2 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2 };
-        p2.pNext = &p12;
-        vkGetPhysicalDeviceProperties2(s_phys, &p2);
+        if (is_v12) {
+            VkPhysicalDeviceProperties2 p2 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2 };
+            p2.pNext = &p12;
+            vkGetPhysicalDeviceProperties2(s_phys, &p2);
+        }
         s_zin_preserve = p12.shaderSignedZeroInfNanPreserveFloat32 ? 1 : 0;
         const char* e = getenv("RSX_VK_PRESERVE_NAN");
         if (e && (e[0] == '0' || e[0] == '1')) s_zin_preserve = e[0] == '1';
@@ -3890,22 +3997,32 @@ static int eng_init_device(void)
     }
     VkPhysicalDeviceVulkan13Features e13 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES };
     VkPhysicalDeviceVulkan12Features e12 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES };
+    VkPhysicalDeviceTimelineSemaphoreFeaturesKHR etl = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES_KHR };
     VkPhysicalDeviceMaintenance5FeaturesKHR em5 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_FEATURES_KHR };
     VkPhysicalDeviceExtendedDynamicStateFeaturesEXT eeds = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT };
     VkPhysicalDeviceFeatures2 e2 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 };
-    e2.pNext = &e12; e12.pNext = &e13;
     {
-        void** e_tail = &e13.pNext;
+        void** e_tail = &e2.pNext;
+        if (is_v12) { *e_tail = &e12; e_tail = &e12.pNext; }
+        else if (has_timeline_ext) {
+            dext[ndext++] = VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME;
+            etl.timelineSemaphore = VK_TRUE;
+            *e_tail = &etl; e_tail = &etl.pNext;
+        }
+        if (is_v13) { *e_tail = &e13; e_tail = &e13.pNext; }
         if (s_has_maint5 && fm5.maintenance5) { *e_tail = &em5; e_tail = &em5.pNext; }
-        if (s_has_eds && has_eds_ext) { eeds.extendedDynamicState = VK_TRUE; *e_tail = &eeds; e_tail = &eeds.pNext; }
+        if (has_eds_ext && feds.extendedDynamicState && (s_has_eds || !is_v13)) {
+            eeds.extendedDynamicState = VK_TRUE; *e_tail = &eeds; e_tail = &eeds.pNext;
+        }
         *e_tail = NULL;
     }
-    e13.dynamicRendering = VK_TRUE;
+    e13.dynamicRendering = s_has_dyn_rendering ? VK_TRUE : VK_FALSE;
     /* Out-of-bounds texelFetch (e.g., FSR 3 edge taps) returns (0,0,0,0) instead of undefined values. */
-    e13.robustImageAccess = f13.robustImageAccess;
+    e13.robustImageAccess = is_v13 ? f13.robustImageAccess : VK_FALSE;
     e12.timelineSemaphore = VK_TRUE;
-    e12.samplerMirrorClampToEdge = f12.samplerMirrorClampToEdge;
-    s_has_mirror_clamp = (e12.samplerMirrorClampToEdge == VK_TRUE);
+    e12.samplerMirrorClampToEdge = is_v12 ? f12.samplerMirrorClampToEdge : VK_FALSE;
+    if (has_sampler_mirror_ext) dext[ndext++] = VK_KHR_SAMPLER_MIRROR_CLAMP_TO_EDGE_EXTENSION_NAME;
+    s_has_mirror_clamp = is_v12 ? (e12.samplerMirrorClampToEdge == VK_TRUE) : has_sampler_mirror_ext;
     em5.maintenance5 = fm5.maintenance5;
     e2.features.textureCompressionBC = f2.features.textureCompressionBC;
     {
@@ -3957,6 +4074,13 @@ static int eng_init_device(void)
 #define VK_LOAD_D(n) n = (PFN_##n)vkGetDeviceProcAddr(s_dev, #n);
     VK_DEVICE_FNS(VK_LOAD_D)
 #undef VK_LOAD_D
+    if (!vkWaitSemaphores)
+        vkWaitSemaphores = (PFN_vkWaitSemaphores)vkGetDeviceProcAddr(s_dev, "vkWaitSemaphoresKHR");
+    if (!vkGetSemaphoreCounterValue)
+        vkGetSemaphoreCounterValue = (PFN_vkGetSemaphoreCounterValue)vkGetDeviceProcAddr(s_dev, "vkGetSemaphoreCounterValueKHR");
+    if (!vkCmdSetPrimitiveTopology && s_has_dyn_topo)
+        vkCmdSetPrimitiveTopology = (PFN_vkCmdSetPrimitiveTopology)vkGetDeviceProcAddr(s_dev, "vkCmdSetPrimitiveTopologyEXT");
+    if (!vkCmdSetPrimitiveTopology) s_has_dyn_topo = 0;
     if (s_has_eds) {
         s_vkCmdSetCullMode = (PFN_vkCmdSetCullMode)vkGetDeviceProcAddr(s_dev, "vkCmdSetCullMode");
         if (!s_vkCmdSetCullMode)
@@ -4258,6 +4382,7 @@ static void eng_shutdown(void* user)
     s_pipe_count = 0;
     for (u32 i = 0; i < s_mod_count; i++) { vkDestroyShaderModule(s_dev, s_mod[i].mod, NULL); free(s_mod[i].text); }
     s_mod_count = 0;
+    eng_rp_fb_destroy_all();
     for (u32 i = 0; i < s_samp_count; i++) vkDestroySampler(s_dev, s_samp[i].smp, NULL);
     s_samp_count = s_view_count = s_rec_count = 0;
     memset(s_samp_last, 0, sizeof s_samp_last);
@@ -4489,7 +4614,12 @@ static void eng_release_device(void)
         if (s_aux_pool) vkDestroyCommandPool(s_dev, s_aux_pool, NULL);
         if (s_timeline) vkDestroySemaphore(s_dev, s_timeline, NULL);
         for (u32 i = 0; i < 8; i++)
-            if (s_swap_view[i]) { vkDestroyImageView(s_dev, s_swap_view[i], NULL); s_swap_view[i] = VK_NULL_HANDLE; }
+            if (s_swap_view[i]) {
+                eng_fb_invalidate_view(s_swap_view[i]);
+                vkDestroyImageView(s_dev, s_swap_view[i], NULL);
+                s_swap_view[i] = VK_NULL_HANDLE;
+            }
+        eng_rp_fb_destroy_all();
         if (s_swap) vkDestroySwapchainKHR(s_dev, s_swap, NULL);
         for (u32 b = 0; b < s_nblk; b++) if (s_blk[b].mem) { vkFreeMemory(s_dev, s_blk[b].mem, NULL); free(s_blk[b].fr); }
         memset(s_blk, 0, sizeof s_blk); s_nblk = 0;
@@ -4520,6 +4650,8 @@ static void eng_release_device(void)
 #ifdef __ANDROID__
     __atomic_store_n(&s_fg_turbo_pending, 0, __ATOMIC_RELEASE);
 #endif
+    s_has_dyn_rendering = 1;
+    s_has_dyn_topo = 1;
     s_has_mirror_clamp = 0;
     s_has_independent_blend = 0;
     s_depth_fmt = VK_FORMAT_D32_SFLOAT_S8_UINT;
