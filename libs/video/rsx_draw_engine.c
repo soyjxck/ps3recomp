@@ -1534,6 +1534,7 @@ static float eng_movie_u2f(u32 u) { float f; memcpy(&f, &u, 4); return f; }
 typedef struct {
     int have;               /* a luma plane's geometry was seen */
     int valid;              /* x0..y1 are the picture's rect, fractions of the plane */
+    int fullframe;          /* non-zero once full-frame 16:9 video is confirmed */
     unsigned n;             /* frames the candidate has held */
     u32 w, h;               /* luma plane, pixels */
     u32 top, bot;           /* the crop's bars, rows */
@@ -1591,7 +1592,7 @@ static int eng_movie_snapshot(float* x0, float* y0, float* x1, float* y1)
 static int eng_movie_effective_bounds(float* x0, float* y0, float* x1, float* y1)
 {
     if (!eng_movie_snapshot(x0, y0, x1, y1)) return 0;
-    if (1.0f - *y1 > 0.10f && *y1 < 660.0f / 720.0f)
+    if ((1.0f - *y1) > *y0 + 0.04f && *y1 < 660.0f / 720.0f)
         *y1 = 660.0f / 720.0f;
     return 1;
 }
@@ -1888,7 +1889,7 @@ static void eng_movie_plane_sample(u32 w, u32 h, u32 pitch, const u8* src)
     if (row < w) return;
     eng_movie_crop* m = &s_movie;
     const int fresh = !m->have || m->w != w || m->h != h ||
-                      g.frames - m->last_upload > 8u || m->novideo >= 4u;
+                      g.frames - m->last_upload > 45u || m->novideo >= 4u;
     if (fresh) {
         memset(m, 0, sizeof *m);
         m->have = 1; m->w = w; m->h = h;
@@ -1896,6 +1897,7 @@ static void eng_movie_plane_sample(u32 w, u32 h, u32 pitch, const u8* src)
     }
     m->last_upload = g.frames;
     m->novideo = 0;
+    if (m->fullframe) return;
 
     u32 top = 0;
     while (top <= h / 3u && top < h && eng_movie_row_black(src + (size_t)top * row, w)) top++;
@@ -1906,8 +1908,14 @@ static void eng_movie_plane_sample(u32 w, u32 h, u32 pitch, const u8* src)
 
     /* Picture where the committed crop says there are bars: the crop was a
      * dark scene's edge, not baked bars. Drop it (after a second frame so a
-     * block's bleed cannot do it). */
-    if (m->valid && (top + 8u < m->top || bot + 8u < m->bot)) {
+     * block's bleed cannot do it). For asymmetric cinema bars (54/126), the
+     * native player renders subtitles in the bottom bar, so only drop if
+     * the top bar is breached or the bottom bar shrinks below 40 rows. */
+    const int asym_committed = m->top >= 48u && m->top <= 60u && m->bot >= 118u && m->bot <= 132u;
+    const int bar_breached = asym_committed
+        ? (top + 8u < m->top || bot < 40u)
+        : (top + 8u < m->top || bot + 8u < m->bot);
+    if (m->valid && bar_breached) {
         if (++m->less >= 2u) {
             if (present_crop_log_on())
                 fprintf(stderr, "[present] movie picture: cleared crop (picture at rows %u..%u of %u)\n",
@@ -1922,12 +1930,15 @@ static void eng_movie_plane_sample(u32 w, u32 h, u32 pitch, const u8* src)
 
     if (top == 0 && bot == 0) {      /* picture at both edges: no baked bars */
         m->n = 0;
-        if (++m->nobars >= 2u && m->valid) {
-            if (present_crop_log_on())
-                fprintf(stderr, "[present] movie picture: cleared crop (no bars at rows 0 and %u)\n", h - 1u);
-            m->valid = 0; m->top = m->bot = 0;
+        if (++m->nobars >= 2u) {
+            m->fullframe = 1;
             m->nobars = 0;
-            eng_movie_publish();
+            if (m->valid) {
+                if (present_crop_log_on())
+                    fprintf(stderr, "[present] movie picture: cleared crop (no bars at rows 0 and %u)\n", h - 1u);
+                m->valid = 0; m->top = m->bot = 0;
+                eng_movie_publish();
+            }
         }
         return;
     }
@@ -1946,14 +1957,25 @@ static void eng_movie_plane_sample(u32 w, u32 h, u32 pitch, const u8* src)
     if (!(pa >= 2.28f && pa <= 2.46f) || !(standard || diff <= 12u)) { m->n = 0; return; }
     /* The rows just inside the bars must be picture (a dark frame looks
      * like more bar; wait for a lit one). */
-    if (eng_movie_row_max(src + (size_t)top * row, w) < 56u ||
-        eng_movie_row_max(src + (size_t)(h - 1u - bot) * row, w) < 56u) { m->n = 0; return; }
-    if (top == m->ctop && bot == m->cbot) { if (m->n < 1000000u) m->n++; }
-    else { m->ctop = top; m->cbot = bot; m->n = 1; }
+    const unsigned mt = eng_movie_row_max(src + (size_t)top * row, w);
+    const unsigned mb = eng_movie_row_max(src + (size_t)(h - 1u - bot) * row, w);
+    if (standard) {
+        if (mt < 56u && mb < 56u) { m->n = 0; return; }
+    } else {
+        if (mt < 56u || mb < 56u) { m->n = 0; return; }
+    }
+    const u32 dt = top > m->ctop ? top - m->ctop : m->ctop - top;
+    const u32 db = bot > m->cbot ? bot - m->cbot : m->cbot - bot;
+    if (m->n > 0u && dt <= 1u && db <= 1u) {
+        if (top < m->ctop) m->ctop = top;
+        if (bot < m->cbot) m->cbot = bot;
+        if (m->n < 1000000u) m->n++;
+    } else {
+        m->ctop = top; m->cbot = bot; m->n = 1;
+    }
     if (m->n < 2u) return;
-    if (!m->valid || m->top != top || m->bot != bot) {
-        if (!m->valid || m->n >= 30u)
-            eng_movie_commit(m, top, bot);
+    if (!m->valid || (m->n >= 30u && (m->top != m->ctop || m->bot != m->cbot))) {
+        eng_movie_commit(m, m->ctop, m->cbot);
     }
 }
 
