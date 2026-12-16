@@ -357,6 +357,11 @@ typedef struct rsx_draw_backend {
      * deliver its occlusion reports (rsx_draw_engine_query_result), then call
      * done(arg), from whatever thread the backend learns of it on. */
     void (*submit_fenced)(void* user, void (*done)(void* arg), void* arg);
+    /* Optional: non-zero when cull/front/depth states are dynamic (Vulkan
+     * extended dynamic state), so pipeline keys zero those fields and the
+     * engine passes the live state via set_render_state before each draw. */
+    int has_eds;
+    void (*set_render_state)(void* user, const rsx_be_render_state* rs);
 } rsx_draw_backend;
 
 /* ---- the engine --------------------------------------------------------- */

@@ -154,6 +154,8 @@ static struct {
     VkBuffer vb, ib; VkDeviceSize voff;
     VkViewport vp; VkRect2D sc; u32 sref;
     u8 has_vp, has_sc, has_sref;
+    u8 eds_cull, eds_front, eds_depth_test, eds_depth_write, eds_depth_func;
+    u8 has_eds;
     u8 has_bind;                              /* s_bind: what `set` was made from */
 } s_st;
 /* The last draw's set, as the records name it. */
@@ -206,6 +208,35 @@ static void st_viewport(const VkViewport* vp, const VkRect2D* sc, u32 sref)
         vkCmdSetStencilReference(s_cmd, VK_STENCIL_FACE_FRONT_AND_BACK, sref);
         s_st.sref = sref; s_st.has_sref = 1;
     }
+}
+static void st_eds(u8 cull, u8 front, u8 dt, u8 dw, u8 df)
+{
+    if (!s_has_eds) return;
+    if (!s_st.has_eds || cull != s_st.eds_cull) {
+        s_vkCmdSetCullMode(s_cmd, (VkCullModeFlags)cull);
+        s_st.eds_cull = cull;
+    }
+    if (!s_st.has_eds || front != s_st.eds_front) {
+        s_vkCmdSetFrontFace(s_cmd, (VkFrontFace)front);
+        s_st.eds_front = front;
+    }
+    if (!s_st.has_eds || dt != s_st.eds_depth_test) {
+        s_vkCmdSetDepthTestEnable(s_cmd, dt ? VK_TRUE : VK_FALSE);
+        s_st.eds_depth_test = dt;
+    }
+    if (!s_st.has_eds || dw != s_st.eds_depth_write) {
+        s_vkCmdSetDepthWriteEnable(s_cmd, dw ? VK_TRUE : VK_FALSE);
+        s_st.eds_depth_write = dw;
+    }
+    if (!s_st.has_eds || df != s_st.eds_depth_func) {
+        s_vkCmdSetDepthCompareOp(s_cmd, (VkCompareOp)df);
+        s_st.eds_depth_func = df;
+    }
+    s_st.has_eds = 1;
+}
+static void st_eds_default(void)
+{
+    st_eds((u8)VK_CULL_MODE_NONE, (u8)VK_FRONT_FACE_CLOCKWISE, 0, 0, (u8)VK_COMPARE_OP_ALWAYS);
 }
 static void st_set(VkDescriptorSet set, u32 vs_off, u32 fs_off)
 {
@@ -1121,6 +1152,7 @@ static void eng_ms_refresh(u32 h)
     VkViewport vp = { 0.0f, (float)o->h, (float)o->w, -(float)o->h, 0.0f, 1.0f };
     VkRect2D sc = { { 0, 0 }, { o->w, o->h } };
     st_viewport(&vp, &sc, 0);
+    st_eds_default();
     st_topology(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
     if (eng_helper_set(o, NULL, 0, 0, 0)) vkCmdDraw(s_cmd, 3, 1, 0, 0);
     vkCmdEndRendering(s_cmd);
@@ -1266,6 +1298,7 @@ static void eng_split(void)
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     vkBeginCommandBuffer(s_cmd, &bi);
     st_reset();
+    st_eds_default();
     s_part_recs = 0;
 }
 static int eng_split_due(u32 times)
@@ -1519,6 +1552,7 @@ static void eng_encode_draw(const EngRecord* r)
     VkViewport vp; VkRect2D sc;
     eng_vp_sc(r, p.scaled, p.tw, p.th, &vp, &sc);
     st_viewport(&vp, &sc, r->stencil_ref);
+    st_eds(r->eds_cull, r->eds_front, r->eds_depth_test, r->eds_depth_write, r->eds_depth_func);
 
     VkDescriptorSet set = s_st.set;
     if (!same_set) {
@@ -1653,6 +1687,7 @@ static void eng_present_pass(VkPipeline pso, u32 src_h, u32 dst_h)
     VkViewport vp = { 0.0f, (float)dst->h, (float)dst->w, -(float)dst->h, 0.0f, 1.0f };
     VkRect2D sc = { { 0, 0 }, { dst->w, dst->h } };
     st_viewport(&vp, &sc, 0);
+    st_eds_default();
     st_topology(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
     EngObj* const sv = eng_obj(src_h);
     if (sv && sv->kind == OBJ_VIEW) eng_view_follow(sv, src);
@@ -1821,6 +1856,7 @@ static int eng_swap_rcas_pass(u32 src_h, u32 img_index, const float lvp[4], cons
     VkViewport vp = { 0.0f, 0.0f, (float)s_swap_ext.width, (float)s_swap_ext.height, 0.0f, 1.0f };
     VkRect2D sc = { { x0, y0 }, { (u32)(x1 - x0), (u32)(y1 - y0) } };
     st_viewport(&vp, &sc, 0);
+    st_eds_default();
     st_topology(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
     if (eng_helper_set(src, NULL, ENG_SMP_LINEAR, ENG_CB_HDR, s_slot * 256u + 64u))
         vkCmdDraw(s_cmd, 3, 1, 0, 0);
@@ -1875,6 +1911,7 @@ static void eng_encode_depth_resolve(const EngRecord* r)
     VkViewport vp = { 0.0f, (float)dst->h, (float)dst->w, -(float)dst->h, 0.0f, 1.0f };
     VkRect2D sc = { { 0, 0 }, { dst->w, dst->h } };
     st_viewport(&vp, &sc, 0);
+    st_eds_default();
     st_topology(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
     if (!eng_helper_set(src, NULL, 0, 0, 0)) return;
     vkCmdDraw(s_cmd, 3, 1, 0, 0);
@@ -1922,6 +1959,7 @@ static void eng_encode_begin(void)
     s_in_render = 0; s_pass.valid = 0;
     s_clear_done = 0;
     st_reset();
+    st_eds_default();
     s_enc_i = 0;
 }
 static void eng_encode_range(u32 from, u32 to, u32 clear_new)
@@ -3034,7 +3072,7 @@ static void eng_present(void* user, u32 surface)
 static int eng_init(void* user, u32 width, u32 height) { (void)user; (void)width; (void)height; return s_dev ? 0 : -1; }
 static void eng_shutdown(void* user);
 
-static const rsx_draw_backend s_engine_backend = {
+static rsx_draw_backend s_engine_backend = {
     .user                 = NULL,
     .init                 = eng_init,
     .shutdown             = eng_shutdown,
@@ -3065,6 +3103,7 @@ static const rsx_draw_backend s_engine_backend = {
     .set_viewport         = eng_set_viewport,
     .set_scissor          = eng_set_scissor,
     .set_stencil_ref      = eng_set_stencil_ref,
+    .set_render_state     = eng_set_render_state,
     .draw                 = eng_draw,
     .buffer_wrap          = eng_buffer_wrap,
     .buffer_release       = eng_buffer_release,
@@ -3738,10 +3777,14 @@ static int eng_init_device(void)
             VK_API_VERSION_MAJOR(s_props.apiVersion), VK_API_VERSION_MINOR(s_props.apiVersion), VK_API_VERSION_PATCH(s_props.apiVersion));
     /* The driver and the card's own memory, for a player's log (a driver
      * version is most of what a GPU-specific report needs). */
+    int is_turnip = 0;
     {   VkPhysicalDeviceDriverProperties dp = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES };
         VkPhysicalDeviceProperties2 p2 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2 };
         p2.pNext = &dp;
         vkGetPhysicalDeviceProperties2(s_phys, &p2);
+        is_turnip = (dp.driverID == VK_DRIVER_ID_MESA_TURNIP) ||
+                    (strstr(dp.driverName, "turnip") != NULL) ||
+                    (strstr(dp.driverName, "Turnip") != NULL);
         unsigned long long local = 0;
         for (u32 i = 0; i < s_memprops.memoryHeapCount; i++)
             if (s_memprops.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) local += s_memprops.memoryHeaps[i].size;
@@ -3802,15 +3845,38 @@ static int eng_init_device(void)
     if (s_has_maint5) dext[ndext++] = "VK_KHR_maintenance5";   /* point size 1 without the shader writing it */
     s_has_conservative = has_ext(ep, ne, VK_EXT_CONSERVATIVE_RASTERIZATION_EXTENSION_NAME);
     if (s_has_conservative) dext[ndext++] = VK_EXT_CONSERVATIVE_RASTERIZATION_EXTENSION_NAME;   /* eng_copy_pso */
+    const int has_eds_ext = has_ext(ep, ne, VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME);
     free(ep);
 
     VkPhysicalDeviceVulkan13Features f13 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES };
     VkPhysicalDeviceVulkan12Features f12 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES };
     VkPhysicalDeviceMaintenance5FeaturesKHR fm5 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_FEATURES_KHR };
+    VkPhysicalDeviceExtendedDynamicStateFeaturesEXT feds = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT };
     VkPhysicalDeviceFeatures2 f2 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 };
-    f2.pNext = &f12; f12.pNext = &f13; f13.pNext = s_has_maint5 ? &fm5 : NULL;
+    f2.pNext = &f12; f12.pNext = &f13;
+    {
+        void** f_tail = &f13.pNext;
+        if (s_has_maint5) { *f_tail = &fm5; f_tail = &fm5.pNext; }
+        if (has_eds_ext)  { *f_tail = &feds; f_tail = &feds.pNext; }
+        *f_tail = NULL;
+    }
     vkGetPhysicalDeviceFeatures2(s_phys, &f2);
     if (!f13.dynamicRendering || !f12.timelineSemaphore) { fprintf(stderr, "[RSX vulkan] dynamic rendering / timeline semaphores missing\n"); return -1; }
+    {
+        int eds_want = 1;
+        const char* e = getenv("RSX_VK_EDS");
+        if (e && *e) {
+            eds_want = (e[0] != '0');
+        } else {
+            const int is_adreno8_stock = (s_props.vendorID == 0x5143u) && !is_turnip &&
+                (strstr(s_props.deviceName, "Adreno (TM) 8") != NULL ||
+                 strstr(s_props.deviceName, "Adreno 8") != NULL);
+            if (is_adreno8_stock) eds_want = 0;
+        }
+        s_has_eds = (eds_want && ((has_eds_ext && feds.extendedDynamicState) ||
+                                  (!has_eds_ext && s_props.apiVersion >= VK_API_VERSION_1_3))) ? 1 : 0;
+        if (s_has_eds && has_eds_ext) dext[ndext++] = VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME;
+    }
     {   /* SignedZeroInfNanPreserve on the shaders where the device keeps it (eng_spv_preserve_nan) */
         VkPhysicalDeviceVulkan12Properties p12 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES };
         VkPhysicalDeviceProperties2 p2 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2 };
@@ -3825,8 +3891,15 @@ static int eng_init_device(void)
     VkPhysicalDeviceVulkan13Features e13 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES };
     VkPhysicalDeviceVulkan12Features e12 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES };
     VkPhysicalDeviceMaintenance5FeaturesKHR em5 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_FEATURES_KHR };
+    VkPhysicalDeviceExtendedDynamicStateFeaturesEXT eeds = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT };
     VkPhysicalDeviceFeatures2 e2 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 };
-    e2.pNext = &e12; e12.pNext = &e13; e13.pNext = (s_has_maint5 && fm5.maintenance5) ? &em5 : NULL;
+    e2.pNext = &e12; e12.pNext = &e13;
+    {
+        void** e_tail = &e13.pNext;
+        if (s_has_maint5 && fm5.maintenance5) { *e_tail = &em5; e_tail = &em5.pNext; }
+        if (s_has_eds && has_eds_ext) { eeds.extendedDynamicState = VK_TRUE; *e_tail = &eeds; e_tail = &eeds.pNext; }
+        *e_tail = NULL;
+    }
     e13.dynamicRendering = VK_TRUE;
     /* Out-of-bounds texelFetch (e.g., FSR 3 edge taps) returns (0,0,0,0) instead of undefined values. */
     e13.robustImageAccess = f13.robustImageAccess;
@@ -3852,8 +3925,13 @@ static int eng_init_device(void)
             fprintf(stderr, "[rsx engine/vulkan] depth targets cleared in passes, with no TRANSFER_DST (RSX_DEPTH_CLEAR_PASS): "
                             "a driver's hierarchical depth may keep them (ZCULL on NVK)\n");
     }
+#ifdef __ANDROID__
+    e2.features.occlusionQueryPrecise = VK_FALSE;
+    s_query_precise = 0;
+#else
     e2.features.occlusionQueryPrecise = f2.features.occlusionQueryPrecise;
     s_query_precise = f2.features.occlusionQueryPrecise ? 1 : 0;
+#endif
     e2.features.independentBlend = f2.features.independentBlend;
     s_has_independent_blend = (e2.features.independentBlend == VK_TRUE);
     e2.features.shaderClipDistance = f2.features.shaderClipDistance;
@@ -3879,13 +3957,36 @@ static int eng_init_device(void)
 #define VK_LOAD_D(n) n = (PFN_##n)vkGetDeviceProcAddr(s_dev, #n);
     VK_DEVICE_FNS(VK_LOAD_D)
 #undef VK_LOAD_D
+    if (s_has_eds) {
+        s_vkCmdSetCullMode = (PFN_vkCmdSetCullMode)vkGetDeviceProcAddr(s_dev, "vkCmdSetCullMode");
+        if (!s_vkCmdSetCullMode)
+            s_vkCmdSetCullMode = (PFN_vkCmdSetCullMode)vkGetDeviceProcAddr(s_dev, "vkCmdSetCullModeEXT");
+        s_vkCmdSetFrontFace = (PFN_vkCmdSetFrontFace)vkGetDeviceProcAddr(s_dev, "vkCmdSetFrontFace");
+        if (!s_vkCmdSetFrontFace)
+            s_vkCmdSetFrontFace = (PFN_vkCmdSetFrontFace)vkGetDeviceProcAddr(s_dev, "vkCmdSetFrontFaceEXT");
+        s_vkCmdSetDepthTestEnable = (PFN_vkCmdSetDepthTestEnable)vkGetDeviceProcAddr(s_dev, "vkCmdSetDepthTestEnable");
+        if (!s_vkCmdSetDepthTestEnable)
+            s_vkCmdSetDepthTestEnable = (PFN_vkCmdSetDepthTestEnable)vkGetDeviceProcAddr(s_dev, "vkCmdSetDepthTestEnableEXT");
+        s_vkCmdSetDepthWriteEnable = (PFN_vkCmdSetDepthWriteEnable)vkGetDeviceProcAddr(s_dev, "vkCmdSetDepthWriteEnable");
+        if (!s_vkCmdSetDepthWriteEnable)
+            s_vkCmdSetDepthWriteEnable = (PFN_vkCmdSetDepthWriteEnable)vkGetDeviceProcAddr(s_dev, "vkCmdSetDepthWriteEnableEXT");
+        s_vkCmdSetDepthCompareOp = (PFN_vkCmdSetDepthCompareOp)vkGetDeviceProcAddr(s_dev, "vkCmdSetDepthCompareOp");
+        if (!s_vkCmdSetDepthCompareOp)
+            s_vkCmdSetDepthCompareOp = (PFN_vkCmdSetDepthCompareOp)vkGetDeviceProcAddr(s_dev, "vkCmdSetDepthCompareOpEXT");
+        if (!s_vkCmdSetCullMode || !s_vkCmdSetFrontFace || !s_vkCmdSetDepthTestEnable ||
+            !s_vkCmdSetDepthWriteEnable || !s_vkCmdSetDepthCompareOp) {
+            s_has_eds = 0;
+        }
+    }
+    s_engine_backend.has_eds = s_has_eds;
+    fprintf(stderr, "[rsx engine/vulkan] extended dynamic state: eds=%d\n", s_has_eds);
     {
         const char* pc_dir = getenv("PS3RECOMP_SPIRV_CACHE");
         s_pc_path[0] = '\0';
         void* pc_data = NULL;
         size_t pc_size = 0;
         if (pc_dir && *pc_dir) {
-            snprintf(s_pc_path, sizeof s_pc_path, "%s/vk_pipeline_cache.bin", pc_dir);
+            snprintf(s_pc_path, sizeof s_pc_path, "%s/vk_pipeline_cache%s.bin", pc_dir, s_has_eds ? "_eds1" : "");
             FILE* f = fopen(s_pc_path, "rb");
             if (f) {
                 if (fseek(f, 0, SEEK_END) == 0) {

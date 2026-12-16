@@ -4153,12 +4153,34 @@ static double eng_pipe_wait_done(eng_pipe_job* j)
                 done ? "" : " -- still not built, skipped until it is");
     return ms;
 }
+static double eng_pipe_wait_budgeted(eng_pipe_job* j)
+{
+    static double s_wait_budget = -1.0;
+    static u32 s_wait_frame = ~0u;
+    static double s_wait_ms = 0.0;
+    if (s_wait_budget < 0.0) {
+        const char* e = getenv("RSX_PIPE_WAIT_MS");
+#ifdef __ANDROID__
+        s_wait_budget = (e && *e) ? atof(e) : 80.0;
+#else
+        s_wait_budget = (e && *e) ? atof(e) : 10000.0;
+#endif
+    }
+    if (s_wait_frame != g.frames) {
+        s_wait_frame = g.frames;
+        s_wait_ms = 0.0;
+    }
+    if (s_wait_budget <= 0.0 || s_wait_ms >= s_wait_budget) return 0.0;
+    const double ms = eng_pipe_wait_done(j);
+    s_wait_ms += ms;
+    return ms;
+}
 /* An entry whose build is in flight: its handle once done (and the job
  * freed), else 0. `wait`: an opaque draw's (eng_pipe_must_wait), done first. */
 static u32 eng_pipe_poll(eng_pipeline* p, int wait)
 {
     if (!p->pending) return p->handle;
-    if (wait) eng_pipe_wait_done(p->job);
+    if (wait) eng_pipe_wait_budgeted(p->job);
     if (!__atomic_load_n(&p->job->done, __ATOMIC_ACQUIRE)) return 0;
     p->handle = p->job->handle;
     p->pending = 0;
@@ -4732,6 +4754,18 @@ static u32 eng_pipeline_get(const rsx_vertex_layout_plan* layout,
     const int unnorm_vol = (unnorm_mask & vol_mask) != 0;
     const int slow = eng_slow();
     const int must_wait = eng_pipe_must_wait(rs);
+    rsx_be_render_state rs_norm;
+    if (g.be && g.be->has_eds) {
+        rs_norm = *rs;
+        rs_norm.cull_enable = 0;
+        rs_norm.cull_face = 0;
+        rs_norm.front_face = 0;
+        rs_norm.depth_test = 0;
+        rs_norm.depth_write = 0;
+        rs_norm.depth_func = 0;
+        rs = &rs_norm;
+        if (rs_id) rs_id = eng_render_state_id(rs);
+    }
 
     eng_pipe_fast want, *fast = NULL;
     { static int on = -1;
@@ -4898,7 +4932,7 @@ static u32 eng_pipeline_get(const rsx_vertex_layout_plan* layout,
 #if defined(ENG_ASYNC_BUILDS)
     if (vi > 0 && fi > 0 && !fixed && eng_async_on()) {
         job = eng_pipe_submit(s_vs_hlsl, s_ps_hlsl, rs, layout, layout->stride, rt_fmt, rt_count);
-        if (job && must_wait) eng_pipe_wait_done(job);
+        if (job && must_wait) eng_pipe_wait_budgeted(job);
         if (job && __atomic_load_n(&job->done, __ATOMIC_ACQUIRE)) {
             handle = job->handle; free(job); job = NULL;
         } else if (job) {
@@ -6939,6 +6973,7 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
     if (g.q_cur && g.be->query_set) { g.be->query_set(g.be->user, g.q_cur); g.q_draws++; }
     for (u32 i = 0; i < n_targets; i++)
         if (g.surfaces[targets[i]].feedback_alpha && (i || !eng_keeps_alpha(rs))) g.surfaces[targets[i]].feedback_alpha = 0;
+    if (g.be->set_render_state) g.be->set_render_state(g.be->user, rs);
     if (vce && vce->buf)
         g.be->draw_buffer(g.be->user, topology, vce->buf, 0, uploaded,
                           layout.stride, vce->ib_off, indexed ? n_draw : 0);
