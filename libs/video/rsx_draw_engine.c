@@ -3876,8 +3876,9 @@ static int eng_pipe_nthreads(void)
 #else
         n = (int)sysconf(_SC_NPROCESSORS_ONLN) - 2;
 #endif
+        if (n < 2) n = 2;
     }
-    if (n < 2) n = 2;
+    if (n < 1) n = 1;
     if (n > PJ_MAX_THREADS) n = PJ_MAX_THREADS;
     return n;
 }
