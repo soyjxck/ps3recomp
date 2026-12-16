@@ -244,6 +244,7 @@ static int eng_copy_draw(const EngRecord* r, const EngPassOf* p, const EngObj* f
     VkViewport vp; VkRect2D sc;
     eng_vp_sc(r, p->scaled, p->tw, p->th, &vp, &sc);
     st_viewport(&vp, &sc, r->stencil_ref);
+    st_eds_default();
     st_set(set, vs_st ? r->vs_cb_off - vs_st->base : 0u, 0u);
     s_st.has_bind = 0;
     st_vertices(b.vbuf, b.voff);

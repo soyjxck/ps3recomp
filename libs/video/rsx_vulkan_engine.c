@@ -520,6 +520,7 @@ typedef struct {
      * staged as one block (eng_bind_vs_constants_prev); vsp_bytes 0: none */
     u32 vsp_off, vsp_bytes;
     u8 view;           /* a draw of the title's view that writes depth (g_rsx_view_draw) */
+    u8 eds_cull, eds_front, eds_depth_test, eds_depth_write, eds_depth_func;
 } EngRecord;
 
 typedef struct {
@@ -635,6 +636,12 @@ static u32 s_pipe_gen;
 static SRWLOCK s_mem_lock = SRWLOCK_INIT;
 static SRWLOCK s_obj_lock = SRWLOCK_INIT;   /* an object's slot being taken: the walker and the encoder make them */
 static int s_has_maint5, s_query_precise, s_has_conservative;
+static int s_has_eds = 0;
+static PFN_vkCmdSetCullMode s_vkCmdSetCullMode;
+static PFN_vkCmdSetFrontFace s_vkCmdSetFrontFace;
+static PFN_vkCmdSetDepthTestEnable s_vkCmdSetDepthTestEnable;
+static PFN_vkCmdSetDepthWriteEnable s_vkCmdSetDepthWriteEnable;
+static PFN_vkCmdSetDepthCompareOp s_vkCmdSetDepthCompareOp;
 static int s_has_mirror_clamp = 0;
 static int s_has_independent_blend = 0;
 static int s_r32f_linear = 1, s_rgba32f_linear = 1;
@@ -2394,10 +2401,18 @@ static VkPipeline eng_build_pso(const EngPipeline* p, int cls, VkShaderModule fs
     VkPipelineColorBlendStateCreateInfo cb = { VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO };
     cb.attachmentCount = natt; cb.pAttachments = bas;
 
-    VkDynamicState dyn[4] = { VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR,
+    VkDynamicState dyn[9] = { VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR,
                               VK_DYNAMIC_STATE_STENCIL_REFERENCE, VK_DYNAMIC_STATE_PRIMITIVE_TOPOLOGY };
+    u32 ndyn = 4;
+    if (s_has_eds) {
+        dyn[ndyn++] = VK_DYNAMIC_STATE_CULL_MODE_EXT;
+        dyn[ndyn++] = VK_DYNAMIC_STATE_FRONT_FACE_EXT;
+        dyn[ndyn++] = VK_DYNAMIC_STATE_DEPTH_TEST_ENABLE_EXT;
+        dyn[ndyn++] = VK_DYNAMIC_STATE_DEPTH_WRITE_ENABLE_EXT;
+        dyn[ndyn++] = VK_DYNAMIC_STATE_DEPTH_COMPARE_OP_EXT;
+    }
     VkPipelineDynamicStateCreateInfo dy = { VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO };
-    dy.dynamicStateCount = 4; dy.pDynamicStates = dyn;
+    dy.dynamicStateCount = ndyn; dy.pDynamicStates = dyn;
 
     VkPipelineRenderingCreateInfo ri = { VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO };
     ri.colorAttachmentCount = natt; ri.pColorAttachmentFormats = fmts;
@@ -2559,6 +2574,13 @@ static u32 eng_pipeline_entry(const char* vs_hlsl, const char* ps_hlsl, const rs
                               rsx_be_format rt_fmt, u32 rt_count)
 {
     if (!s_dev || !vertex_stride) return 0;
+    rsx_be_render_state rs_norm;
+    if (s_has_eds) {
+        rs_norm = *rs;
+        rs_norm.cull_enable = rs_norm.cull_face = rs_norm.front_face = 0;
+        rs_norm.depth_test = rs_norm.depth_write = rs_norm.depth_func = 0;
+        rs = &rs_norm;
+    }
     if (!rt_count) rt_count = 1;
     if (rt_count > RSX_BE_MAX_COLOR_TARGETS) rt_count = RSX_BE_MAX_COLOR_TARGETS;
     VkShaderModule vs = eng_module(vs_hlsl, RSX_SPV_STAGE_VERTEX, "vp");
@@ -3335,6 +3357,11 @@ static u32 eng_depth_snapshot_rgba8(void* user, u32 depth, u32 w, u32 h) { (void
 static u32 eng_query_begin(void* user)
 {
     (void)user;
+#ifdef __ANDROID__
+    static int skip_occ = -1;
+    if (skip_occ < 0) { const char* e = getenv("RSX_SKIP_OCCLUSION"); skip_occ = (e && *e && e[0] != '0') ? 1 : 0; }
+    if (skip_occ) return 0;
+#endif
     const u32 slot = s_vis_next++ % ENG_VIS_SLOTS;
     s_vis_count[slot] = 0;
     return slot + 1;
@@ -3492,6 +3519,22 @@ static void eng_set_viewport(void* user, float x, float y, float w, float h)
 static void eng_set_scissor(void* user, u32 x, u32 y, u32 w, u32 h)
 { (void)user; s_pending.sc[0] = x; s_pending.sc[1] = y; s_pending.sc[2] = w; s_pending.sc[3] = h; }
 static void eng_set_stencil_ref(void* user, u32 ref) { (void)user; s_pending.stencil_ref = ref; }
+static void eng_set_render_state(void* user, const rsx_be_render_state* rs)
+{
+    (void)user;
+    if (!rs) return;
+    u8 cull = (u8)VK_CULL_MODE_NONE;
+    if (rs->cull_enable && rs->cull_face) {
+        cull = rs->cull_face == 0x0404u ? (u8)VK_CULL_MODE_FRONT_BIT
+             : rs->cull_face == 0x0405u ? (u8)VK_CULL_MODE_BACK_BIT
+             : rs->cull_face == 0x0408u ? (u8)VK_CULL_MODE_FRONT_AND_BACK : (u8)VK_CULL_MODE_NONE;
+    }
+    s_pending.eds_cull = cull;
+    s_pending.eds_front = rs->front_face == 0x0901u ? (u8)VK_FRONT_FACE_COUNTER_CLOCKWISE : (u8)VK_FRONT_FACE_CLOCKWISE;
+    s_pending.eds_depth_test = rs->depth_test ? 1 : 0;
+    s_pending.eds_depth_write = (rs->depth_test && rs->depth_write) ? 1 : 0;
+    s_pending.eds_depth_func = (u8)(rs->depth_test ? gcm_cmp(rs->depth_func) : VK_COMPARE_OP_ALWAYS);
+}
 
 static void eng_draw(void* user, rsx_topology topology, const void* vertices, u32 vertex_count,
                      u32 stride, const u32* indices, u32 index_count)

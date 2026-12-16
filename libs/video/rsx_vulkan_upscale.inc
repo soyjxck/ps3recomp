@@ -182,6 +182,7 @@ static int eng_up_pass(VkPipeline pso, u32 dst_h, const u32* tex, u32 n, const f
     VkViewport vp = { 0.0f, (float)d->h, (float)d->w, -(float)d->h, 0.0f, 1.0f };
     VkRect2D sc = { { 0, 0 }, { d->w, d->h } };
     st_viewport(&vp, &sc, 0);
+    st_eds_default();
     st_topology(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
     const int ok = eng_helper_set_n(t, n, ENG_SMP_LINEAR, nk ? ENG_CB_UP : 0u, off);
     if (ok) vkCmdDraw(s_cmd, 3, 1, 0, 0);
@@ -1270,7 +1271,9 @@ static void eng_vel_note(void)
                          ? &s_pipe[r->pipeline - 1] : NULL;
     const EngObj* t = eng_obj(r->rt[0]);
     const EngObj* z = eng_obj(r->depth);
-    if (!p || !p->rs.depth_test || !p->rs.depth_write || !t || !z || z->kind != OBJ_DEPTH ||
+    const int dt = s_has_eds ? (int)r->eds_depth_test : (p ? (int)p->rs.depth_test : 0);
+    const int dw = s_has_eds ? (int)r->eds_depth_write : (p ? (int)p->rs.depth_write : 0);
+    if (!p || !dt || !dw || !t || !z || z->kind != OBJ_DEPTH ||
         t->w != sc_dim(s_width) || t->h != sc_dim(s_height) || z->w < t->w || z->h < t->h) return;
     if (!eng_vel_pso(r->pipeline, 2)) return;
     if (!s_vel_pend_n) {
@@ -1314,6 +1317,7 @@ static void eng_encode_velocity(const EngRecord* r)
     VkViewport vp; VkRect2D sc;
     eng_vp_sc(r, eng_obj_scale_kind(r->depth), tw, th, &vp, &sc);
     st_viewport(&vp, &sc, r->stencil_ref);
+    st_eds(r->eds_cull, r->eds_front, 1, 0, (u8)VK_COMPARE_OP_LESS_OR_EQUAL);
     st_set(set, r->vs_cb_off - vs_st->base, 0u);
     s_st.has_bind = 0;
     EngDrawBuffers b;
