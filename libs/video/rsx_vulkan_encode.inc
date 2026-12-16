@@ -3497,7 +3497,19 @@ static int eng_swapchain_create_ex(int recreate_surface)
     ci.imageUsage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
     ci.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
     ci.preTransform = pre;
-    ci.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
+    {
+        static const VkCompositeAlphaFlagBitsKHR alphas[] = {
+            VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR,
+            VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR,
+            VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR,
+            VK_COMPOSITE_ALPHA_POST_MULTIPLIED_BIT_KHR,
+        };
+        VkCompositeAlphaFlagBitsKHR alpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
+        for (size_t k = 0; k < sizeof(alphas) / sizeof(alphas[0]); k++) {
+            if (caps.supportedCompositeAlpha & alphas[k]) { alpha = alphas[k]; break; }
+        }
+        ci.compositeAlpha = alpha;
+    }
     ci.presentMode = pm; ci.clipped = VK_TRUE;
 
     VkSwapchainKHR sw = VK_NULL_HANDLE;
@@ -3747,9 +3759,39 @@ static int eng_init_device(void)
                 : s_props.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU ? "software" : "other",
                 local >> 20);
     }
-    {   VkFormatProperties fp; vkGetPhysicalDeviceFormatProperties(s_phys, ENG_DEPTH_FMT, &fp);
-        if (!(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT)) {
-            fprintf(stderr, "[RSX vulkan] D32_SFLOAT_S8_UINT depth is not supported\n"); return -1; } }
+    {
+        VkFormatProperties fp;
+        vkGetPhysicalDeviceFormatProperties(s_phys, VK_FORMAT_D32_SFLOAT_S8_UINT, &fp);
+        if (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT) {
+            s_depth_fmt = VK_FORMAT_D32_SFLOAT_S8_UINT;
+            fprintf(stderr, "[rsx engine/vulkan] depth/stencil format: D32_SFLOAT_S8_UINT\n");
+        } else {
+            vkGetPhysicalDeviceFormatProperties(s_phys, VK_FORMAT_D24_UNORM_S8_UINT, &fp);
+            if (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT) {
+                s_depth_fmt = VK_FORMAT_D24_UNORM_S8_UINT;
+                fprintf(stderr, "[rsx engine/vulkan] depth/stencil format: D24_UNORM_S8_UINT (fallback)\n");
+            } else {
+                fprintf(stderr, "[RSX vulkan] neither D32_SFLOAT_S8_UINT nor D24_UNORM_S8_UINT depth is supported\n");
+                return -1;
+            }
+        }
+    }
+    {
+        VkFormatProperties fp;
+        vkGetPhysicalDeviceFormatProperties(s_phys, VK_FORMAT_R32_SFLOAT, &fp);
+        s_r32f_linear = (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) != 0;
+        vkGetPhysicalDeviceFormatProperties(s_phys, VK_FORMAT_R32G32B32A32_SFLOAT, &fp);
+        s_rgba32f_linear = (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) != 0;
+        if (!s_r32f_linear || !s_rgba32f_linear) {
+            fprintf(stderr, "[rsx engine/vulkan] 32-bit float linear filter: R32F=%d RGBA32F=%d\n",
+                    s_r32f_linear, s_rgba32f_linear);
+        }
+    }
+    {
+        const char* lv = getenv("RSX_LOW_VRAM");
+        s_low_vram = (lv && strcmp(lv, "1") == 0) ? 1 : 0;
+        if (s_low_vram) fprintf(stderr, "[rsx engine/vulkan] RSX_LOW_VRAM=1 enabled\n");
+    }
 
     u32 ne = 0; vkEnumerateDeviceExtensionProperties(s_phys, NULL, &ne, NULL);
     VkExtensionProperties* ep = (VkExtensionProperties*)calloc(ne ? ne : 1, sizeof *ep);
@@ -3790,6 +3832,7 @@ static int eng_init_device(void)
     e13.robustImageAccess = f13.robustImageAccess;
     e12.timelineSemaphore = VK_TRUE;
     e12.samplerMirrorClampToEdge = f12.samplerMirrorClampToEdge;
+    s_has_mirror_clamp = (e12.samplerMirrorClampToEdge == VK_TRUE);
     em5.maintenance5 = fm5.maintenance5;
     e2.features.textureCompressionBC = f2.features.textureCompressionBC;
     {
@@ -3812,6 +3855,8 @@ static int eng_init_device(void)
     e2.features.occlusionQueryPrecise = f2.features.occlusionQueryPrecise;
     s_query_precise = f2.features.occlusionQueryPrecise ? 1 : 0;
     e2.features.independentBlend = f2.features.independentBlend;
+    s_has_independent_blend = (e2.features.independentBlend == VK_TRUE);
+    e2.features.shaderClipDistance = f2.features.shaderClipDistance;
     e2.features.samplerAnisotropy = f2.features.samplerAnisotropy;
     s_has_aniso = f2.features.samplerAnisotropy ? 1 : 0;
 #ifdef PS3RECOMP_VK_FSR3
@@ -4374,6 +4419,12 @@ static void eng_release_device(void)
 #ifdef __ANDROID__
     __atomic_store_n(&s_fg_turbo_pending, 0, __ATOMIC_RELEASE);
 #endif
+    s_has_mirror_clamp = 0;
+    s_has_independent_blend = 0;
+    s_depth_fmt = VK_FORMAT_D32_SFLOAT_S8_UINT;
+    s_r32f_linear = 1;
+    s_rgba32f_linear = 1;
+    s_low_vram = 0;
 }
 
 /* ---- public API ---------------------------------------------------------------------- */

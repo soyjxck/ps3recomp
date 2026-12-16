@@ -182,7 +182,8 @@
 #define ENG_STAGE_GPU     16          /* chunks in the card's memory, at most */
 #define ENG_STAGE_KEEP    8           /* chunks kept however long they go unused */
 #define ENG_STAGE_IDLE    600u        /* submits a chunk beyond those is kept unused */
-#define ENG_DEPTH_FMT     VK_FORMAT_D32_SFLOAT_S8_UINT
+static VkFormat s_depth_fmt = VK_FORMAT_D32_SFLOAT_S8_UINT;
+#define ENG_DEPTH_FMT     s_depth_fmt
 
 /* RSX_DEPTH_CLEAR_PASS: the depth targets made without TRANSFER_DST, their
  * clears done as depth attachments (a pass whose load clears, or a clear in
@@ -634,6 +635,10 @@ static u32 s_pipe_gen;
 static SRWLOCK s_mem_lock = SRWLOCK_INIT;
 static SRWLOCK s_obj_lock = SRWLOCK_INIT;   /* an object's slot being taken: the walker and the encoder make them */
 static int s_has_maint5, s_query_precise, s_has_conservative;
+static int s_has_mirror_clamp = 0;
+static int s_has_independent_blend = 0;
+static int s_r32f_linear = 1, s_rgba32f_linear = 1;
+static int s_low_vram = 0;
 
 static VkCommandBuffer s_cmd; static u32 s_slot;
 static EngObj s_obj[ENG_MAX_OBJECTS];
@@ -875,7 +880,7 @@ static VkSamplerAddressMode gcm_wrap(u32 w)
     case 1:  return VK_SAMPLER_ADDRESS_MODE_REPEAT;
     case 2:  return VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT;
     case 4:  return VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER;
-    case 6: case 7: case 8: return VK_SAMPLER_ADDRESS_MODE_MIRROR_CLAMP_TO_EDGE;
+    case 6: case 7: case 8: return s_has_mirror_clamp ? VK_SAMPLER_ADDRESS_MODE_MIRROR_CLAMP_TO_EDGE : VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
     default: return VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
     }
 }
@@ -991,7 +996,8 @@ static int mem_alloc(const VkMemoryRequirements* req, VkMemoryPropertyFlags want
     const int host = (want & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0;
     /* (what the CPU reads is little: query counts, a frame grabbed) */
     const VkDeviceSize bsize = (want & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) ? (VkDeviceSize)1 << 20
-                             : host || !image ? (VkDeviceSize)64 << 20 : (VkDeviceSize)256 << 20;
+                             : host || !image ? (VkDeviceSize)(s_low_vram ? 16 : 64) << 20
+                                              : (VkDeviceSize)(s_low_vram ? 64 : 256) << 20;
     AcquireSRWLockExclusive(&s_mem_lock);
     int ok = 0;
     if (req->size <= bsize / 2) {
@@ -1049,6 +1055,24 @@ static void mem_free(MemAlloc* a)
         memset(m, 0, sizeof *m);
     } else {
         blk_give(m, a->off, a->size);
+        if (s_low_vram && m->nfr == 1 && m->fr[0].off == 0 && m->fr[0].size == m->size) {
+            u32 empty_other = 0;
+            for (u32 b = 0; b < s_nblk; b++) {
+                const MemBlock* o = &s_blk[b];
+                if (o == m || !o->mem || o->dedicated) continue;
+                if (o->type == m->type && o->image == m->image && (o->mapped != NULL) == (m->mapped != NULL) &&
+                    o->nfr == 1 && o->fr[0].off == 0 && o->fr[0].size == o->size) {
+                    empty_other++;
+                    break;
+                }
+            }
+            if (empty_other >= 1) {
+                if (m->mapped) vkUnmapMemory(s_dev, m->mem);
+                vkFreeMemory(s_dev, m->mem, NULL);
+                free(m->fr);
+                memset(m, 0, sizeof *m);
+            }
+        }
     }
     ReleaseSRWLockExclusive(&s_mem_lock);
     memset(a, 0, sizeof *a);
@@ -1632,7 +1656,8 @@ static void eng_stage_submitted(u64 fence)
         have++;
         if (!s->in_use && s_submit_seq - s->seq > ENG_STAGE_IDLE && (old < 0 || s->cap > s_stage[old].cap)) old = i;
     }
-    if (old >= 0 && (have > ENG_STAGE_KEEP || s_stage[old].cap > ENG_STAGE_CHUNK)) eng_stage_free(&s_stage[old]);
+    const u32 keep = s_low_vram ? 3u : ENG_STAGE_KEEP;
+    if (old >= 0 && (have > keep || s_stage[old].cap > ENG_STAGE_CHUNK)) eng_stage_free(&s_stage[old]);
 }
 
 /* ---- buffers the engine keeps (vertex cache) -------------------------------------- */
@@ -2357,9 +2382,13 @@ static VkPipeline eng_build_pso(const EngPipeline* p, int cls, VkShaderModule fs
     u32 natt = p->rt_count;
     for (u32 r = 0; r < natt; r++) { bas[r] = ba; fmts[r] = p->rt_fmt; }
     if (plane && natt < RSX_BE_MAX_COLOR_TARGETS) {   /* the plane: written whole, never blended */
-        memset(&bas[natt], 0, sizeof bas[natt]);
-        bas[natt].colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
-                                   VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+        if (s_has_independent_blend != 0) {
+            memset(&bas[natt], 0, sizeof bas[natt]);
+            bas[natt].colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
+                                       VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+        } else {
+            bas[natt] = natt ? bas[0] : ba;
+        }
         fmts[natt++] = VK_FORMAT_R32G32_UINT;   /* packed (rsx_draw_backend.hdr_plane_packed) */
     }
     VkPipelineColorBlendStateCreateInfo cb = { VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO };
@@ -2899,7 +2928,11 @@ static void eng_warmup_start(void)
         s_wu_threads[s_wu_nthreads] = th;
         const int made = th != NULL;
 #else
-        const int made = pthread_create(&s_wu_threads[s_wu_nthreads], NULL, eng_warmup_thread, NULL) == 0;
+        pthread_attr_t attr;
+        pthread_attr_init(&attr);
+        pthread_attr_setstacksize(&attr, 8u * 1024u * 1024u);
+        const int made = pthread_create(&s_wu_threads[s_wu_nthreads], &attr, eng_warmup_thread, NULL) == 0;
+        pthread_attr_destroy(&attr);
 #endif
         if (made) s_wu_nthreads++;
         else __atomic_sub_fetch(&s_wu_threads_left, 1u, __ATOMIC_ACQ_REL);
@@ -3038,24 +3071,29 @@ static int eng_aniso_tex(u32 handle)
     const EngObj* o = eng_obj(handle);
     return o && o->kind == OBJ_TEXTURE && o->mips > 1;
 }
-static int eng_sampler_slot(const rsx_be_sampler_desc* d, int aniso_ok)
+static int eng_sampler_slot(const rsx_be_sampler_desc* d, int aniso_ok, VkFormat tex_fmt)
 {
     /* under a temporal upscaler the title's mipmapped textures are sharpened
      * by a negative LOD bias (rsx_vulkan_upscale.inc, eng_mip_bias) */
     float bias = aniso_ok && d->mip_present ? eng_mip_bias() : 0.0f;
     if (bias < -s_props.limits.maxSamplerLodBias) bias = -s_props.limits.maxSamplerLodBias;
-    aniso_ok = aniso_ok && eng_aniso() > 1 && d->min_linear && d->mag_linear && d->mip_present;
-    const u64 key = ((u64)(aniso_ok ? eng_aniso() : 0) << 56) | (u64)d->min_linear | ((u64)d->mag_linear << 1)
-                  | ((u64)d->mip_linear << 2) | ((u64)d->mip_present << 3)
+    const int force_nearest = (tex_fmt == VK_FORMAT_R32_SFLOAT && !s_r32f_linear) ||
+                              (tex_fmt == VK_FORMAT_R32G32B32A32_SFLOAT && !s_rgba32f_linear);
+    const int min_lin = force_nearest ? 0 : d->min_linear;
+    const int mag_lin = force_nearest ? 0 : d->mag_linear;
+    const int mip_lin = force_nearest ? 0 : d->mip_linear;
+    aniso_ok = aniso_ok && eng_aniso() > 1 && min_lin && mag_lin && d->mip_present;
+    const u64 key = ((u64)(aniso_ok ? eng_aniso() : 0) << 56) | (u64)min_lin | ((u64)mag_lin << 1)
+                  | ((u64)mip_lin << 2) | ((u64)d->mip_present << 3)
                   | ((u64)d->wrap_s << 4) | ((u64)d->wrap_t << 8) | ((u64)d->wrap_r << 12)
                   | ((u64)(u32)(d->min_lod * 256.0f) << 16)
                   | ((u64)(u32)(d->max_lod * 256.0f) << 32);
     for (u32 i = 0; i < s_samp_count; i++) if (s_samp[i].key == key && s_samp[i].bias == bias) return (int)i;
     if (s_samp_count >= ENG_MAX_SAMPLERS) return -1;
     VkSamplerCreateInfo si = { VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO };
-    si.minFilter = d->min_linear ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
-    si.magFilter = d->mag_linear ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
-    si.mipmapMode = d->mip_linear ? VK_SAMPLER_MIPMAP_MODE_LINEAR : VK_SAMPLER_MIPMAP_MODE_NEAREST;
+    si.minFilter = min_lin ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
+    si.magFilter = mag_lin ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
+    si.mipmapMode = mip_lin ? VK_SAMPLER_MIPMAP_MODE_LINEAR : VK_SAMPLER_MIPMAP_MODE_NEAREST;
     si.addressModeU = gcm_wrap(d->wrap_s); si.addressModeV = gcm_wrap(d->wrap_t); si.addressModeW = gcm_wrap(d->wrap_r);
     si.minLod = d->min_lod;
     si.maxLod = d->mip_present ? d->max_lod : 0.0f;
@@ -3404,15 +3442,22 @@ static void eng_bind_ps_constants(void* user, const void* data, u32 bytes)
 }
 /* The sampler of a unit, from what the unit had last: most draws bind the
  * samplers of the one before. */
-static struct { rsx_be_sampler_desc d; int aniso, slot; float bias; } s_samp_last[RSX_BE_MAX_TEXTURES + RSX_BE_MAX_VERTEX_TEXTURES];
-static int eng_sampler_of(u32 unit, const rsx_be_sampler_desc* d, int aniso_ok)
+static struct { rsx_be_sampler_desc d; int aniso, slot, force_nearest; float bias; } s_samp_last[RSX_BE_MAX_TEXTURES + RSX_BE_MAX_VERTEX_TEXTURES];
+static int eng_sampler_of(u32 unit, u32 tex, const rsx_be_sampler_desc* d, int aniso_ok)
 {
-    const int aniso = aniso_ok ? eng_aniso() : -1;   /* (never 0, which is nothing had yet) */
+    const EngObj* o = eng_owner(tex);
+    const VkFormat tex_fmt = o ? o->fmt : VK_FORMAT_UNDEFINED;
+    const int force_nearest = (tex_fmt == VK_FORMAT_R32_SFLOAT && !s_r32f_linear) ||
+                              (tex_fmt == VK_FORMAT_R32G32B32A32_SFLOAT && !s_rgba32f_linear);
+    const int aniso = (aniso_ok && !force_nearest) ? eng_aniso() : -1;   /* (never 0, which is nothing had yet) */
     const float bias = aniso_ok ? eng_mip_bias() : 0.0f;
-    if (s_samp_last[unit].aniso == aniso && s_samp_last[unit].bias == bias && !memcmp(&s_samp_last[unit].d, d, sizeof *d))
+    if (s_samp_last[unit].aniso == aniso && s_samp_last[unit].force_nearest == force_nearest &&
+        s_samp_last[unit].bias == bias && !memcmp(&s_samp_last[unit].d, d, sizeof *d))
         return s_samp_last[unit].slot;
-    const int slot = eng_sampler_slot(d, aniso_ok);
-    s_samp_last[unit].d = *d; s_samp_last[unit].aniso = slot >= 0 ? aniso : 0; s_samp_last[unit].slot = slot;
+    const int slot = eng_sampler_slot(d, aniso_ok, tex_fmt);
+    s_samp_last[unit].d = *d; s_samp_last[unit].aniso = slot >= 0 ? aniso : 0;
+    s_samp_last[unit].force_nearest = force_nearest;
+    s_samp_last[unit].slot = slot;
     s_samp_last[unit].bias = bias;
     return slot;
 }
@@ -3426,7 +3471,7 @@ static void eng_bind_units(u32 first, u32 n, u32* tex, int* samp, const u32* tex
     for (u32 m = was & ~mask; m; m &= m - 1u) { const u32 u = (u32)__builtin_ctz(m); tex[u] = 0; samp[u] = -1; }
     for (u32 m = mask; m; m &= m - 1u) {
         const u32 u = (u32)__builtin_ctz(m);
-        const int s = eng_sampler_of(first + u, &samplers[u], aniso && eng_aniso_tex(textures[u]));
+        const int s = eng_sampler_of(first + u, textures[u], &samplers[u], aniso && eng_aniso_tex(textures[u]));
         if (tex[u] != textures[u] || samp[u] != s) { tex[u] = textures[u]; samp[u] = s; changed = 1; }
     }
     s_pending.bmask = (s_pending.bmask & ~(all << first)) | (mask << first);
