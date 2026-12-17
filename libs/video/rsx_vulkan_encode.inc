@@ -2697,7 +2697,8 @@ static void eng_submit(u32 present_surface, int wait)
                         static int dbg = -1;   /* RSX_HDR_DEBUG=1: the plane shown (kPresentHdrHLSL) */
                         if (dbg < 0) { const char* e = getenv("RSX_HDR_DEBUG"); dbg = e && *e && *e != '0'; }
                         const float k[8] = { s_hdr_white / 80.0f, s_hdr_peak / 80.0f, s_hdr_srgb ? 1.0f : 0.0f,
-                                             hl ? (dbg ? 2.0f : 1.0f) : 0.0f, s_hdr_pq ? 1.0f : 0.0f, s_hdr_hue, 0.0f, 0.0f };
+                                             hl ? (dbg ? 2.0f : 1.0f) : 0.0f, s_hdr_pq ? 1.0f : 0.0f, s_hdr_hue,
+                                             s_hdr_sat, s_hdr_contrast };
                         eng_helper_constants(k, 8);
                         if (hl) eng_helper_t1(s_plane_obj);
                         eng_present_pass(s_present_hdr_pso, shown, ho);
@@ -3396,6 +3397,25 @@ static int eng_hdr_format_ok(VkFormat f)
     return (fp.optimalTilingFeatures & need) == need;
 }
 
+static void eng_hdr_set_metadata(void)
+{
+#ifdef VK_EXT_HDR_METADATA_EXTENSION_NAME
+    if (!s_hdr_on || !s_hdr_pq || !s_has_hdr_metadata || !s_dev || !s_swap) return;
+    PFN_vkSetHdrMetadataEXT fn = (PFN_vkSetHdrMetadataEXT)vkGetDeviceProcAddr(s_dev, "vkSetHdrMetadataEXT");
+    if (!fn) return;
+    VkHdrMetadataEXT md = { VK_STRUCTURE_TYPE_HDR_METADATA_EXT };
+    md.displayPrimaryRed   = (VkXYColorEXT){ 0.708f, 0.292f };
+    md.displayPrimaryGreen = (VkXYColorEXT){ 0.170f, 0.797f };
+    md.displayPrimaryBlue  = (VkXYColorEXT){ 0.131f, 0.046f };
+    md.whitePoint          = (VkXYColorEXT){ 0.3127f, 0.3290f };
+    md.maxLuminance = s_hdr_peak;
+    md.minLuminance = 0.001f;
+    md.maxContentLightLevel = s_hdr_peak;
+    md.maxFrameAverageLightLevel = s_hdr_white;
+    fn(s_dev, 1, &s_swap, &md);
+#endif
+}
+
 /* Make the window's surface into s_surface_new, leaving the chain's own
  * surface and images alone until a new chain is made from it. A window that is
  * not there yet (the app in the background, or its surface not made again)
@@ -3555,12 +3575,21 @@ static int eng_swapchain_create_ex(int recreate_surface)
         eng_hdr_levels(&hd);
         int pick = -1;
         if (hd.hdr || !hd.found) {
+#ifdef __ANDROID__
+            for (u32 i = 0; i < nf && pick < 0; i++)
+                if ((fmts[i].format == VK_FORMAT_A2B10G10R10_UNORM_PACK32 || fmts[i].format == VK_FORMAT_A2R10G10B10_UNORM_PACK32) &&
+                    fmts[i].colorSpace == VK_COLOR_SPACE_HDR10_ST2084_EXT && eng_hdr_format_ok(fmts[i].format)) pick = (int)i;
+            for (u32 i = 0; i < nf && pick < 0; i++)
+                if (fmts[i].format == VK_FORMAT_R16G16B16A16_SFLOAT &&
+                    fmts[i].colorSpace == VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT && eng_hdr_format_ok(fmts[i].format)) pick = (int)i;
+#else
             for (u32 i = 0; i < nf && pick < 0; i++)
                 if (fmts[i].format == VK_FORMAT_R16G16B16A16_SFLOAT &&
                     fmts[i].colorSpace == VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT && eng_hdr_format_ok(fmts[i].format)) pick = (int)i;
             for (u32 i = 0; i < nf && pick < 0; i++)
                 if ((fmts[i].format == VK_FORMAT_A2B10G10R10_UNORM_PACK32 || fmts[i].format == VK_FORMAT_A2R10G10B10_UNORM_PACK32) &&
                     fmts[i].colorSpace == VK_COLOR_SPACE_HDR10_ST2084_EXT && eng_hdr_format_ok(fmts[i].format)) pick = (int)i;
+#endif
         }
         if (pick >= 0 && eng_hdr_pso(fmts[pick].format)) {
             sf = fmts[pick];
@@ -3662,6 +3691,7 @@ static int eng_swapchain_create_ex(int recreate_surface)
         eng_swapchain_destroy_old();
     }
     s_swap = sw;
+    eng_hdr_set_metadata();
     s_swap_fmt = sf.format; s_swap_ext = caps.currentExtent;
     s_swap_n = 8;
     vkGetSwapchainImagesKHR(s_dev, s_swap, &s_swap_n, s_swap_img);
@@ -3937,6 +3967,10 @@ static int eng_init_device(void)
     const int has_eds_ext = has_ext(ep, ne, VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME);
     const int has_timeline_ext = !is_v12 && has_ext(ep, ne, VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME);
     const int has_sampler_mirror_ext = !is_v12 && has_ext(ep, ne, VK_KHR_SAMPLER_MIRROR_CLAMP_TO_EDGE_EXTENSION_NAME);
+#ifdef VK_EXT_HDR_METADATA_EXTENSION_NAME
+    s_has_hdr_metadata = !s_headless && has_ext(ep, ne, VK_EXT_HDR_METADATA_EXTENSION_NAME);
+    if (s_has_hdr_metadata) dext[ndext++] = VK_EXT_HDR_METADATA_EXTENSION_NAME;
+#endif
     free(ep);
 
     VkPhysicalDeviceVulkan13Features f13 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES };
@@ -4901,7 +4935,7 @@ static void eng_display_reload(void)
      * chain; only the levels: from the next present. */
     const int hdr_new = s_hdr_want != ohdr || s_hdr_force;
     s_hdr_force = 0;
-    if (!hdr_new && s_hdr_on) { const rsx_hdr_display d = rsx_hdr_display_query(s_hwnd); eng_hdr_levels(&d); }
+    if (!hdr_new && s_hdr_on) { const rsx_hdr_display d = rsx_hdr_display_query(s_hwnd); eng_hdr_levels(&d); eng_hdr_set_metadata(); }
     { const char* v = getenv("RSX_VSYNC"); s_vsync = (v && *v) ? (atoi(v) ? 1 : 0) : 1; }
     eng_read_scale();
     g_rsx_backend_scale = s_scale;   /* eng_rescale below, then fp_alpha.w at the next draw */
