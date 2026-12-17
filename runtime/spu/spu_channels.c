@@ -61,6 +61,8 @@ int64_t ps3_guest_ticks(int64_t host_ticks);   /* sys_timer.c: the decrementer s
  * answer from the pointer-keyed cache (ps3emu/env_cache.h). */
 #include "ps3emu/env_cache.h"
 #define getenv(name) ps3_env(name)
+/* After the macro, so the one SPU_LONGJMP_UNWIND lookup goes through ps3_env. */
+#include "spu_longjmp.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -176,23 +178,10 @@ void spu_task_begin(void)
     s_spu_halt_armed = 0;
 }
 
-/* Call right after a setjmp returned 0. On 64-bit Windows longjmp unwinds every
- * host frame between it and its setjmp (RtlUnwindEx, a function-table lookup
- * and a virtual unwind per frame), several microseconds per jump; with the
- * buffer's Frame zeroed it restores the registers directly. These jumps --
- * a halt back to spu_run_with_halt, an iret back to the drain loop that took
- * the interrupt -- only cross C frames of this runtime and of lifted code,
- * which have no destructors or __finally blocks to run. SPU_LONGJMP_UNWIND=1
- * keeps the unwinding jump. */
+/* Call right after a setjmp returned 0. See spu_longjmp.h. */
 void spu_jmp_no_unwind(void* env)
 {
-#if defined(_WIN64) && defined(_MSC_VER)
-    static int s_unwind = -1;
-    if (s_unwind < 0) s_unwind = getenv("SPU_LONGJMP_UNWIND") ? 1 : 0;
-    if (!s_unwind) ((_JUMP_BUFFER*)env)->Frame = 0;
-#else
-    (void)env;
-#endif
+    spu_longjmp_prepare(env);
 }
 
 /* A non-local return replaces the old host call chain without changing
