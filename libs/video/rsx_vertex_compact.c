@@ -6,6 +6,10 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
+
 static float rsx_compact_be_f32(const u8* p)
 {
     const u32 w = ((u32)p[0] << 24) | ((u32)p[1] << 16) |
@@ -32,6 +36,109 @@ static float rsx_compact_be_f16(const u8* p)
     memcpy(&f, &out, sizeof(f));
     return f;
 }
+
+#if defined(__aarch64__)
+static inline void rsx_neon_decode_float(const u8* src, float* v, u32 n)
+{
+    if (n == 4) {
+        const uint8x16_t b = vrev32q_u8(vld1q_u8(src));
+        vst1q_f32(v, vreinterpretq_f32_u8(b));
+    } else if (n == 3) {
+        const uint8x8_t b = vrev32_u8(vld1_u8(src));
+        vst1_f32(v, vreinterpret_f32_u8(b));
+        v[2] = rsx_compact_be_f32(src + 8);
+        v[3] = 1.0f;
+    } else if (n == 2) {
+        const uint8x8_t b = vrev32_u8(vld1_u8(src));
+        vst1_f32(v, vreinterpret_f32_u8(b));
+        v[2] = 0.0f;
+        v[3] = 1.0f;
+    } else {
+        v[0] = rsx_compact_be_f32(src);
+        v[1] = 0.0f;
+        v[2] = 0.0f;
+        v[3] = 1.0f;
+    }
+}
+
+static inline void rsx_neon_decode_half(const u8* src, float* v, u32 n)
+{
+    if (n == 4) {
+        const uint8x8_t b = vrev16_u8(vld1_u8(src));
+        vst1q_f32(v, vcvt_f32_f16(vreinterpret_f16_u8(b)));
+    } else {
+        u16 raw[4] = {0, 0, 0, 0};
+        memcpy(raw, src, (size_t)n * 2u);
+        const uint8x8_t b = vrev16_u8(vreinterpret_u8_u16(vld1_u16(raw)));
+        vst1q_f32(v, vcvt_f32_f16(vreinterpret_f16_u8(b)));
+        v[3] = 1.0f;
+    }
+}
+
+static inline void rsx_neon_decode_unorm8(const u8* src, float* v, u32 n)
+{
+    if (n == 4) {
+        u32 w;
+        memcpy(&w, src, 4);
+        const uint8x8_t u8v = vreinterpret_u8_u32(vdup_n_u32(w));
+        const uint16x8_t u16v = vmovl_u8(u8v);
+        const uint32x4_t u32v = vmovl_u16(vget_low_u16(u16v));
+        const float32x4_t fv = vmulq_n_f32(vcvtq_f32_u32(u32v), 1.0f / 255.0f);
+        vst1q_f32(v, fv);
+    } else {
+        v[0] = v[1] = v[2] = 0.0f;
+        v[3] = 1.0f;
+        for (u32 c = 0; c < n; c++)
+            v[c] = src[c] / 255.0f;
+    }
+}
+
+static inline void rsx_neon_decode_uint8(const u8* src, float* v, u32 n)
+{
+    if (n == 4) {
+        u32 w;
+        memcpy(&w, src, 4);
+        const uint8x8_t u8v = vreinterpret_u8_u32(vdup_n_u32(w));
+        const uint16x8_t u16v = vmovl_u8(u8v);
+        const uint32x4_t u32v = vmovl_u16(vget_low_u16(u16v));
+        vst1q_f32(v, vcvtq_f32_u32(u32v));
+    } else {
+        v[0] = v[1] = v[2] = 0.0f;
+        v[3] = 1.0f;
+        for (u32 c = 0; c < n; c++)
+            v[c] = (float)src[c];
+    }
+}
+
+static inline void rsx_neon_decode_snorm16(const u8* src, float* v, u32 n)
+{
+    if (n == 4) {
+        const int16x4_t s16v = vreinterpret_s16_u8(vrev16_u8(vld1_u8(src)));
+        const int32x4_t s32v = vmovl_s16(s16v);
+        const float32x4_t fv = vmulq_n_f32(vcvtq_f32_s32(s32v), 1.0f / 32767.0f);
+        vst1q_f32(v, fv);
+    } else {
+        v[0] = v[1] = v[2] = 0.0f;
+        v[3] = 1.0f;
+        for (u32 c = 0; c < n; c++)
+            v[c] = (s16)((src[c * 2] << 8) | src[c * 2 + 1]) / 32767.0f;
+    }
+}
+
+static inline void rsx_neon_decode_sint16(const u8* src, float* v, u32 n)
+{
+    if (n == 4) {
+        const int16x4_t s16v = vreinterpret_s16_u8(vrev16_u8(vld1_u8(src)));
+        const int32x4_t s32v = vmovl_s16(s16v);
+        vst1q_f32(v, vcvtq_f32_s32(s32v));
+    } else {
+        v[0] = v[1] = v[2] = 0.0f;
+        v[3] = 1.0f;
+        for (u32 c = 0; c < n; c++)
+            v[c] = (float)(s16)((src[c * 2] << 8) | src[c * 2 + 1]);
+    }
+}
+#endif
 
 int rsx_vertex_decode_element(
     u32 type, u32 size, const u8* source, float out[4])
@@ -377,7 +484,44 @@ int rsx_vertex_fetch_many(
         const u32 modulo = (plan->divider_mask >> attr) & 1u;
         const int plain = rsx_vertex_freq_plain(fetch->desc.frequency, modulo);
         const u32 n = fetch->desc.size < 4 ? fetch->desc.size : 4;
+#if defined(__aarch64__)
+#define RSX_FETCH_LOOP_VEC(decode_vec)                                          \
+    for (u32 i = 0; i < count; i++) {                                           \
+        float* v = (float*)(out + (size_t)i * stride + slot * 16u);             \
+        const u32 element = plain                                               \
+            ? ((refs[i].vertex_id + refs[i].base_index) & 0x000FFFFFu)          \
+            : rsx_vertex_element_index(refs[i].vertex_id, refs[i].base_index,   \
+                                       fetch->desc.frequency, modulo);          \
+        if (element - first > span) {                                          \
+            if (!rsx_vertex_fetch_attr_value(plan, attr, &refs[i], v)) return 0;      \
+            continue;                                                           \
+        }                                                                       \
+        const u8* src = base + (u64)(element - first) * fstride;                \
+        decode_vec;                                                             \
+    }
+#endif
+
         switch (type) {
+#if defined(__aarch64__)
+        case RSX_VTX_TYPE_FLOAT:
+            RSX_FETCH_LOOP_VEC(rsx_neon_decode_float(src, v, n))
+            break;
+        case RSX_VTX_TYPE_HALF:
+            RSX_FETCH_LOOP_VEC(rsx_neon_decode_half(src, v, n))
+            break;
+        case RSX_VTX_TYPE_UNORM8:
+            RSX_FETCH_LOOP_VEC(rsx_neon_decode_unorm8(src, v, n))
+            break;
+        case RSX_VTX_TYPE_UINT8:
+            RSX_FETCH_LOOP_VEC(rsx_neon_decode_uint8(src, v, n))
+            break;
+        case RSX_VTX_TYPE_SNORM16:
+            RSX_FETCH_LOOP_VEC(rsx_neon_decode_snorm16(src, v, n))
+            break;
+        case RSX_VTX_TYPE_SINT16:
+            RSX_FETCH_LOOP_VEC(rsx_neon_decode_sint16(src, v, n))
+            break;
+#else
         case RSX_VTX_TYPE_FLOAT:
             RSX_FETCH_LOOP(v[c] = rsx_compact_be_f32(src + c * 4))
             break;
@@ -396,6 +540,7 @@ int rsx_vertex_fetch_many(
         case RSX_VTX_TYPE_SINT16:
             RSX_FETCH_LOOP(v[c] = (float)(s16)((src[c * 2] << 8) | src[c * 2 + 1]))
             break;
+#endif
         default:   /* RSX_VTX_TYPE_CMP32: one packed word, whatever the size */
             for (u32 i = 0; i < count; i++)
                 if (!rsx_vertex_fetch_attr_value(plan, attr, &refs[i],
@@ -403,6 +548,9 @@ int rsx_vertex_fetch_many(
                     return 0;
             break;
         }
+#if defined(__aarch64__)
+#undef RSX_FETCH_LOOP_VEC
+#endif
     }
     return 1;
 }
@@ -411,8 +559,10 @@ int rsx_vertex_fetch_many(
 /* ---- rsx_vertex_fetch_all ------------------------------------------------ */
 
 static inline u32 rsx_fa_be32(const u8* p) { u32 w; memcpy(&w, p, 4); return __builtin_bswap32(w); }
+#if !defined(__aarch64__)
 static inline u16 rsx_fa_be16(const u8* p) { u16 w; memcpy(&w, p, 2); return __builtin_bswap16(w); }
 static inline float rsx_fa_f32(u32 w) { float f; memcpy(&f, &w, 4); return f; }
+#endif
 
 /* The source of refs[i]'s element for one attribute, resolved exactly as
  * rsx_vertex_fetch_one does: the prepared contiguous span, nothing for an
@@ -450,6 +600,16 @@ static inline const u8* rsx_fa_source(const rsx_vertex_fetch_plan* plan,
         memcpy(col + (size_t)i * ostride, v, 16);                              \
     }                                                                          \
     break;
+#if defined(__aarch64__)
+#define RSX_FA_RUN_VEC(decode_vec)                                             \
+    for (; i < count; i++) {                                                   \
+        const u32 rel = ((refs[i].vertex_id + refs[i].base_index) & 0x000FFFFFu) - first; \
+        if (rel > span) break;                                                 \
+        const u8* s = base + (size_t)rel * stride;                             \
+        decode_vec;                                                            \
+    }                                                                          \
+    break;
+#endif
 static u32 rsx_fa_run(const rsx_vertex_fetch_attr* fetch, const rsx_vertex_ref* refs, u32 count,
                       u8* col, u32 ostride, u32 type, u32 n)
 {
@@ -458,6 +618,21 @@ static u32 rsx_fa_run(const rsx_vertex_fetch_attr* fetch, const rsx_vertex_ref* 
     const u32 stride = fetch->stride;
     u32 i = 0;
     switch (type * 8u + n) {
+#if defined(__aarch64__)
+    case RSX_VTX_TYPE_FLOAT * 8 + 1: RSX_FA_RUN_VEC(rsx_neon_decode_float(s, (float*)(col + (size_t)i * ostride), 1))
+    case RSX_VTX_TYPE_FLOAT * 8 + 2: RSX_FA_RUN_VEC(rsx_neon_decode_float(s, (float*)(col + (size_t)i * ostride), 2))
+    case RSX_VTX_TYPE_FLOAT * 8 + 3: RSX_FA_RUN_VEC(rsx_neon_decode_float(s, (float*)(col + (size_t)i * ostride), 3))
+    case RSX_VTX_TYPE_FLOAT * 8 + 4: RSX_FA_RUN_VEC(rsx_neon_decode_float(s, (float*)(col + (size_t)i * ostride), 4))
+    case RSX_VTX_TYPE_HALF * 8 + 1: RSX_FA_RUN_VEC(rsx_neon_decode_half(s, (float*)(col + (size_t)i * ostride), 1))
+    case RSX_VTX_TYPE_HALF * 8 + 2: RSX_FA_RUN_VEC(rsx_neon_decode_half(s, (float*)(col + (size_t)i * ostride), 2))
+    case RSX_VTX_TYPE_HALF * 8 + 3: RSX_FA_RUN_VEC(rsx_neon_decode_half(s, (float*)(col + (size_t)i * ostride), 3))
+    case RSX_VTX_TYPE_HALF * 8 + 4: RSX_FA_RUN_VEC(rsx_neon_decode_half(s, (float*)(col + (size_t)i * ostride), 4))
+    case RSX_VTX_TYPE_UNORM8 * 8 + 4: RSX_FA_RUN_VEC(rsx_neon_decode_unorm8(s, (float*)(col + (size_t)i * ostride), 4))
+    case RSX_VTX_TYPE_UINT8 * 8 + 4: RSX_FA_RUN_VEC(rsx_neon_decode_uint8(s, (float*)(col + (size_t)i * ostride), 4))
+    case RSX_VTX_TYPE_SNORM16 * 8 + 2: RSX_FA_RUN_VEC(rsx_neon_decode_snorm16(s, (float*)(col + (size_t)i * ostride), 2))
+    case RSX_VTX_TYPE_SNORM16 * 8 + 4: RSX_FA_RUN_VEC(rsx_neon_decode_snorm16(s, (float*)(col + (size_t)i * ostride), 4))
+    case RSX_VTX_TYPE_SINT16 * 8 + 4: RSX_FA_RUN_VEC(rsx_neon_decode_sint16(s, (float*)(col + (size_t)i * ostride), 4))
+#else
 #define F_(c) const float f##c = rsx_fa_f32(rsx_fa_be32(s + (c) * 4u));
     case RSX_VTX_TYPE_FLOAT * 8 + 1: RSX_FA_RUN(F_(0), f0, 0.0f, 0.0f, 1.0f)
     case RSX_VTX_TYPE_FLOAT * 8 + 2: RSX_FA_RUN(F_(0) F_(1), f0, f1, 0.0f, 1.0f)
@@ -476,10 +651,14 @@ static u32 rsx_fa_run(const rsx_vertex_fetch_attr* fetch, const rsx_vertex_ref* 
     case RSX_VTX_TYPE_SNORM16 * 8 + 2: RSX_FA_RUN(S_(0) S_(1), f0, f1, 0.0f, 1.0f)
     case RSX_VTX_TYPE_SNORM16 * 8 + 4: RSX_FA_RUN(S_(0) S_(1) S_(2) S_(3), f0, f1, f2, f3)
 #undef S_
+#endif
     default: break;
     }
     return i;
 }
+#if defined(__aarch64__)
+#undef RSX_FA_RUN_VEC
+#endif
 #undef RSX_FA_RUN
 
 int rsx_vertex_fetch_all(
@@ -524,7 +703,40 @@ int rsx_vertex_fetch_all(
             v[0] = v[1] = v[2] = 0.0f; v[3] = 1.0f;                            \
             __VA_ARGS__                                                        \
         }
+#if defined(__aarch64__)
+#define RSX_FA_LOOP_VEC(decode_vec)                                            \
+        for (u32 i = from; i < count; i++) {                                   \
+            float* v = (float*)(col + (size_t)i * ostride);                    \
+            const u8* s = rsx_fa_source(plan, fetch, attr, &refs[i]);          \
+            if (!s) {                                                          \
+                if (attr == 0) return 0;                                       \
+                memcpy(v, fetch->default_value, 16);                           \
+                continue;                                                      \
+            }                                                                  \
+            decode_vec;                                                        \
+        }
+#endif
         switch (type) {
+#if defined(__aarch64__)
+        case RSX_VTX_TYPE_FLOAT:
+            RSX_FA_LOOP_VEC(rsx_neon_decode_float(s, v, n))
+            break;
+        case RSX_VTX_TYPE_HALF:
+            RSX_FA_LOOP_VEC(rsx_neon_decode_half(s, v, n))
+            break;
+        case RSX_VTX_TYPE_UNORM8:
+            RSX_FA_LOOP_VEC(rsx_neon_decode_unorm8(s, v, n))
+            break;
+        case RSX_VTX_TYPE_UINT8:
+            RSX_FA_LOOP_VEC(rsx_neon_decode_uint8(s, v, n))
+            break;
+        case RSX_VTX_TYPE_SNORM16:
+            RSX_FA_LOOP_VEC(rsx_neon_decode_snorm16(s, v, n))
+            break;
+        case RSX_VTX_TYPE_SINT16:
+            RSX_FA_LOOP_VEC(rsx_neon_decode_sint16(s, v, n))
+            break;
+#else
         case RSX_VTX_TYPE_FLOAT:
             RSX_FA_LOOP(for (u32 c = 0; c < n; c++) v[c] = rsx_fa_f32(rsx_fa_be32(s + c * 4));)
             break;
@@ -543,6 +755,7 @@ int rsx_vertex_fetch_all(
         case RSX_VTX_TYPE_SINT16:
             RSX_FA_LOOP(for (u32 c = 0; c < n; c++) v[c] = (float)(s16)rsx_fa_be16(s + c * 2);)
             break;
+#endif
         case RSX_VTX_TYPE_CMP32:
             RSX_FA_LOOP({ const u32 word = rsx_fa_be32(s);
                           s32 x = (s32)(word & 0x7FF), y = (s32)((word >> 11) & 0x7FF), z = (s32)((word >> 22) & 0x3FF);
@@ -557,6 +770,9 @@ int rsx_vertex_fetch_all(
                 memcpy(col + (size_t)i * ostride, fetch->default_value, 16);
             break;
         }
+#if defined(__aarch64__)
+#undef RSX_FA_LOOP_VEC
+#endif
 #undef RSX_FA_LOOP
     }
     return 1;
