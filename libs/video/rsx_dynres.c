@@ -183,7 +183,7 @@ static void read_env(void)
 {
     s_on = word_is_on(getenv("RSX_DYNRES"));
     if (!s_on) return;
-    s_max = env_float("RSX_SCALE", 0.5f, 8.0f, 1.0f);         /* as eng_read_scale */
+    s_max = env_float("RSX_SCALE", 0.25f, 8.0f, 1.0f);         /* as eng_read_scale */
     s_min = env_float("RSX_DYNRES_MIN", 0.1f, 8.0f, 0.5f);
     s_step = 0;
     ladder_range();
@@ -207,7 +207,7 @@ static void read_env(void)
  * a run that has stepped to 0.75 of 1.0 is at 0.75 of 1.5 after the change. */
 static void refresh_max(void)
 {
-    const float m = env_float("RSX_SCALE", 0.5f, 8.0f, 1.0f);
+    const float m = env_float("RSX_SCALE", 0.25f, 8.0f, 1.0f);
     const float lo = env_float("RSX_DYNRES_MIN", 0.1f, 8.0f, 0.5f);
     if (m == s_max && lo == s_min) return;
     s_max = m;

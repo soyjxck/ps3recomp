@@ -244,6 +244,7 @@ static int eng_copy_draw(const EngRecord* r, const EngPassOf* p, const EngObj* f
     VkViewport vp; VkRect2D sc;
     eng_vp_sc(r, p->scaled, p->tw, p->th, &vp, &sc);
     st_viewport(&vp, &sc, r->stencil_ref);
+    st_eds_default();
     st_set(set, vs_st ? r->vs_cb_off - vs_st->base : 0u, 0u);
     s_st.has_bind = 0;
     st_vertices(b.vbuf, b.voff);
@@ -355,7 +356,8 @@ static int eng_snap_swap(const EngRecord* r)
     if (eng_snap_narrow() && s_in_render && !s_cur_ms && s_cur_nrt == 1 && s_cur_rt[0] == r->depth && s_cur_depth == p.depth &&
         !s_nbar && !s_bar_global && t->layout == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL &&
         s->layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL && !eng_split_due(1)) {
-        vkCmdEndRendering(s_cmd);
+        if (s_has_dyn_rendering) vkCmdEndRendering(s_cmd);
+        else vkCmdEndRenderPass(s_cmd);
         s_in_render = 0;
         eng_images_swap(t, s);
         eng_link_barrier(t, s, p.z);

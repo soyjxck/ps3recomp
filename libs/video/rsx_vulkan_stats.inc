@@ -11,6 +11,8 @@
 #define VK_COUNTED(X) \
     X(vkCmdBeginRendering,         (VkCommandBuffer a, const VkRenderingInfo* b), (a, b)) \
     X(vkCmdEndRendering,           (VkCommandBuffer a), (a)) \
+    X(vkCmdBeginRenderPass,        (VkCommandBuffer a, const VkRenderPassBeginInfo* b, VkSubpassContents c), (a, b, c)) \
+    X(vkCmdEndRenderPass,          (VkCommandBuffer a), (a)) \
     X(vkCmdPipelineBarrier,        (VkCommandBuffer a, VkPipelineStageFlags b, VkPipelineStageFlags c, VkDependencyFlags d, uint32_t e, const VkMemoryBarrier* f, uint32_t g, const VkBufferMemoryBarrier* h, uint32_t i, const VkImageMemoryBarrier* j), (a, b, c, d, e, f, g, h, i, j)) \
     X(vkCmdBindPipeline,           (VkCommandBuffer a, VkPipelineBindPoint b, VkPipeline c), (a, b, c)) \
     X(vkCmdBindDescriptorSets,     (VkCommandBuffer a, VkPipelineBindPoint b, VkPipelineLayout c, uint32_t d, uint32_t e, const VkDescriptorSet* f, uint32_t g, const uint32_t* h), (a, b, c, d, e, f, g, h)) \

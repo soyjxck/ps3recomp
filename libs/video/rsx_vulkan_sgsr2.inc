@@ -260,6 +260,7 @@ static int eng_sgsr2_pass(VkPipeline pso, u32 dst_h, u32 ta, int sa, u32 tb, int
     VkViewport vp = { 0.0f, (float)dst->h, (float)dst->w, -(float)dst->h, 0.0f, 1.0f };
     VkRect2D sc = { { 0, 0 }, { dst->w, dst->h } };
     st_viewport(&vp, &sc, 0);
+    st_eds_default();
     st_topology(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
     const int ok = eng_helper_set3(a, sa, b, sb, c, ENG_CB_UP, cb_off);
     if (ok) vkCmdDraw(s_cmd, 3, 1, 0, 0);
