@@ -694,6 +694,9 @@ void rsx_draw_engine_present_last(void);
  * made at the first call and let go at the shutdown. Nothing before the
  * engine is up. */
 void rsx_draw_engine_present_blank(void);
+/* Pipelines a draw or a precache queued that a worker has not finished.
+ * 0 when builds run on the walker. Any thread. */
+int rsx_draw_engine_shader_pending(void);
 /* A flip the GCM drain decoded from the FIFO (a 0xFEADxxxx word): presented
  * here, in order with the draws, exactly as a 0xE944 flip is. Returns 1 when
  * the engine presented; from then on the host clock's presents are ignored. */
