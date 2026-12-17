@@ -11,6 +11,7 @@
  * probe, and every YZ_PERF_PROFILE block.
  */
 #include "rsx_draw_engine.h"
+#include "rsx_object_motion.h"
 #include "rsx_query_fence.h"
 #include "rsx_capture.h"
 
@@ -2324,11 +2325,12 @@ u32 rsx_view_frame(float view_proj[16], float translation[3], float xf[8])
  * vertex constants each opaque draw of the view had in the last frame. A draw
  * is found again by its vertex program, where its first attribute and its
  * indices are in the guest's memory, and its size. A mesh drawn several
- * times in a frame (a row of the same prop) is paired with the nearest of
- * its last-frame draws -- the one whose constants differ least -- not the
- * one in the same turn: their order changes as the camera moves, and the
- * wrong pairing is a prop that "jumped" from its neighbour's place. Two
- * tables, this frame's and the last's, swapped at each new frame. Kept only
+ * times in a frame is paired with one of its last-frame draws (rsx_object_motion.h):
+ * the nearest constants, unless the same turn is within a small margin of
+ * that nearest. The nearest alone trades two props that sit against each
+ * other every frame, and the picture of them shivers; the same turn alone
+ * jumps a prop onto its neighbour when the camera changes the draw order.
+ * Two tables, this frame's and the last's, swapped at each new frame. Kept only
  * while a backend asks (g_rsx_motion_on); RSX_OBJECT_MOTION=0 leaves it out. */
 int g_rsx_motion_on;
 #define ENG_PREV_SLOTS 2048u
@@ -2395,8 +2397,10 @@ static void eng_motion_prev(u64 vp_hash, u32 n_draw)
         if (s_prev_turn[i].key == key && s_prev_turn[i].frame == g.frames) { turn = s_prev_turn[i].n++; break; }
         if (s_prev_turn[i].frame != g.frames) { s_prev_turn[i].key = key; s_prev_turn[i].frame = g.frames; s_prev_turn[i].n = 1; break; }
     }
-    /* the nearest of the last frame's draws of it that no draw of this frame has taken */
+    /* the nearest of the last frame's draws of it that no draw of this frame has taken,
+     * and the same turn, kept when it is only a hair farther (rsx_motion_keep_turn) */
     eng_prev_entry* best = NULL; float best_d = 3.0e38f; u32 found = 0;
+    eng_prev_entry* same = NULL; float same_d = 3.0e38f;
     if (g.frames) {
         for (u32 t = 0; t < ENG_PREV_TURNS; t++) {
             eng_prev_entry* q = eng_prev_find(last, key ^ ((u64)(t + 1u) * 0xD6E8FEB86659FD93ull), 0, g.frames - 1u);
@@ -2404,9 +2408,12 @@ static void eng_motion_prev(u64 vp_hash, u32 n_draw)
             found++;
             if (q->taken == g.frames) continue;
             if (!t && !eng_prev_find(last, key ^ (2ull * 0xD6E8FEB86659FD93ull), 0, g.frames - 1u)) { best = q; break; }   /* the only one */
-            const float d = eng_prev_distance(q->c, (const u8*)g.rsx.constants, best_d);
+            /* stop past the margin, so a same turn a hair farther than the nearest is measured whole */
+            const float d = eng_prev_distance(q->c, (const u8*)g.rsx.constants, best_d + RSX_MOTION_TURN_MARGIN);
+            if (t == turn) { same = q; same_d = d; }
             if (d < best_d) { best_d = d; best = q; }
         }
+        if (same && best && same != best && rsx_motion_keep_turn(same_d, best_d)) best = same;
     }
     { static int lg = -1; static u32 from;   /* RSX_OBJECT_MOTION_LOG=<frame>: every such draw from that frame */
       if (lg < 0) { const char* le = getenv("RSX_OBJECT_MOTION_LOG"); lg = le ? 1 : 0; from = le ? (u32)atoi(le) : 0; }
