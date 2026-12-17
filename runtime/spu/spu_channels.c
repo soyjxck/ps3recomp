@@ -30,8 +30,9 @@ int64_t ps3_guest_ticks(int64_t host_ticks);   /* sys_timer.c: the decrementer s
  * sigprocmask system call per halt, stack reset or task resume. These frames
  * never cross a signal handler, so the mask is the same at both ends. */
 #if defined(_WIN32)
+#include "spu_longjmp_win.h"   /* Frame 0 must not go through ucrtbase longjmp */
 #define SPU_SETJMP(env) setjmp(env)
-#define SPU_LONGJMP(env, v) longjmp(env, v)
+#define SPU_LONGJMP(env, v) spu_longjmp_win((env), (v))
 #elif defined(__PROSPERO__) || defined(PS3RECOMP_CONSOLE_HOSTTEST)
 /* The PlayStation 5's C library exports no _setjmp. sigsetjmp told not to
  * save the mask is the same thing, and its kernel library has that; the
@@ -179,11 +180,13 @@ void spu_task_begin(void)
 /* Call right after a setjmp returned 0. On 64-bit Windows longjmp unwinds every
  * host frame between it and its setjmp (RtlUnwindEx, a function-table lookup
  * and a virtual unwind per frame), several microseconds per jump; with the
- * buffer's Frame zeroed it restores the registers directly. These jumps --
+ * buffer's Frame zeroed the jump restores the registers directly. These jumps --
  * a halt back to spu_run_with_halt, an iret back to the drain loop that took
  * the interrupt -- only cross C frames of this runtime and of lifted code,
  * which have no destructors or __finally blocks to run. SPU_LONGJMP_UNWIND=1
- * keeps the unwinding jump. */
+ * keeps the unwinding jump. The zero-Frame jump must not call ucrtbase longjmp:
+ * with Control Flow Guard on, that is a fail-fast (0xc0000409) and the process
+ * ends at the first halt. spu_longjmp_win restores the registers itself. */
 void spu_jmp_no_unwind(void* env)
 {
 #if defined(_WIN64) && defined(_MSC_VER)
