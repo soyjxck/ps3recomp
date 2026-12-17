@@ -2327,9 +2327,11 @@ u32 rsx_view_frame(float view_proj[16], float translation[3], float xf[8])
  * indices are in the guest's memory, and its size. A mesh drawn several
  * times in a frame is paired with one of its last-frame draws (rsx_object_motion.h):
  * the nearest constants, unless the same turn is within a small margin of
- * that nearest. The nearest alone trades two props that sit against each
- * other every frame, and the picture of them shivers; the same turn alone
- * jumps a prop onto its neighbour when the camera changes the draw order.
+ * that nearest. A prop sitting on its own last constants does not keep a
+ * same turn that is only the neighbour piled against it. The nearest alone
+ * trades two props that sit against each other every frame, and the picture
+ * of them shivers; the same turn alone jumps a prop onto its neighbour when
+ * the camera changes the draw order.
  * Two tables, this frame's and the last's, swapped at each new frame. Kept only
  * while a backend asks (g_rsx_motion_on); RSX_OBJECT_MOTION=0 leaves it out. */
 int g_rsx_motion_on;

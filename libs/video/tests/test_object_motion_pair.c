@@ -54,6 +54,18 @@ int main(void)
         expect(kept(0.15f, 0.12f), "the next frame does not swap them back");
     }
 
+    /* Settled at those places: A at 0.20, B at 0.25, so the last places are
+     * 0.05 apart. A later frame draws them in the other order. This prop has
+     * not moved, so its own last constants are the nearest (distance 0) and
+     * the same turn is the neighbour. That gap is inside the margin, and
+     * inside the 0.10 the moving frame above needs (0.20 against 0.10). */
+    {
+        const float own = 0.0f;
+        const float neighbour = 0.25f - 0.20f;
+        expect(neighbour <= own + RSX_MOTION_TURN_MARGIN, "the settled neighbour sits inside the margin");
+        expect(!kept(neighbour, own), "a settled reorder does not take the neighbour");
+    }
+
     if (g_fail) {
         fprintf(stderr, "%d failed\n", g_fail);
         return 1;
