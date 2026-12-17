@@ -124,6 +124,7 @@ static const char kPresentHdrHLSL[] =
     "                acc += texel(clamp((int2)floor((i.uv + (float2(x + 0.5, y + 0.5) / float2(nx, ny) - 0.5) * d) * size), 0, last));\n"
     "        lin = acc / (float)(nx * ny);\n"
     "    }\n"
+    "    if (hdr2.w > 0.0 && abs(hdr2.w - 1.0) > 1e-3) lin = pow(max(lin, 0.0), hdr2.w);\n"
     "    float3 o = lin * hdr.x;\n"
     "    if (hdr.w < 1.5) {\n"
     "        const float m = max(max(o.r, o.g), o.b);\n"
@@ -134,6 +135,7 @@ static const char kPresentHdrHLSL[] =
     "            o *= pq_inv(s + room * (1.0 - exp(-(l - s) / room))) * 125.0 / m;\n"
     "        }\n"
     "    }\n"
+    "    if (hdr2.z > 0.0 && abs(hdr2.z - 1.0) > 1e-3) { const float y = luma(o); o = max(lerp(float3(y, y, y), o, hdr2.z), 0.0); }\n"
     "    return float4(hdr2.x > 0.5 ? hdr10(o) : o, 1.0);\n"
     "}\n";
 

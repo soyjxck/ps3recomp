@@ -685,12 +685,14 @@ int rsx_aa_mode(void);                      /* rsx_draw_engine.c */
 static int s_hdr_want;                          /* RSX_HDR */
 static int s_hdr_on;                            /* the swap chain is HDR */
 static int s_hdr_pq;                            /* ... HDR10 (else scRGB) */
+static int s_has_hdr_metadata;                  /* VK_EXT_hdr_metadata */
 static int s_hdr_force;                         /* the display's HDR changed: a new swap chain */
 static float s_hdr_white_set, s_hdr_peak_set;   /* nits; 0 = the default (white) / the display's (peak);
                                                    white -1 = Windows' SDR white level */
 static int s_hdr_srgb;                          /* RSX_HDR_GAMMA=srgb */
 static int s_hdr_highlights = 1;                /* RSX_HDR_HIGHLIGHTS=0: no HDR plane */
 static float s_hdr_hue = 0.5f;                  /* RSX_HDR_HUE */
+static float s_hdr_sat = 1.0f, s_hdr_contrast = 1.0f;   /* RSX_HDR_SATURATION, RSX_HDR_CONTRAST */
 static float s_hdr_white = 203.0f, s_hdr_peak = 1000.0f;   /* in use, nits */
 static VkShaderModule s_present_hdr_ps;         /* kPresentHdrHLSL */
 static VkPipeline s_present_hdr_pso;            /* ... into the swap chain's format (eng_hdr_pso) */
@@ -712,6 +714,12 @@ static void eng_read_hdr(void)
     e = getenv("RSX_HDR_HUE");
     s_hdr_hue = e && *e ? (float)atof(e) : 0.5f;
     s_hdr_hue = s_hdr_hue < 0.0f ? 0.0f : s_hdr_hue > 1.0f ? 1.0f : s_hdr_hue;
+    e = getenv("RSX_HDR_SATURATION");
+    s_hdr_sat = e && *e ? (float)atof(e) : 1.0f;
+    s_hdr_sat = s_hdr_sat < 0.0f ? 0.0f : s_hdr_sat > 2.0f ? 2.0f : s_hdr_sat;
+    e = getenv("RSX_HDR_CONTRAST");
+    s_hdr_contrast = e && *e ? (float)atof(e) : 1.0f;
+    s_hdr_contrast = s_hdr_contrast < 0.5f ? 0.5f : s_hdr_contrast > 2.0f ? 2.0f : s_hdr_contrast;
 }
 
 /* The paper white and the peak from the settings, else the defaults and the
