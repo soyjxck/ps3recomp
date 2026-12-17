@@ -24,38 +24,56 @@
 #  include <setjmp.h>
 #endif
 
-/* 1 when Frame must be left intact. Cached: this runs on every SPU halt. */
+/* Test stand-in for GetProcessMitigationPolicy. Production calls the real one. */
+#ifndef SPU_LONGJMP_QUERY_POLICY
+#define SPU_LONGJMP_QUERY_POLICY GetProcessMitigationPolicy
+#endif
+
+/* 1 when Frame must be left intact. Cached: this runs on every SPU halt.
+ * The cache stays -1 until both queries have finished, then one store publishes
+ * the final value. SPU pool threads call this together from CreateThread. A 0
+ * stored first is the answer the others keep: they skip the rest of the query
+ * and spu_jmp_buf_prepare clears Frame, so CFG fail-fasts the longjmp
+ * (0xc0000409). That 0 would also stay visible through the shadow-stack query. */
 static inline int spu_longjmp_cfg_needs_unwind(void)
 {
 #if defined(_WIN64) && defined(_MSC_VER)
-    static int s_need = -1;
+    static volatile int s_need = -1;
+    int need;
+    int seen;
     DWORD flags;
-    if (s_need >= 0) return s_need;
-    s_need = 0;
+    /* One snapshot. A second read could observe a value published by another
+     * thread after this one decided the cache was already final. */
+    seen = s_need;
+    if (seen >= 0) return seen;
+    need = 0;
     flags = 0;
     /* ProcessControlFlowGuardPolicy: EnableControlFlowGuard is bit 0. */
-    if (GetProcessMitigationPolicy(GetCurrentProcess(), ProcessControlFlowGuardPolicy,
-                                   &flags, sizeof flags) && (flags & 1u))
-        s_need = 1;
+    if (SPU_LONGJMP_QUERY_POLICY(GetCurrentProcess(), ProcessControlFlowGuardPolicy,
+                                 &flags, sizeof flags) && (flags & 1u))
+        need = 1;
     /* ProcessUserShadowStackPolicy: EnableUserShadowStack is bit 0.
      * A Windows that does not know the policy returns failure; leave it off. */
     flags = 0;
-    if (!s_need &&
-        GetProcessMitigationPolicy(GetCurrentProcess(), ProcessUserShadowStackPolicy,
-                                   &flags, sizeof flags) && (flags & 1u))
-        s_need = 1;
-    return s_need;
+    if (!need &&
+        SPU_LONGJMP_QUERY_POLICY(GetCurrentProcess(), ProcessUserShadowStackPolicy,
+                                 &flags, sizeof flags) && (flags & 1u))
+        need = 1;
+    s_need = need;
+    return need;
 #else
     return 0;
 #endif
 }
 
 /* force_unwind is the SPU_LONGJMP_UNWIND override. Otherwise Frame is cleared
- * only when the process is not under CFG or a user shadow stack. */
+ * only from this call's decision. A reload of the cache could still be the 0
+ * a racing thread published before the query returned. */
 static inline void spu_jmp_buf_prepare(void* env, int force_unwind)
 {
 #if defined(_WIN64) && defined(_MSC_VER)
-    if (!(force_unwind || spu_longjmp_cfg_needs_unwind()))
+    const int need = force_unwind ? 1 : spu_longjmp_cfg_needs_unwind();
+    if (!need)
         ((_JUMP_BUFFER*)env)->Frame = 0;
 #else
     (void)env;
