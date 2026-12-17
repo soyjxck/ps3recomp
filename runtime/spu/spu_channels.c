@@ -183,12 +183,26 @@ void spu_task_begin(void)
  * a halt back to spu_run_with_halt, an iret back to the drain loop that took
  * the interrupt -- only cross C frames of this runtime and of lifted code,
  * which have no destructors or __finally blocks to run. SPU_LONGJMP_UNWIND=1
- * keeps the unwinding jump. */
+ * keeps the unwinding jump.
+ *
+ * Control Flow Guard keeps it too. ucrtbase's longjmp fail-fasts (0xc0000409,
+ * FAST_FAIL_INVALID_SET_OF_CONTEXT) when Frame is 0 and the process's CFG
+ * check is installed. Windows can force that on for an image that was not
+ * linked with /guard:cf; the first SPU halt then ends the process at launch,
+ * and a fail-fast writes no crash report. Leaving Frame as setjmp stored it
+ * makes longjmp unwind, which that check accepts. */
 void spu_jmp_no_unwind(void* env)
 {
 #if defined(_WIN64) && defined(_MSC_VER)
     static int s_unwind = -1;
-    if (s_unwind < 0) s_unwind = getenv("SPU_LONGJMP_UNWIND") ? 1 : 0;
+    if (s_unwind < 0) {
+        PROCESS_MITIGATION_CONTROL_FLOW_GUARD_POLICY pol = {0};
+        int cfg = 0;
+        if (GetProcessMitigationPolicy(GetCurrentProcess(),
+                ProcessControlFlowGuardPolicy, &pol, sizeof pol))
+            cfg = pol.EnableControlFlowGuard ? 1 : 0;
+        s_unwind = (getenv("SPU_LONGJMP_UNWIND") || cfg) ? 1 : 0;
+    }
     if (!s_unwind) ((_JUMP_BUFFER*)env)->Frame = 0;
 #else
     (void)env;
