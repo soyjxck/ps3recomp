@@ -857,6 +857,18 @@ if(PS3RECOMP_BUILD_TESTS)
     target_include_directories(test_log_first PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
     add_test(NAME log_first COMMAND test_log_first)
 
+    # SPU halt longjmp under a process whose Control Flow Guard was forced on.
+    # Windows only: the fail-fast is ucrtbase's, and the child is started with
+    # the mitigation attribute Exploit protection uses.
+    if(WIN32)
+        add_executable(test_cfg_longjmp runtime/spu/tests/test_cfg_longjmp.c)
+        target_include_directories(test_cfg_longjmp PRIVATE runtime/spu)
+        # The fail-fast is in the dynamic UCRT. The static one never arms it.
+        set_property(TARGET test_cfg_longjmp PROPERTY MSVC_RUNTIME_LIBRARY MultiThreadedDLL)
+        add_test(NAME cfg_longjmp COMMAND test_cfg_longjmp)
+        set_tests_properties(cfg_longjmp PROPERTIES TIMEOUT 30)
+    endif()
+
     if(NOT WIN32)
         # The vector single-precision ops against the exact per-lane references.
         add_executable(test_spu_float_exact
