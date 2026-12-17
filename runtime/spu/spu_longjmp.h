@@ -31,17 +31,22 @@
 static inline void spu_longjmp_prepare(void* env)
 {
 #if defined(_WIN64) && defined(_MSC_VER)
+    /* Several SPU workers call this together. The decision stays in a local
+     * until it is final: a 0 stored before the CFG query returns is visible
+     * to another thread, which then skips the query and clears Frame. */
     static int s_unwind = -1;
-    if (s_unwind < 0) {
+    int unwind = s_unwind;
+    if (unwind < 0) {
         PROCESS_MITIGATION_CONTROL_FLOW_GUARD_POLICY pol = {0};
-        s_unwind = getenv("SPU_LONGJMP_UNWIND") ? 1 : 0;
-        if (!s_unwind &&
+        unwind = getenv("SPU_LONGJMP_UNWIND") ? 1 : 0;
+        if (!unwind &&
             GetProcessMitigationPolicy(GetCurrentProcess(), ProcessControlFlowGuardPolicy,
                                        &pol, sizeof pol) &&
             pol.EnableControlFlowGuard)
-            s_unwind = 1;
+            unwind = 1;
+        s_unwind = unwind;
     }
-    if (!s_unwind) ((_JUMP_BUFFER*)env)->Frame = 0;
+    if (!unwind) ((_JUMP_BUFFER*)env)->Frame = 0;
 #else
     (void)env;
 #endif
