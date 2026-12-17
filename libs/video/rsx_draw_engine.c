@@ -3884,6 +3884,9 @@ static eng_pipe_job *s_pj_head, *s_pj_tail;
 /* RSX_GUEST_PREWARM's builds: taken only while no draw's is waiting. */
 static eng_pipe_job *s_pj_ahead_head, *s_pj_ahead_tail;
 static u32 s_pj_ahead_queued, s_pj_ahead_built, s_pj_ahead_failed;
+/* Queued or in a worker: a mission precache waits until this is 0
+ * (rsx_draw_engine_shader_pending). */
+static volatile int s_pj_busy;
 static int s_pj_ahead_all;   /* the whole list is queued */
 static struct timespec s_pj_ahead_t0;
 static int s_pj_started, s_pj_quit;
@@ -4015,6 +4018,7 @@ static void* eng_pipe_worker(void* arg)
             free(j);
             pj_lock(&s_pj_mu);
             if (h) s_pj_ahead_built++; else s_pj_ahead_failed++;
+            __atomic_sub_fetch(&s_pj_busy, 1, __ATOMIC_ACQ_REL);
             const int last = s_pj_ahead_all && s_pj_ahead_built + s_pj_ahead_failed == s_pj_ahead_queued;
             const u32 built = s_pj_ahead_built, queued = s_pj_ahead_queued;
             if (last) eng_texts_free();
@@ -4027,6 +4031,7 @@ static void* eng_pipe_worker(void* arg)
         pj_lock(&s_pj_mu);
         j->handle = h;
         __atomic_store_n(&j->done, 1, __ATOMIC_RELEASE);
+        __atomic_sub_fetch(&s_pj_busy, 1, __ATOMIC_ACQ_REL);
         pj_broadcast(&s_pj_done);
         pj_unlock(&s_pj_mu);
     }
@@ -4083,6 +4088,7 @@ static int eng_pipe_ahead(const char* vs, const char* ps, const rsx_be_render_st
     s_pj_ahead_queued++;
     if (s_pj_ahead_tail) s_pj_ahead_tail->next = j; else s_pj_ahead_head = j;
     s_pj_ahead_tail = j;
+    __atomic_add_fetch(&s_pj_busy, 1, __ATOMIC_ACQ_REL);
     pj_signal(&s_pj_work);
     pj_unlock(&s_pj_mu);
     return 1;
@@ -4098,6 +4104,7 @@ static eng_pipe_job* eng_pipe_submit(const char* vs, const char* ps, const rsx_b
     if (!eng_pipe_start_locked()) { pj_unlock(&s_pj_mu); free(j->vs); free(j->ps); free(j); return NULL; }
     if (s_pj_tail) s_pj_tail->next = j; else s_pj_head = j;
     s_pj_tail = j;
+    __atomic_add_fetch(&s_pj_busy, 1, __ATOMIC_ACQ_REL);
     pj_signal(&s_pj_work);
     /* The wait is a budget for the frame, not for each build: 38 new
      * effects at once had waited 8 ms apiece, 300 ms in one frame. */
@@ -4137,6 +4144,7 @@ static void eng_pipe_stop(void)
     while (s_pj_ahead_head) {   /* not reached: nobody asked for them */
         eng_pipe_job* j = s_pj_ahead_head;
         s_pj_ahead_head = j->next;
+        __atomic_sub_fetch(&s_pj_busy, 1, __ATOMIC_ACQ_REL);
         free(j);
     }
     eng_texts_free();
@@ -4216,11 +4224,16 @@ static u32 eng_pipe_poll(eng_pipeline* p, int wait)
     free(p->job); p->job = NULL;
     return p->handle;
 }
+int rsx_draw_engine_shader_pending(void)
+{
+    return (int)__atomic_load_n(&s_pj_busy, __ATOMIC_ACQUIRE);
+}
 #else
 static int eng_async_on(void) { return 0; }
 static void eng_pipe_stop(void) {}
 static int eng_pipe_must_wait(const rsx_be_render_state* rs) { (void)rs; return 0; }
 static u32 eng_pipe_poll(eng_pipeline* p, int wait) { (void)wait; return p->handle; }
+int rsx_draw_engine_shader_pending(void) { return 0; }
 #endif
 
 /* ---- the guest pipeline list ------------------------------------------------
