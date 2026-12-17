@@ -16,6 +16,13 @@
  * of the nearest, in the summed absolute difference of the vertex constants.
  * That hair is inside the margin. A turn that is now another prop is farther
  * than the margin, and the nearest is used.
+ *
+ * After the props have settled, a swapped draw order leaves the same turn on
+ * the neighbour and this prop's own last constants as the nearest, at
+ * distance 0. The neighbour is inside the margin, closer than the slack a
+ * still-moving pile needs, so the margin alone cannot refuse it. The same
+ * turn loses when the nearest is that exact last place and this turn is not.
+ * A same turn exactly on the margin is still this prop.
  */
 #ifndef PS3RECOMP_RSX_OBJECT_MOTION_H
 #define PS3RECOMP_RSX_OBJECT_MOTION_H
@@ -24,6 +31,9 @@
 
 static inline int rsx_motion_keep_turn(float turn_d, float best_d)
 {
+    /* Own last place matches exactly. The same turn is the piled neighbour. */
+    if (best_d == 0.0f && turn_d < best_d + RSX_MOTION_TURN_MARGIN)
+        return turn_d <= best_d;
     return turn_d <= best_d + RSX_MOTION_TURN_MARGIN;
 }
 
