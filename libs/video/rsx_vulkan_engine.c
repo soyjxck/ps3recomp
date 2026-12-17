@@ -145,6 +145,7 @@
 #include "../../runtime/platform/mingw_timespec_get.h"   /* timespec_get where the C library has none */
 
 #include "rsx_draw_engine.h"
+#include "rsx_depth_bias.h"
 #include "rsx_vp_decompiler.h"   /* the point-size blocks of a vertex program's text */
 #include "rsx_texture_layout.h"
 #include "rsx_bc_decode.h"      /* BC textures on a GPU without them */
@@ -195,6 +196,18 @@ static VkFormat s_depth_fmt = VK_FORMAT_D32_SFLOAT_S8_UINT;
  * This engine makes no copies into a depth target, so nothing else needs the
  * bit. On by default on the Switch (NVK), off elsewhere; 0 or 1 overrides. */
 static int s_depth_clear_pass;
+/* Windows AMD (amdvlk): depth images without hierarchical compression.
+ * A scissored shadow-map clear goes through vkCmdClearAttachments, which
+ * does not update that plane; the depth test then sees the previous tile,
+ * so characters, the ground and props flicker with black spots, and a later
+ * pass can fault the device (a submit that never finishes, then
+ * VK_ERROR_DEVICE_LOST). 0 unless the device offers the control and the
+ * vendor is AMD. RSX_AMD_PLAIN_DEPTH=0/1 overrides. */
+static int s_amd_plain_depth;
+/* AMD's D32 depth-bias unit is not 2^-24. When the device can force the
+ * UNORM representation, polygon-offset units match Z24 (rsx_depth_bias.h).
+ * AMD only: NVIDIA's own unit over [0.5, 1) already is. */
+static int s_bias_unorm;
 static VkImageUsageFlags eng_depth_usage(void)
 {
     return VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
@@ -243,6 +256,7 @@ static VkImageUsageFlags eng_depth_usage(void)
     X(vkCmdClearDepthStencilImage) X(vkCmdClearAttachments) X(vkCmdBindPipeline) \
     X(vkCmdBindDescriptorSets) X(vkCmdBindVertexBuffers) X(vkCmdBindIndexBuffer) X(vkCmdDraw) \
     X(vkCmdDrawIndexed) X(vkCmdSetViewport) X(vkCmdSetScissor) X(vkCmdSetStencilReference) \
+    X(vkCmdSetDepthBias) \
     X(vkCmdSetPrimitiveTopology) X(vkCmdBeginQuery) X(vkCmdEndQuery) X(vkCmdResetQueryPool) \
     X(vkCmdCopyQueryPoolResults) X(vkCmdWriteTimestamp) X(vkGetQueryPoolResults) X(vkCmdCopyBuffer)
 
@@ -506,6 +520,9 @@ typedef struct {
     float vp[4];
     u32   sc[4];
     u32   stencil_ref;
+    /* Polygon offset, in D32 units (rsx_depth_bias.h). Dynamic, like the
+     * stencil reference: both 0 when the offset is off. */
+    float depth_bias, depth_slope;
     float clear_rgba[4];
     u32   clear_flags;
     float clear_depth;
@@ -1359,6 +1376,19 @@ static VkImageView make_view(VkImage img, VkFormat fmt, VkImageViewType type, Vk
     return v;
 }
 
+/* Chain a "no hierarchical compression" control onto a depth image. `comp`
+ * has to outlive vkCreateImage. No-op unless s_amd_plain_depth. */
+static void eng_depth_nocompress(VkImageCreateInfo* ii, VkImageCompressionControlEXT* comp)
+{
+    if (!s_amd_plain_depth || !ii || !comp) return;
+    if (!(ii->usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)) return;
+    memset(comp, 0, sizeof *comp);
+    comp->sType = VK_STRUCTURE_TYPE_IMAGE_COMPRESSION_CONTROL_EXT;
+    comp->flags = VK_IMAGE_COMPRESSION_DISABLED_EXT;
+    comp->pNext = ii->pNext;
+    ii->pNext = comp;
+}
+
 /* An image of the given use, bound to device memory, in its object. */
 static u32 eng_image(EngObjKind kind, VkFormat fmt, u32 w, u32 h, u32 mips, u32 faces, VkImageUsageFlags usage)
 {
@@ -1371,6 +1401,8 @@ static u32 eng_image(EngObjKind kind, VkFormat fmt, u32 w, u32 h, u32 mips, u32 
     ii.mipLevels = mips; ii.arrayLayers = faces; ii.samples = VK_SAMPLE_COUNT_1_BIT;
     ii.tiling = VK_IMAGE_TILING_OPTIMAL; ii.usage = usage; ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     if (faces == 6) ii.flags = VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
+    VkImageCompressionControlEXT comp;
+    eng_depth_nocompress(&ii, &comp);
     VkImage img = VK_NULL_HANDLE;
     if (vkCreateImage(s_dev, &ii, NULL, &img) != VK_SUCCESS) {
         static int n = 0;
@@ -2587,6 +2619,19 @@ static VkPipeline eng_build_pso(const EngPipeline* p, int cls, VkShaderModule fs
     VkPipelineRasterizationConservativeStateCreateInfoEXT rzc = { VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_CONSERVATIVE_STATE_CREATE_INFO_EXT };
     rzc.conservativeRasterizationMode = VK_CONSERVATIVE_RASTERIZATION_MODE_OVERESTIMATE_EXT;
     if (p->conservative) rz.pNext = &rzc;
+    /* Polygon offset is dynamic (the draw's own factor and bias). Helpers
+     * have no depth attachment, so they do not take the state: an unset
+     * dynamic depth bias is undefined on a pipeline that lists it. AMD's
+     * D32 unit is not 2^-24; FORCE_UNORM makes one unit that step. */
+    VkDepthBiasRepresentationInfoEXT brep = { VK_STRUCTURE_TYPE_DEPTH_BIAS_REPRESENTATION_INFO_EXT };
+    if (!p->no_depth) {
+        rz.depthBiasEnable = VK_TRUE;
+        if (s_bias_unorm) {
+            brep.depthBiasRepresentation = VK_DEPTH_BIAS_REPRESENTATION_LEAST_REPRESENTABLE_VALUE_FORCE_UNORM_EXT;
+            if (p->conservative) rzc.pNext = &brep;
+            else rz.pNext = &brep;
+        }
+    }
 
     VkPipelineMultisampleStateCreateInfo ms = { VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO };
     ms.rasterizationSamples = samples;
@@ -2645,9 +2690,10 @@ static VkPipeline eng_build_pso(const EngPipeline* p, int cls, VkShaderModule fs
     VkPipelineColorBlendStateCreateInfo cb = { VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO };
     cb.attachmentCount = natt; cb.pAttachments = bas;
 
-    VkDynamicState dyn[9] = { VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR,
-                              VK_DYNAMIC_STATE_STENCIL_REFERENCE };
+    VkDynamicState dyn[12] = { VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR,
+                               VK_DYNAMIC_STATE_STENCIL_REFERENCE };
     u32 ndyn = 3;
+    if (!p->no_depth) dyn[ndyn++] = VK_DYNAMIC_STATE_DEPTH_BIAS;
     if (s_has_dyn_topo) dyn[ndyn++] = VK_DYNAMIC_STATE_PRIMITIVE_TOPOLOGY;
     if (s_has_eds) {
         dyn[ndyn++] = VK_DYNAMIC_STATE_CULL_MODE_EXT;
@@ -3778,6 +3824,14 @@ static void eng_set_viewport(void* user, float x, float y, float w, float h)
 static void eng_set_scissor(void* user, u32 x, u32 y, u32 w, u32 h)
 { (void)user; s_pending.sc[0] = x; s_pending.sc[1] = y; s_pending.sc[2] = w; s_pending.sc[3] = h; }
 static void eng_set_stencil_ref(void* user, u32 ref) { (void)user; s_pending.stencil_ref = ref; }
+/* Polygon offset. Units converted for D32 (rsx_depth_bias.h); the slope is
+ * scaled by the target's pixel scale when the draw is encoded. */
+static void eng_set_depth_bias(void* user, float slope, float units, u32 depth_bits)
+{
+    (void)user;
+    s_pending.depth_slope = slope;
+    s_pending.depth_bias = rsx_d32_depth_bias_units(units, depth_bits);
+}
 static void eng_set_render_state(void* user, const rsx_be_render_state* rs)
 {
     (void)user;

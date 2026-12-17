@@ -153,7 +153,8 @@ static struct {
     VkDescriptorSet set; u32 dyn[2];
     VkBuffer vb, ib; VkDeviceSize voff;
     VkViewport vp; VkRect2D sc; u32 sref;
-    u8 has_vp, has_sc, has_sref;
+    float bias, slope;
+    u8 has_vp, has_sc, has_sref, has_bias;
     u8 eds_cull, eds_front, eds_depth_test, eds_depth_write, eds_depth_func;
     u8 has_eds;
     u8 has_bind;                              /* s_bind: what `set` was made from */
@@ -208,6 +209,14 @@ static void st_viewport(const VkViewport* vp, const VkRect2D* sc, u32 sref)
         vkCmdSetStencilReference(s_cmd, VK_STENCIL_FACE_FRONT_AND_BACK, sref);
         s_st.sref = sref; s_st.has_sref = 1;
     }
+}
+/* A pipeline with a depth attachment lists depth bias as dynamic state, so
+ * every such draw sets it. `slope` is already scaled for the target. */
+static void st_depth_bias(float constant, float slope)
+{
+    if (s_st.has_bias && s_st.bias == constant && s_st.slope == slope) return;
+    vkCmdSetDepthBias(s_cmd, constant, 0.0f, slope);
+    s_st.bias = constant; s_st.slope = slope; s_st.has_bias = 1;
 }
 static void st_eds(u8 cull, u8 front, u8 dt, u8 dw, u8 df)
 {
@@ -1110,6 +1119,8 @@ static int eng_ms_make(u32 h)
     ii.tiling = VK_IMAGE_TILING_OPTIMAL; ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     ii.usage = (depth ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) |
                VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    VkImageCompressionControlEXT comp;
+    eng_depth_nocompress(&ii, &comp);
     VkImage img = VK_NULL_HANDLE;
     if (vkCreateImage(s_dev, &ii, NULL, &img) != VK_SUCCESS) return 0;
     VkMemoryRequirements req; vkGetImageMemoryRequirements(s_dev, img, &req);
@@ -1609,6 +1620,10 @@ static void eng_encode_draw(const EngRecord* r)
     VkViewport vp; VkRect2D sc;
     eng_vp_sc(r, p.scaled, p.tw, p.th, &vp, &sc);
     st_viewport(&vp, &sc, r->stencil_ref);
+    {
+        const float pf = p.scaled == 2 ? s_out_scale : p.scaled ? s_scale : 1.0f;
+        st_depth_bias(r->depth_bias, rsx_d32_depth_bias_slope(r->depth_slope, pf));
+    }
     st_eds(r->eds_cull, r->eds_front, r->eds_depth_test, r->eds_depth_write, r->eds_depth_func);
 
     VkDescriptorSet set = s_st.set;
@@ -3182,6 +3197,7 @@ static rsx_draw_backend s_engine_backend = {
     .set_viewport         = eng_set_viewport,
     .set_scissor          = eng_set_scissor,
     .set_stencil_ref      = eng_set_stencil_ref,
+    .set_depth_bias       = eng_set_depth_bias,
     .set_render_state     = eng_set_render_state,
     .draw                 = eng_draw,
     .buffer_wrap          = eng_buffer_wrap,
@@ -3958,13 +3974,15 @@ static int eng_init_device(void)
     u32 ne = 0; vkEnumerateDeviceExtensionProperties(s_phys, NULL, &ne, NULL);
     VkExtensionProperties* ep = (VkExtensionProperties*)calloc(ne ? ne : 1, sizeof *ep);
     vkEnumerateDeviceExtensionProperties(s_phys, NULL, &ne, ep);
-    const char* dext[12]; u32 ndext = 0;
+    const char* dext[16]; u32 ndext = 0;
     if (!s_headless) dext[ndext++] = VK_KHR_SWAPCHAIN_EXTENSION_NAME;
     s_has_maint5 = has_ext(ep, ne, "VK_KHR_maintenance5");
     if (s_has_maint5) dext[ndext++] = "VK_KHR_maintenance5";   /* point size 1 without the shader writing it */
     s_has_conservative = has_ext(ep, ne, VK_EXT_CONSERVATIVE_RASTERIZATION_EXTENSION_NAME);
     if (s_has_conservative) dext[ndext++] = VK_EXT_CONSERVATIVE_RASTERIZATION_EXTENSION_NAME;   /* eng_copy_pso */
     const int has_eds_ext = has_ext(ep, ne, VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME);
+    const int has_bias_ext = has_ext(ep, ne, VK_EXT_DEPTH_BIAS_CONTROL_EXTENSION_NAME);
+    const int has_compr_ext = has_ext(ep, ne, VK_EXT_IMAGE_COMPRESSION_CONTROL_EXTENSION_NAME);
     const int has_timeline_ext = !is_v12 && has_ext(ep, ne, VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME);
     const int has_sampler_mirror_ext = !is_v12 && has_ext(ep, ne, VK_KHR_SAMPLER_MIRROR_CLAMP_TO_EDGE_EXTENSION_NAME);
 #ifdef VK_EXT_HDR_METADATA_EXTENSION_NAME
@@ -3978,6 +3996,8 @@ static int eng_init_device(void)
     VkPhysicalDeviceTimelineSemaphoreFeaturesKHR ftl = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES_KHR };
     VkPhysicalDeviceMaintenance5FeaturesKHR fm5 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_FEATURES_KHR };
     VkPhysicalDeviceExtendedDynamicStateFeaturesEXT feds = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT };
+    VkPhysicalDeviceDepthBiasControlFeaturesEXT fbias = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_BIAS_CONTROL_FEATURES_EXT };
+    VkPhysicalDeviceImageCompressionControlFeaturesEXT fcomp = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_COMPRESSION_CONTROL_FEATURES_EXT };
     VkPhysicalDeviceFeatures2 f2 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 };
     {
         void** f_tail = &f2.pNext;
@@ -3986,6 +4006,8 @@ static int eng_init_device(void)
         if (is_v13) { *f_tail = &f13; f_tail = &f13.pNext; }
         if (s_has_maint5) { *f_tail = &fm5; f_tail = &fm5.pNext; }
         if (has_eds_ext)  { *f_tail = &feds; f_tail = &feds.pNext; }
+        if (has_bias_ext) { *f_tail = &fbias; f_tail = &fbias.pNext; }
+        if (has_compr_ext) { *f_tail = &fcomp; f_tail = &fcomp.pNext; }
         *f_tail = NULL;
     }
     vkGetPhysicalDeviceFeatures2(s_phys, &f2);
@@ -4029,11 +4051,37 @@ static int eng_init_device(void)
         fprintf(stderr, "[rsx engine/vulkan] shaders keep NaN and infinity (SignedZeroInfNanPreserve): %s%s\n",
                 s_zin_preserve ? "yes" : "no", p12.shaderSignedZeroInfNanPreserveFloat32 ? "" : " (the device does not offer it)");
     }
+    /* AMD's D32 bias unit is not a Z24 step, so self-shadowing speckles where
+     * NVIDIA's is. FORCE_UNORM makes the unit 2^-24, which is what the
+     * polygon offset is counted in (rsx_depth_bias.h). */
+    s_bias_unorm = (s_props.vendorID == 0x1002u && has_bias_ext &&
+                    fbias.leastRepresentableValueForceUnormRepresentation) ? 1 : 0;
+    {
+        const char* e = getenv("RSX_VK_BIAS_UNORM");
+        if (e && (e[0] == '0' || e[0] == '1')) s_bias_unorm = e[0] == '1' && has_bias_ext &&
+            fbias.leastRepresentableValueForceUnormRepresentation;
+    }
+#ifdef _WIN32
+    /* amdvlk's hierarchical depth. Off on other vendors, and off RADV. */
+    s_amd_plain_depth = (s_props.vendorID == 0x1002u && has_compr_ext && fcomp.imageCompressionControl) ? 1 : 0;
+#else
+    s_amd_plain_depth = 0;
+#endif
+    {
+        const char* e = getenv("RSX_AMD_PLAIN_DEPTH");
+        if (e && e[0] == '0') s_amd_plain_depth = 0;
+        else if (e && e[0] == '1' && has_compr_ext && fcomp.imageCompressionControl) s_amd_plain_depth = 1;
+    }
+    fprintf(stderr, "[rsx engine/vulkan] polygon offset: %s; depth compression: %s\n",
+            s_bias_unorm ? "UNORM units (one Z24 step)" : "the device's units",
+            s_amd_plain_depth ? "off (AMD)" : "on");
     VkPhysicalDeviceVulkan13Features e13 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES };
     VkPhysicalDeviceVulkan12Features e12 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES };
     VkPhysicalDeviceTimelineSemaphoreFeaturesKHR etl = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES_KHR };
     VkPhysicalDeviceMaintenance5FeaturesKHR em5 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_FEATURES_KHR };
     VkPhysicalDeviceExtendedDynamicStateFeaturesEXT eeds = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT };
+    VkPhysicalDeviceDepthBiasControlFeaturesEXT ebias = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_BIAS_CONTROL_FEATURES_EXT };
+    VkPhysicalDeviceImageCompressionControlFeaturesEXT ecomp = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_COMPRESSION_CONTROL_FEATURES_EXT };
     VkPhysicalDeviceFeatures2 e2 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 };
     {
         void** e_tail = &e2.pNext;
@@ -4047,6 +4095,17 @@ static int eng_init_device(void)
         if (s_has_maint5 && fm5.maintenance5) { *e_tail = &em5; e_tail = &em5.pNext; }
         if (has_eds_ext && feds.extendedDynamicState && (s_has_eds || !is_v13)) {
             eeds.extendedDynamicState = VK_TRUE; *e_tail = &eeds; e_tail = &eeds.pNext;
+        }
+        if (s_bias_unorm) {
+            dext[ndext++] = VK_EXT_DEPTH_BIAS_CONTROL_EXTENSION_NAME;
+            ebias.depthBiasControl = VK_TRUE;
+            ebias.leastRepresentableValueForceUnormRepresentation = VK_TRUE;
+            *e_tail = &ebias; e_tail = &ebias.pNext;
+        }
+        if (s_amd_plain_depth) {
+            dext[ndext++] = VK_EXT_IMAGE_COMPRESSION_CONTROL_EXTENSION_NAME;
+            ecomp.imageCompressionControl = VK_TRUE;
+            *e_tail = &ecomp; e_tail = &ecomp.pNext;
         }
         *e_tail = NULL;
     }
@@ -4872,6 +4931,8 @@ static void eng_rescale(void)
         ii.extent.width = nw; ii.extent.height = nh; ii.extent.depth = 1;
         ii.mipLevels = 1; ii.arrayLayers = 1; ii.samples = VK_SAMPLE_COUNT_1_BIT;
         ii.tiling = VK_IMAGE_TILING_OPTIMAL; ii.usage = usage; ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        VkImageCompressionControlEXT comp;
+        eng_depth_nocompress(&ii, &comp);
         VkImage img = VK_NULL_HANDLE;
         if (vkCreateImage(s_dev, &ii, NULL, &img) != VK_SUCCESS) continue;
         VkMemoryRequirements req; vkGetImageMemoryRequirements(s_dev, img, &req);
