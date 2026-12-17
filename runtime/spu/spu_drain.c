@@ -13,8 +13,9 @@
  * sigprocmask system call per halt, stack reset or task resume. These frames
  * never cross a signal handler, so the mask is the same at both ends. */
 #if defined(_WIN32)
+#include "spu_longjmp_win.h"   /* Frame 0 must not go through ucrtbase longjmp */
 #define SPU_SETJMP(env) setjmp(env)
-#define SPU_LONGJMP(env, v) longjmp(env, v)
+#define SPU_LONGJMP(env, v) spu_longjmp_win((env), (v))
 #elif defined(__PROSPERO__) || defined(PS3RECOMP_CONSOLE_HOSTTEST)
 /* as spu_channels.c: no _setjmp in the PlayStation 5's C library */
 #define SPU_JMP_BUF sigjmp_buf
