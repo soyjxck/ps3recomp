@@ -1315,8 +1315,13 @@ static void eng_encode_velocity(const EngRecord* r)
     st_pipeline(pso);
     st_topology(topo_vk(r->topology));
     VkViewport vp; VkRect2D sc;
-    eng_vp_sc(r, eng_obj_scale_kind(r->depth), tw, th, &vp, &sc);
+    const int sk = eng_obj_scale_kind(r->depth);
+    eng_vp_sc(r, sk, tw, th, &vp, &sc);
     st_viewport(&vp, &sc, r->stencil_ref);
+    {
+        const float pf = sk == 2 ? s_out_scale : sk ? s_scale : 1.0f;
+        st_depth_bias(r->depth_bias, rsx_d32_depth_bias_slope(r->depth_slope, pf));
+    }
     st_eds(r->eds_cull, r->eds_front, 1, 0, (u8)VK_COMPARE_OP_LESS_OR_EQUAL);
     st_set(set, r->vs_cb_off - vs_st->base, 0u);
     s_st.has_bind = 0;
