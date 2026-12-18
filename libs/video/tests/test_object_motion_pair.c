@@ -34,8 +34,10 @@ int main(void)
     /* The same turn is the nearest. */
     expect(kept(0.20f, 0.20f), "the same turn when it is the nearest");
     /* On the margin it is still this prop; just past it, it is not. */
-    expect(kept(4.0f, 0.0f), "on the margin");
-    expect(!kept(4.01f, 0.0f), "past the margin");
+    expect(!kept(4.0f, 0.0f), "exact match beats the margin");
+    expect(kept(0.0f, 0.0f), "identical turns");
+    expect(kept(5.0f, 1.0f), "on the margin");
+    expect(!kept(5.01f, 1.0f), "past the margin");
     /* A not-a-number is not a place to keep. */
     expect(!kept(0.0f / 0.0f, 0.0f), "a not-a-number does not win");
 

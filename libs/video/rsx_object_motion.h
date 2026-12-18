@@ -22,7 +22,7 @@
  * distance 0. The neighbour is inside the margin, closer than the slack a
  * still-moving pile needs, so the margin alone cannot refuse it. The same
  * turn loses when the nearest is that exact last place and this turn is not.
- * A same turn exactly on the margin is still this prop.
+ * For moving props the margin is inclusive.
  */
 #ifndef PS3RECOMP_RSX_OBJECT_MOTION_H
 #define PS3RECOMP_RSX_OBJECT_MOTION_H
@@ -32,8 +32,8 @@
 static inline int rsx_motion_keep_turn(float turn_d, float best_d)
 {
     /* Own last place matches exactly. The same turn is the piled neighbour. */
-    if (best_d == 0.0f && turn_d < best_d + RSX_MOTION_TURN_MARGIN)
-        return turn_d <= best_d;
+    if (best_d == 0.0f)
+        return turn_d == 0.0f;
     return turn_d <= best_d + RSX_MOTION_TURN_MARGIN;
 }
 
