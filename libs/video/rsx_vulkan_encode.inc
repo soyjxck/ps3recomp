@@ -5027,7 +5027,13 @@ int rsx_vulkan_engine_pump_messages(void)
      * part) replaces the images a frame's recorded draws name, and the rest of
      * that frame would go to the new ones -- half a frame, or none. A frame's
      * own end applies it first (eng_present). */
-    if (g_rsx_display_reload && s_ready && s_swap && (!s_cmd_open || !s_rec_count)) eng_display_reload();
+    if (g_rsx_display_reload && s_ready && s_swap && (!s_cmd_open || !s_rec_count)) {
+        /* A FIFO flip can precede the host's dynamic-resolution tick. An
+         * empty command buffer may then be between passes of the next
+         * frame. Leave a scale step to eng_present at the next flip. */
+        const float scale = rsx_dynres_scale();
+        if (scale <= 0.0f || scale == s_scale) eng_display_reload();
+    }
 #ifdef _WIN32
     MSG msg;
     while (PeekMessageA(&msg, NULL, 0, 0, PM_REMOVE)) {
