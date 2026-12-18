@@ -31,10 +31,8 @@
 static inline void spu_longjmp_prepare(void* env)
 {
 #if defined(_WIN64) && defined(_MSC_VER)
-    /* Several SPU workers call this together. The decision stays in a local
-     * until it is final: a 0 stored before the CFG query returns is visible
-     * to another thread, which then skips the query and clears Frame. */
-    static int s_unwind = -1;
+    /* Each worker caches its own decision without racing the others. */
+    static __declspec(thread) int s_unwind = -1;
     int unwind = s_unwind;
     if (unwind < 0) {
         PROCESS_MITIGATION_CONTROL_FLOW_GUARD_POLICY pol = {0};
