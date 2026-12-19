@@ -2424,8 +2424,21 @@ static void eng_motion_prev(u64 vp_hash, u32 n_draw)
                   (unsigned long long)vp_hash, a0.location, a0.offset, ia.location, ia.offset, n_draw, turn, found,
                   !best ? "not drawn last frame" : memcmp(best->c, g.rsx.constants, ENG_PREV_BYTES) ? "moved" : "the same"); }
     if (best) {
+        /* Repeated skinned meshes can trade places when the draw order
+         * changes. Even a short incorrect vector pulls pieces of another
+         * soldier into an interpolated frame. Let FSR use optical flow and
+         * camera motion for these ambiguous draws. Keep recording them so
+         * unique draws can resume using their own motion. */
+        int ambiguous_skin = 0;
+        if ((found > 1 || turn > 0) && rsx_framegen_mode() == 1) {
+            for (u32 i = 0; i < 16; ++i) {
+                rsx_dsp_vertex_attr attr;
+                rsx_dsp_get_vertex_attr(&g.rsx, i, &attr);
+                if (attr.type == 7 && attr.size) { ambiguous_skin = 1; break; }
+            }
+        }
         best->taken = g.frames;
-        if (memcmp(best->c, g.rsx.constants, ENG_PREV_BYTES) != 0)
+        if (!ambiguous_skin && memcmp(best->c, g.rsx.constants, ENG_PREV_BYTES) != 0)
             g.be->bind_vs_constants_prev(g.be->user, best->c, ENG_PREV_BYTES);
     }
     if (turn >= ENG_PREV_TURNS) return;

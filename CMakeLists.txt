@@ -223,6 +223,11 @@ function(ps3recomp_vk_fsr3 vk_include)
         "${_x}/sdk/src/shared/ffx_message.cpp"
         "${_x}/sdk/src/shared/ffx_object_management.cpp"
         "${_x}/sdk/src/shared/ffx_breadcrumbs_list.cpp")
+    if(WIN32)
+        list(APPEND _sdk
+            "${_x}/sdk/src/components/frameinterpolation/ffx_frameinterpolation.cpp"
+            "${_x}/sdk/src/components/opticalflow/ffx_opticalflow.cpp")
+    endif()
     set(_glue "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/rsx_vulkan_fsr3.cpp")
     target_sources(ps3recomp_runtime PRIVATE ${_sdk} ${_glue})
     set(_inc "${_x}/sdk/include" "${_x}/sdk/src/backends/shared" "${_x}/sdk/src/shared" "${_x}/spirv" "${_x}")
@@ -408,6 +413,12 @@ if(WIN32 AND PS3RECOMP_DLSS_SDK AND EXISTS "${PS3RECOMP_DLSS_SDK}/include/nvsdk_
     # the stub for the dynamic C runtime (/MD), which is what this is built with
     target_link_libraries(ps3recomp_runtime PUBLIC
         "${PS3RECOMP_DLSS_SDK}/lib/Windows_x86_64/x64/nvsdk_ngx_d.lib")
+    if(EXISTS "${PS3RECOMP_DLSS_SDK}/include/nvsdk_ngx_helpers_vk.h")
+        set_property(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/rsx_vulkan_fsr3.cpp"
+                     APPEND PROPERTY INCLUDE_DIRECTORIES "${PS3RECOMP_DLSS_SDK}/include")
+        set_property(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/rsx_vulkan_fsr3.cpp"
+                     APPEND PROPERTY COMPILE_DEFINITIONS PS3RECOMP_DLSS=1)
+    endif()
     message(STATUS "  DLSS:         SDK at ${PS3RECOMP_DLSS_SDK}")
 elseif(WIN32)
     message(STATUS "  DLSS:         not built (PS3RECOMP_DLSS_SDK is not set)")

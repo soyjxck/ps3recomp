@@ -2621,6 +2621,27 @@ static void eng_submit(u32 present_surface, int wait)
                  * down, the area-filtered pass at the window's size
                  * (rsx_present_passes.h), so the blit is 1:1. */
                 u32 shown = present_surface;
+#ifdef ENG_VK_FG
+                if (s_vk_fg && !s_fg_original && !carried && s_fg_surface == present_surface &&
+                    src->fmt == VK_FORMAT_R8G8B8A8_UNORM) {
+                    EngObj *hl = eng_obj(s_fg_scene), *out = eng_obj(s_fg_output);
+                    if (hl && out && hl->w == src->w && hl->h == src->h &&
+                        out->w == src->w && out->h == src->h) {
+                        render_end();
+                        obj_layout(src,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+                        obj_layout(hl,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+                        obj_layout(out,VK_IMAGE_LAYOUT_GENERAL);
+                        s_bar_global=1;
+                        bar_flush();
+                        s_fg_consumed=1;
+                        s_fg_pair=rsx_vk_interpolate(s_cmd,src->img,hl->img,out->img,src->w,src->h,s_fence_value+1);
+                        st_reset();
+                        s_pass.valid=0;
+                        s_bar_global=1;
+                        if (s_fg_pair) shown=s_fg_output;
+                    }
+                }
+#endif
                 if (!carried && rsx_aa_mode() == 1 && s_fxaa_pso) {
                     const u32 aa = eng_present_target(&s_aa_obj, src->w, src->h);
                     if (aa) { eng_present_pass(s_fxaa_pso, shown, aa); shown = aa; }
@@ -2845,8 +2866,46 @@ static void eng_submit(u32 present_surface, int wait)
         VkPresentInfoKHR pi = { VK_STRUCTURE_TYPE_PRESENT_INFO_KHR };
         pi.waitSemaphoreCount = 1; pi.pWaitSemaphores = &s_sem_done[img_index];
         pi.swapchainCount = 1; pi.pSwapchains = &s_swap; pi.pImageIndices = &img_index;
+#ifdef ENG_VK_FG
+        if (s_fg_original || s_fg_pair) {
+            /* At most one pair per two refreshes, including when the
+             * game's own cap is disabled. A slower game sets the spacing
+             * instead. Never catch up after a stalled or skipped frame. */
+            static double refresh_ms, next_check;
+            double now=eng_now_ms();
+            if (now>=next_check) {
+                MONITORINFOEXW mi={0};
+                DEVMODEW dm={0};
+                mi.cbSize=sizeof mi;
+                dm.dmSize=sizeof dm;
+                if (GetMonitorInfoW(MonitorFromWindow(s_hwnd,MONITOR_DEFAULTTONEAREST),(MONITORINFO*)&mi) &&
+                    EnumDisplaySettingsW(mi.szDevice,ENUM_CURRENT_SETTINGS,&dm) &&
+                    dm.dmDisplayFrequency>=40 && dm.dmDisplayFrequency<=1000)
+                    refresh_ms=1000.0/dm.dmDisplayFrequency;
+                next_check=now+2000.0;
+            }
+            const double target=s_fg_last+(s_fg_original ? s_fg_period : 2.0*refresh_ms);
+            if (target>now && target-now<51.0) {
+                if (target-now>1.0) Sleep((DWORD)(target-now));
+                while ((now=eng_now_ms())<target) SwitchToThread();
+            }
+            if (!s_fg_original) {
+                double dt=now-s_fg_last;
+                s_fg_period=dt>1.0 && dt<50.0 ? dt*0.5 : refresh_ms;
+                s_fg_last=now;
+            }
+        } else
+#endif
         rsx_present_pace();   /* shown when its turn comes (rsx_present_pace.h) */
         const VkResult pr = vkQueuePresentKHR(s_queue, &pi);
+#ifdef ENG_VK_FG
+        if (s_fg_pair && pr==VK_SUCCESS) {
+            static unsigned generated;
+            if (++generated==1 || generated%120==0)
+                fprintf(stderr,"[RSX vulkan] FSR frame generation: %u interpolated frames presented, %ux%u%s, pair spacing %.2f ms\n",
+                        generated,s_swap_ext.width,s_swap_ext.height,s_hdr_on ? " HDR":"",s_fg_period);
+        }
+#endif
         int remake = pr < 0 || pr == VK_SUBOPTIMAL_KHR;
 #if defined(__ANDROID__)
         /* An unturned chain (eng_swapchain_create) is "suboptimal" on every
@@ -3077,11 +3136,11 @@ static const char* env2(const char* a, const char* b)
 }
 /* RSX_REPLAY_DUMP_PATH, PS3RECOMP_FRAME_GRAB and PS3RECOMP_FRAME_DUMP, as the
  * D3D12 backend's eng_dump_frame. */
-static void eng_dump_frame(u32 surface)
+static void eng_dump_frame_to(u32 surface, const char* path)
 {
     EngObj* o = eng_owner(surface);
     if (!o || o->fmt != VK_FORMAT_R8G8B8A8_UNORM) return;
-    const char* path = getenv("RSX_REPLAY_DUMP_PATH");
+    if (!path) path = getenv("RSX_REPLAY_DUMP_PATH");
     if (path && !*path) path = NULL;
     char seqpath[1024], grab_req[1024], grab_tmp[1024], grab_out[1024];
     int grabbing = 0;
@@ -3124,6 +3183,30 @@ static void eng_dump_frame(u32 surface)
     free(rgba); free(rgb);
 }
 
+static void eng_dump_frame(u32 surface) { eng_dump_frame_to(surface, NULL); }
+
+#ifdef ENG_VK_FG
+/* Test captures, before FXAA and the HDR composite. Like the DX12 test,
+ * only while <prefix>.on exists. Synchronous readback affects pacing. */
+static void eng_fg_dump(u32 frame)
+{
+    static const char* prefix = (const char*)1;
+    static unsigned seq;
+    if (prefix == (const char*)1) prefix = getenv("RSX_FRAMEGEN_DUMP");
+    if (!prefix || !*prefix || strlen(prefix)>980) return;
+    char name[1024];
+    snprintf(name,sizeof name,"%s.on",prefix);
+    if (_access(name,0)) return;
+    ++seq;
+    const u32 images[3] = { frame, s_fg_scene, s_fg_output };
+    const char* suffix[3] = { "real", "hud", "gen" };
+    for (unsigned i=0; i<3; ++i) {
+        snprintf(name,sizeof name,"%s.%06u.%s.ppm",prefix,seq,suffix[i]);
+        eng_dump_frame_to(images[i],name);
+    }
+}
+#endif
+
 static void eng_display_reload(void);
 
 static void eng_present(void* user, u32 surface)
@@ -3146,6 +3229,19 @@ static void eng_present(void* user, u32 surface)
       else if (sf) eng_carry_drop(oslot);   /* it drew again: nothing to keep */
     }
     eng_submit(frame, 0);
+#ifdef ENG_VK_FG
+    if (s_vk_fg) {
+        if (s_fg_pair) {
+            s_fg_pair=0;
+            s_fg_original=1;
+            eng_submit(frame,0);
+            s_fg_original=0;
+            eng_fg_dump(frame);
+        } else if (!s_fg_consumed) rsx_vk_interpolation_gap();
+        s_fg_consumed=0;
+        s_fg_surface=0;
+    }
+#endif
     /* The frame grab shows what was presented: after FXAA when it is on. */
     eng_dump_frame(rsx_aa_mode() == 1 && s_aa_obj && !s_headless ? s_aa_obj : frame);
     eng_two_presented(surface);
@@ -3968,8 +4064,14 @@ static int eng_init_device(void)
     u32 ne = 0; vkEnumerateDeviceExtensionProperties(s_phys, NULL, &ne, NULL);
     VkExtensionProperties* ep = (VkExtensionProperties*)calloc(ne ? ne : 1, sizeof *ep);
     vkEnumerateDeviceExtensionProperties(s_phys, NULL, &ne, ep);
-    const char* dext[12]; u32 ndext = 0;
+    const char* dext[20]; u32 ndext = 0;
     if (!s_headless) dext[ndext++] = VK_KHR_SWAPCHAIN_EXTENSION_NAME;
+#ifdef ENG_VK_FG
+    if (s_props.vendorID==0x10de) {
+        const char* ngx_extensions[]={"VK_NVX_binary_import","VK_NVX_image_view_handle","VK_KHR_push_descriptor"};
+        for (unsigned i=0;i<3;i++) if (has_ext(ep,ne,ngx_extensions[i])) dext[ndext++]=ngx_extensions[i];
+    }
+#endif
     s_has_maint5 = has_ext(ep, ne, "VK_KHR_maintenance5");
     if (s_has_maint5) dext[ndext++] = "VK_KHR_maintenance5";   /* point size 1 without the shader writing it */
     s_has_conservative = has_ext(ep, ne, VK_EXT_CONSERVATIVE_RASTERIZATION_EXTENSION_NAME);
