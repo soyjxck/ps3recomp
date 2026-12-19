@@ -2337,6 +2337,14 @@ static void eng_cmd_begin(void)
     /* What the slot's last submit used; the rest has been ready since the pool was made. */
     if (s_q_last[s_slot]) vkCmdResetQueryPool(s_cmd, s_qpool[s_slot], 0, s_q_last[s_slot]);
     s_q_used = 0;
+    /* Dynamic resolution can be enabled after startup. Allocate only
+     * when this slot is idle, before recording either timestamp. */
+    if (!s_tspool[s_slot] && rsx_dynres_active() && s_props.limits.timestampComputeAndGraphics) {
+        VkQueryPoolCreateInfo tpi = { VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO };
+        tpi.queryType = VK_QUERY_TYPE_TIMESTAMP; tpi.queryCount = 2;
+        if (vkCreateQueryPool(s_dev, &tpi, NULL, &s_tspool[s_slot]) != VK_SUCCESS)
+            s_tspool[s_slot] = VK_NULL_HANDLE;
+    }
     if (s_tspool[s_slot]) {
         vkCmdResetQueryPool(s_cmd, s_tspool[s_slot], 0, 2);
         vkCmdWriteTimestamp(s_cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, s_tspool[s_slot], 0);
@@ -4403,6 +4411,7 @@ static void eng_shutdown(void* user)
     eng_copy_psos_free();
     eng_views_collect();
     for (u32 i = 0; i < s_obj_count; i++) if (s_obj[i].kind) eng_obj_destroy(&s_obj[i]);
+    s_snapshot_count = 0;
     s_obj_count = s_obj_free_count = s_retired_count = 0;
     for (u32 i = 0; i < s_pipe_count; i++) {
         for (int k = 0; k < 3; k++) {
@@ -4823,7 +4832,7 @@ static void eng_rescale(void)
           const EngPipeline* p = &s_pipe[i];
           if (!p->ps_plain || !p->vs) continue;
           for (int k = 0; k < 3; k++)
-              if (p->pso2[k] || (!p->fs_live && (p->pso[k] || p->psoh[k]))) destroys = 1;
+              if (p->pso2[k] || (!p->fs_live && (p->pso[k] || p->psoh[k] || p->psoms[k]))) destroys = 1;
       }
       if (destroys) vkDeviceWaitIdle(s_dev); }
     for (u32 i = 0; i < s_pipe_count; i++) {
@@ -4847,6 +4856,8 @@ static void eng_rescale(void)
             p->pso[k] = VK_NULL_HANDLE; p->failed[k] = 0;
             if (p->psoh[k]) vkDestroyPipeline(s_dev, p->psoh[k], NULL);
             p->psoh[k] = VK_NULL_HANDLE; p->failedh[k] = 0;
+            if (p->psoms[k]) vkDestroyPipeline(s_dev, p->psoms[k], NULL);
+            p->psoms[k] = VK_NULL_HANDLE; p->failedms[k] = 0;
         }
         np++;
     }

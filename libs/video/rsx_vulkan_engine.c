@@ -1649,12 +1649,24 @@ static void eng_collect_retired(void)
     s_retired_count = k;
 }
 
+static struct { u32 surface, snap; } s_snapshots[32];
+static u32 s_snapshot_count;
+
 static void eng_obj_release(void* user, u32 handle)
 {
     (void)user;
     EngObj* o = eng_obj(handle);
     if (!o || o->retired) return;
     o->retired = 1;
+    /* Retire the copy through the normal GPU fence path before the
+     * surface handle can be assigned to a different resource. */
+    for (u32 i = 0; i < s_snapshot_count; ++i) {
+        if (s_snapshots[i].surface != handle) continue;
+        u32 snap = s_snapshots[i].snap;
+        s_snapshots[i] = s_snapshots[--s_snapshot_count];
+        eng_obj_release(NULL, snap);
+        break;
+    }
     for (u32 i = 0; i < s_view_count; i++)
         if (s_view[i].surface == handle) {
             eng_obj_release(NULL, s_view[i].view);
@@ -3564,13 +3576,13 @@ static u32 eng_color_snapshot(void* user, u32 surface)
     if (s_split) surface = eng_read_handle(surface);
     EngObj* t = eng_obj(surface);
     if (!obj_made(t) || s_rec_count >= ENG_MAX_RECORDS) return 0;
-    static struct { u32 surface, snap; } pool[32]; static u32 npool;
-    u32 dst = 0, slot = npool;
-    for (u32 i = 0; i < npool; i++) if (pool[i].surface == surface) { slot = i; break; }
-    if (slot < npool) {
-        EngObj* d = eng_obj(pool[slot].snap);
-        if (obj_made(d) && d->w == t->w && d->h == t->h && d->fmt == t->fmt) dst = pool[slot].snap;
+    u32 dst = 0, slot = s_snapshot_count;
+    for (u32 i = 0; i < s_snapshot_count; i++) if (s_snapshots[i].surface == surface) { slot = i; break; }
+    if (slot < s_snapshot_count) {
+        EngObj* d = eng_obj(s_snapshots[slot].snap);
+        if (obj_made(d) && d->w == t->w && d->h == t->h && d->fmt == t->fmt) dst = s_snapshots[slot].snap;
     }
+    if (slot == s_snapshot_count && s_snapshot_count >= 32) return 0;
     if (!dst) {
         dst = eng_image(OBJ_SNAPSHOT, t->fmt, t->w, t->h, 1, 1, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
                         VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
@@ -3580,8 +3592,9 @@ static u32 eng_color_snapshot(void* user, u32 surface)
         d->gw = t->gw; d->gh = t->gh;
         d->view = make_view(d->img, d->fmt, VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_COLOR_BIT, 1, 1, k_identity);
         d->att = make_view(d->img, d->fmt, VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_COLOR_BIT, 1, 1, k_identity);
-        if (slot == npool) { if (npool >= 32) return 0; npool++; }
-        pool[slot].surface = surface; pool[slot].snap = dst;
+        if (slot == s_snapshot_count) s_snapshot_count++;
+        else eng_obj_release(NULL, s_snapshots[slot].snap);
+        s_snapshots[slot].surface = surface; s_snapshots[slot].snap = dst;
     }
     EngRecord* r = &s_rec[s_rec_count++];
     memset(r, 0, sizeof *r);

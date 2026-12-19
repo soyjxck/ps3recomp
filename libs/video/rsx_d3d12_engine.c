@@ -1201,6 +1201,9 @@ static void eng_collect_retired(void)
 }
 
 static void eng_enc_drain(void);
+static struct { u32 surface, snap; } s_snapshots[32];
+static u32 s_snapshot_count;
+
 static void eng_obj_release(void* user, u32 handle)
 {
     (void)user;
@@ -1210,6 +1213,15 @@ static void eng_obj_release(void* user, u32 handle)
      * are encoded first. Rare; textures and snapshots are not asked. */
     if (o->kind == OBJ_COLOR || o->kind == OBJ_DEPTH) eng_enc_drain();
     o->retired = 1;
+    /* Retire the copy through the normal GPU fence path before the
+     * surface handle can be assigned to a different resource. */
+    for (u32 i = 0; i < s_snapshot_count; ++i) {
+        if (s_snapshots[i].surface != handle) continue;
+        u32 snap = s_snapshots[i].snap;
+        s_snapshots[i] = s_snapshots[--s_snapshot_count];
+        eng_obj_release(NULL, snap);
+        break;
+    }
     /* Any view cut from this object stops being valid with it. */
     for (u32 i = 0; i < s_view_count; i++)
         if (s_view[i].surface == handle) {
@@ -3080,6 +3092,7 @@ static void eng_shutdown(void* user)
     eng_qa_stop();   /* the GPU is idle: what it holds lands, then it ends */
     eng_pso_list_shutdown();
     for (u32 i = 0; i < s_obj_count; i++) { RELEASE(s_obj[i].res); memset(&s_obj[i], 0, sizeof s_obj[i]); }
+    s_snapshot_count = 0;
     s_obj_count = s_obj_free_count = s_retired_count = 0;
     for (u32 i = 0; i < s_ntheap; i++) { RELEASE(s_theap[i].heap); free(s_theap[i].m.fr); memset(&s_theap[i], 0, sizeof s_theap[i]); }
     s_ntheap = 0;
@@ -3297,13 +3310,13 @@ static u32 eng_color_snapshot(void* user, u32 surface)
     EngObj* t = eng_obj(surface);
     if (!t || !t->res) return 0;
     if (s_rec_count >= ENG_MAX_RECORDS) { s_dropped++; return 0; }
-    static struct { u32 surface, snap; } pool[32]; static u32 npool;
-    u32 dst = 0, slot = npool;
-    for (u32 i = 0; i < npool; i++) if (pool[i].surface == surface) { slot = i; break; }
-    if (slot < npool) {
-        EngObj* d = eng_obj(pool[slot].snap);
-        if (d && d->res && d->w == t->w && d->h == t->h && d->fmt == t->fmt) dst = pool[slot].snap;
+    u32 dst = 0, slot = s_snapshot_count;
+    for (u32 i = 0; i < s_snapshot_count; i++) if (s_snapshots[i].surface == surface) { slot = i; break; }
+    if (slot < s_snapshot_count) {
+        EngObj* d = eng_obj(s_snapshots[slot].snap);
+        if (d && d->res && d->w == t->w && d->h == t->h && d->fmt == t->fmt) dst = s_snapshots[slot].snap;
     }
+    if (slot == s_snapshot_count && s_snapshot_count >= 32) return 0;
     if (!dst) {
         /* A render target as well, so the snapshot can be brought up to date
          * by drawing into it (eng_encode_copy_draw) rather than copied whole. */
@@ -3315,8 +3328,9 @@ static u32 eng_color_snapshot(void* user, u32 surface)
         eng_write_srv(dst, r, t->fmt, 1, 1, D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING);
         CALL(s_dev, CreateRenderTargetView, r, NULL, obj_rtv(dst));
         s_obj[dst - 1].has_rtv = 1;
-        if (slot == npool) { if (npool >= 32) return 0; npool++; }
-        pool[slot].surface = surface; pool[slot].snap = dst;
+        if (slot == s_snapshot_count) s_snapshot_count++;
+        else eng_obj_release(NULL, s_snapshots[slot].snap);
+        s_snapshots[slot].surface = surface; s_snapshots[slot].snap = dst;
     }
     EngRecord* r = eng_rec_new();
     memset(r, 0, sizeof *r);
@@ -6648,10 +6662,12 @@ static struct {
 } s_enc;
 
 static u64 s_tr_d0; static u32 s_tr_cur;
+static void eng_poll_submits(void);
 static void eng_encode_begin(void)
 {
     s_slot = s_eb->seq % ENG_FRAMES;
     fence_wait(s_alloc_fence[s_slot]);
+    eng_poll_submits();   /* read query results before reusing this slot */
     if (tr_on()) {
         const u32 k = s_eb->seq % 256u;
         memset(&s_trs[k], 0, sizeof s_trs[k]);
@@ -7478,7 +7494,7 @@ static void eng_display_reload(void)
     if (s_vsync != ov) fprintf(stderr, "[RSX d3d12] vsync %d\n", s_vsync);
     /* on another display now (a windowed window keeps its place) */
     const int moved = s_display != DISP_WINDOWED && (om.left != s_mon_rect.left || om.top != s_mon_rect.top);
-    if (s_display == od && s_win_w == ow && s_win_h == oh && !hdr_new && !moved) return;
+    if (s_swap && s_display == od && s_win_w == ow && s_win_h == oh && !hdr_new && !moved) return;
     eng_gpu_idle();
     const EngDisplayMode nd = s_display;
     s_display = od;
@@ -7501,8 +7517,10 @@ static void eng_display_reload(void)
     }
     s_moved = 0;   /* (that placing is ours) */
     IDXGIFactory4* factory = NULL;
-    if (FAILED(CreateDXGIFactory1(&IID_IDXGIFactory4, (void**)&factory)) || eng_swapchain_create(factory) != 0)
+    if (FAILED(CreateDXGIFactory1(&IID_IDXGIFactory4, (void**)&factory)) || eng_swapchain_create(factory) != 0) {
+        eng_swapchain_release();
         fprintf(stderr, "[RSX d3d12] could not make a swap chain for the new display mode\n");
+    }
     RELEASE(factory);
     fprintf(stderr, "[RSX d3d12] display: %s %ux%u, vsync %d\n",
             s_display == DISP_FULLSCREEN ? "full screen" : s_display == DISP_BORDERLESS ? "borderless" : "windowed",
@@ -7518,6 +7536,7 @@ static void eng_display_reload(void)
  * nearly all of them every frame, so this is a frame or two of black. */
 static void eng_rescale(void)
 {
+    if (s_wb->copy_n) eng_submit(0, 1);
     eng_gpu_idle();
     AcquireSRWLockExclusive(&s_pipe_lock);
     u32 np = 0;
@@ -7621,9 +7640,12 @@ static void eng_fullscreen_restore(void)
     }
     for (u32 i = 0; i < 3; i++) RELEASE(s_backbuf[i]);
     HRESULT hr = CALL(s_swap, ResizeBuffers, 0, 0, 0, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG_ALLOW_MODE_SWITCH);
-    if (FAILED(hr)) { fprintf(stderr, "[rsx engine/d3d12] ResizeBuffers after full screen failed: 0x%08lX\n", (long)hr); return; }
+    if (FAILED(hr)) { fprintf(stderr, "[rsx engine/d3d12] ResizeBuffers after full screen failed: 0x%08lX\n", (long)hr); eng_swapchain_release(); return; }
     for (u32 i = 0; i < 3; i++) {
-        if (FAILED(CALL(s_swap, GetBuffer, i, &IID_ID3D12Resource, (void**)&s_backbuf[i]))) return;
+        if (FAILED(CALL(s_swap, GetBuffer, i, &IID_ID3D12Resource, (void**)&s_backbuf[i]))) {
+            eng_swapchain_release();
+            return;
+        }
         CALL(s_dev, CreateRenderTargetView, s_backbuf[i], NULL, cpu_handle(s_backbuf_rtv_heap, s_rtv_step, i));
     }
 }
@@ -7777,7 +7799,7 @@ static void eng_submit(u32 present_surface, int wait)
         return;
     }
     if (s_fs_restore && present_surface) eng_fullscreen_restore();
-    if (!s_rec_count && !present_surface) return;
+    if (!s_rec_count && !s_wb->copy_n && !present_surface) return;
     eng_poll_submits();
 
     /* The submit record: what completion has to deliver. */
@@ -7831,7 +7853,7 @@ static void eng_submit(u32 present_surface, int wait)
             src_srv = obj_srv_out((u32)(src - s_obj) + 1);
             src = &out_img;
         }
-        if (src && s_blit_pso) {
+        if (src && s_blit_pso && (s_headless || s_swap)) {
             ID3D12Resource* dst; D3D12_CPU_DESCRIPTOR_HANDLE rtv;
             D3D12_RESOURCE_STATES before;
             if (s_headless) { dst = s_offscreen; rtv = cpu_handle(s_backbuf_rtv_heap, s_rtv_step, 0); before = s_offscreen_state; }
@@ -8517,7 +8539,12 @@ int rsx_d3d12_engine_pump_messages(void)
             if (memcmp(&rc, &s_mon_rect, sizeof rc)) g_rsx_display_reload = 1;
         }
     }
-    if (g_rsx_display_reload && s_ready && s_swap) eng_display_reload();
+    static ULONGLONG retry_at;
+    if (s_ready && !s_headless && ((s_swap && g_rsx_display_reload) ||
+                                   (!s_swap && GetTickCount64() >= retry_at))) {
+        eng_display_reload();
+        if (!s_swap) retry_at = GetTickCount64() + 500;
+    }
     MSG msg;
     while (PeekMessageA(&msg, NULL, 0, 0, PM_REMOVE)) {
         if (msg.message == WM_QUIT) return -1;

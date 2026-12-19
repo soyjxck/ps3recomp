@@ -287,6 +287,7 @@ static void apply(void)
 {
     float v = s_max * kLadder[s_step];
     if (v < s_min) v = s_min;
+    if (v > s_max) v = s_max;
     s_cur = v;
 }
 

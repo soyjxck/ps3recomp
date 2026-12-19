@@ -4172,19 +4172,24 @@ static int eng_pipe_must_wait(const rsx_be_render_state* rs)
 }
 /* Until the job is done, at most 10 s, once (a build that never finishes skips
  * its draws, as any other's); how long it took, in ms. */
-static double eng_pipe_wait_done(eng_pipe_job* j)
+static double eng_pipe_wait_done(eng_pipe_job* j, double remaining_ms)
 {
     if (j->waited_out || __atomic_load_n(&j->done, __ATOMIC_ACQUIRE)) return 0.0;
     struct timespec t0, dl, t1;
     timespec_get(&t0, TIME_UTC);
-    dl = t0; dl.tv_sec += 10;
+    if (!(remaining_ms > 0.0)) return 0.0;
+    if (remaining_ms > 10000.0) remaining_ms = 10000.0;
+    dl = t0;
+    dl.tv_sec += (long)(remaining_ms / 1000.0);
+    dl.tv_nsec += (long)((remaining_ms - (long)(remaining_ms / 1000.0) * 1000.0) * 1e6);
+    if (dl.tv_nsec >= 1000000000L) { dl.tv_nsec -= 1000000000L; dl.tv_sec++; }
     pj_lock(&s_pj_mu);
     while (!j->done) if (pj_timedwait(&s_pj_done, &s_pj_mu, &dl) != 0) break;
     pj_unlock(&s_pj_mu);
     timespec_get(&t1, TIME_UTC);
     const double ms = (double)(t1.tv_sec - t0.tv_sec) * 1e3 + (double)(t1.tv_nsec - t0.tv_nsec) / 1e6;
     const int done = __atomic_load_n(&j->done, __ATOMIC_ACQUIRE);
-    if (!done) j->waited_out = 1;
+    if (!done && remaining_ms >= 10000.0) j->waited_out = 1;
     s_pt_win.wait_ms += ms; s_pt_run.wait_ms += ms;
     if (ms >= 20.0)
         fprintf(stderr, "[pipe-wait] frame %u: an opaque draw waited %.1f ms for its pipeline%s\n", g.frames, ms,
@@ -4209,7 +4214,7 @@ static double eng_pipe_wait_budgeted(eng_pipe_job* j)
         s_wait_ms = 0.0;
     }
     if (s_wait_budget <= 0.0 || s_wait_ms >= s_wait_budget) return 0.0;
-    const double ms = eng_pipe_wait_done(j);
+    const double ms = eng_pipe_wait_done(j, s_wait_budget - s_wait_ms);
     s_wait_ms += ms;
     return ms;
 }
@@ -4532,7 +4537,7 @@ static void eng_guest_record(u64 key, u64 fp_key, const u8* vp_uc, u32 vp_instrs
 /* The decompilers' input for a program pair, as eng_pipeline_get gives it;
  * the HLSL into s_vs_hlsl / s_ps_hlsl, the fragment program's structural key
  * into *out_fp_key. 0 on success. */
-static int gl_translate(const u8* vp, u32 vp_instrs, const u8* fp, u32 fp_size, u32 fp_ctrl, u32 cube_mask,
+static int gl_translate(const u8* vp, u32 vp_instrs, u32 vp_start, const u8* fp, u32 fp_size, u32 fp_ctrl, u32 cube_mask,
                         u32 vol_mask, u32 vtex_mask, u32 shadow_mask, const u8* shadow_funcs, u32 unnorm_mask,
                         u32 unnorm_dim[16][3], u32 texop_mask, u32* texel_ops, u32 ucp, u32 vp_bb,
                         const rsx_vertex_layout_plan* layout, const rsx_be_render_state* rs, u64* out_fp_key)
@@ -4540,8 +4545,10 @@ static int gl_translate(const u8* vp, u32 vp_instrs, const u8* fp, u32 fp_size, 
     u64 fp_key = 0;
     if (rsx_fp_scan(fp, fp_size, &g.fp_constants, &fp_key, NULL) < 0) return -1;
     *out_fp_key = fp_key;
+    rsx_vp_set_branch_base(vp_start);
     rsx_vp_set_branch_bits(vp_bb);
     int vi = rsx_vp_decompile_compact_ex(vp, vp_instrs * 16u, vtex_mask, layout->mask, s_vs_hlsl, sizeof s_vs_hlsl);
+    rsx_vp_set_branch_base(0);
     rsx_vp_set_branch_bits(0);
     if (vi > 0 && ucp && rsx_vp_apply_user_clip(s_vs_hlsl, sizeof s_vs_hlsl, ucp) < 0) vi = -1;
     u32 nconst = 0;
@@ -4680,7 +4687,7 @@ static void eng_guest_rebuild(const char* dir, int ahead)
             }
         }
         u64 fp_key = 0;
-        if (gl_translate(vp, vp_instrs, fp, fp_size, fp_ctrl, cube, vol, vtex, shadow, sfuncs, unnorm, udim,
+        if (gl_translate(vp, vp_instrs, vp_start, fp, fp_size, fp_ctrl, cube, vol, vtex, shadow, sfuncs, unnorm, udim,
                          texop, tops, ucp, vp_bb, &layout, &rs, &fp_key) != 0) { failed++; continue; }
         if (keys)
             fprintf(keys, "%016llx\n", (unsigned long long)gl_key((u64)vh, fp_key, fp_ctrl, cube, vol, vtex, shadow,
@@ -4750,7 +4757,7 @@ static void eng_guest_rebuild(const char* dir, int ahead)
  * (rsx_fp_program.id), the render state, the unit masks. Equal numbers are
  * equal content, so a hit is the pipeline the full key would name, without
  * hashing any of it. Direct mapped. RSX_PIPE_FAST=0 hashes every draw's. */
-typedef struct { u32 vp, fp, rs, um, misc, ucp, vp_bb, pipe; } eng_pipe_fast;
+typedef struct { u32 vp, fp, rs, um, misc, ucp, vp_bb, vp_start, pipe; } eng_pipe_fast;
 #define ENG_PIPE_FAST 8192u
 static eng_pipe_fast s_pipe_fast[ENG_PIPE_FAST];
 
@@ -4788,6 +4795,7 @@ static u32 eng_pipeline_get(const rsx_vertex_layout_plan* layout,
     /* The vertex program's inputs beyond its bytes: the user clip planes and,
      * for a program that tests them, the branch bits. */
     const u32 ucp = fixed ? 0u : eng_user_clip_key();
+    const u32 vp_start = fixed ? 0 : rsx_dsp_vp_start(&g.rsx);
     const u32 vp_bb = fixed ? 0u : eng_vp_branch_bits(vp_uc, vp_instrs);
     const int unnorm_vol = (unnorm_mask & vol_mask) != 0;
     const int slow = eng_slow();
@@ -4813,10 +4821,10 @@ static u32 eng_pipeline_get(const rsx_vertex_layout_plan* layout,
           want.vp = s_vpi.id; want.fp = s_progs.known->id; want.rs = rs_id; want.um = um_id;
           want.misc = layout->mask | (vtex_mask << 16) | (rt_count << 20) | ((u32)rt_fmt << 23) |
                       ((fp_ctrl & 0x40u) << 24);   /* bit 30 */
-          want.ucp = ucp; want.vp_bb = vp_bb;
+          want.ucp = ucp; want.vp_bb = vp_bb; want.vp_start = vp_start;
           fast = eng_pipe_fast_slot(&want);
           if (fast->vp == want.vp && fast->fp == want.fp && fast->rs == want.rs && fast->um == want.um &&
-              fast->misc == want.misc && fast->ucp == want.ucp && fast->vp_bb == want.vp_bb) {
+              fast->misc == want.misc && fast->ucp == want.ucp && fast->vp_bb == want.vp_bb && fast->vp_start == want.vp_start) {
               eng_pipeline* p = &g.pipelines[fast->pipe];
               *out_fixed = p->fixed;
               return eng_pipe_poll(p, must_wait);
@@ -4880,6 +4888,7 @@ static u32 eng_pipeline_get(const rsx_vertex_layout_plan* layout,
         }
         /* Each only when it applies, so every other pipeline keeps its key. */
         if (ucp) key = eng_fnv1a(&ucp, sizeof ucp, key);
+        if (vp_start) key = eng_fnv1a(&vp_start, sizeof vp_start, key);
         if (vp_bb) {
             static const u32 bb_tag = 0x53544242u;   /* "BBTS" */
             key = eng_fnv1a(&bb_tag, sizeof bb_tag, key);
@@ -4925,10 +4934,12 @@ static u32 eng_pipeline_get(const rsx_vertex_layout_plan* layout,
             unnorm_whd[u][0] = unnorm_dim[u][0]; unnorm_whd[u][1] = unnorm_dim[u][1];
             unnorm_whd[u][2] = unnorm_depth[u];
         }
+        rsx_vp_set_branch_base(vp_start);
         rsx_vp_set_branch_bits(vp_bb);
         vi = rsx_vp_decompile_compact_ex(vp_uc, vp_instrs * 16u, vtex_mask,
                                          layout->mask, s_vs_hlsl,
                                          sizeof s_vs_hlsl);
+        rsx_vp_set_branch_base(0);
         rsx_vp_set_branch_bits(0);
         if (vi > 0 && ucp && rsx_vp_apply_user_clip(s_vs_hlsl, sizeof s_vs_hlsl, ucp) < 0) {
             vi = -1;
@@ -7958,6 +7969,7 @@ void rsx_draw_engine_present_buffer(u32 buffer_id)
 {
     eng_fence_drain();      /* a held label before the flip, as in the FIFO */
     if (!eng_host_present_allowed()) return;
+    g.rsx.canvas_mark_at = 0;
     g.last_flip_buffer = buffer_id & 7u;
     eng_present(g.last_flip_buffer);
 }
@@ -7987,6 +7999,7 @@ int rsx_draw_engine_fifo_flip(u32 buffer_id)
     extern void (*g_gcm_trace_hook)(u32 type, u32 a, u32 b);
     if (g_gcm_trace_hook) g_gcm_trace_hook(8, buffer_id, g.frames);
     if (!g.ready) return 0;
+    g.rsx.canvas_mark_at = 0;
     g.last_flip_buffer = buffer_id & 7u;
     g.sink_flips++;
     rsx_capture_flip(buffer_id);
