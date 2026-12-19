@@ -26,6 +26,7 @@
 #include <string.h>
 #include <vector>
 #include <atomic>
+#include <cstddef>
 #ifdef _WIN32
 #  include <windows.h>
 #else
@@ -4488,6 +4489,52 @@ static uint32_t ppu_cb_stack_sp(const ppu_context* active)
     return (s_hi - 0x100) & ~0xFu;
 }
 
+/* Restore host context even when a synchronous callback throws. */
+struct ppu_active_context_scope {
+    ppu_context* previous;
+    explicit ppu_active_context_scope(ppu_context* current) : previous(g_active_ctx) {
+        g_active_ctx = current;
+    }
+    ~ppu_active_context_scope() { g_active_ctx = previous; }
+};
+
+/* The lock-free reservation scan retains registered addresses indefinitely.
+ * Lease stable contexts, one per active callback including nested calls.
+ * Only the reservation word is observed by concurrent invalidators. */
+struct callback_context {
+    struct slot {
+        ppu_context ctx;
+        std::atomic<bool> busy{false};
+        bool registered = false;
+    };
+    slot* owner = nullptr;
+    callback_context() {
+        static slot pool[PPU_RESV_MAX];
+        for (auto& s : pool) {
+            bool idle = false;
+            if (!s.busy.compare_exchange_strong(idle, true, std::memory_order_acquire)) continue;
+            owner = &s;
+            auto& ctx = s.ctx;
+            memset(&ctx, 0, offsetof(ppu_context, reserve_addr));
+            __atomic_store_n(&ctx.reserve_addr, PPU_RESV_INVALID, __ATOMIC_RELAXED);
+            constexpr size_t tail = offsetof(ppu_context, reserve_addr) + sizeof(ctx.reserve_addr);
+            memset((char*)&ctx + tail, 0, sizeof(ctx) - tail);
+            if (!s.registered) {
+                ppu_resv_register(&ctx);
+                s.registered = true;
+            }
+            return;
+        }
+        fprintf(stderr, "[ppu] exhausted callback contexts\n");
+        abort();
+    }
+    ~callback_context() {
+        __atomic_store_n(&owner->ctx.reserve_addr, PPU_RESV_INVALID, __ATOMIC_RELAXED);
+        ppu_resv_open_done(&owner->ctx);
+        owner->busy.store(false, std::memory_order_release);
+    }
+};
+
 extern "C" uint64_t ppu_guest_call(uint32_t opd_addr,
                                    uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3,
                                    uint64_t a4, uint64_t a5, uint64_t a6, uint64_t a7)
@@ -4512,18 +4559,14 @@ extern "C" uint64_t ppu_guest_call(uint32_t opd_addr,
                 vm_read32(opd_addr + 8), vm_read32(opd_addr + 12));
         return 0; }
 
-    ppu_context ctx;
-    memset(&ctx, 0, sizeof(ctx));
+    callback_context scratch;
+    ppu_context& ctx = scratch.owner->ctx;
     ctx.gpr[1]  = ppu_cb_stack_sp(g_active_ctx);   /* per host thread, see above */
     ctx.gpr[2]  = toc;
     ctx.gpr[3]  = a0; ctx.gpr[4] = a1; ctx.gpr[5] = a2; ctx.gpr[6] = a3;
     ctx.gpr[7]  = a4; ctx.gpr[8] = a5; ctx.gpr[9] = a6; ctx.gpr[10] = a7;
     ctx.gpr[13] = PPU_TLS_TP;
     ctx.cia     = code;
-    /* Save/restore g_active_ctx: this scratch ctx lives on the stack, so leaving
-     * g_active_ctx pointing at it after we return leaves a DANGLING pointer once the
-     * frame is reused -- corrupting the crash handler / any diagnostic that reads the
-     * current-thread ctx. Restore the caller's. */
     ppu_context* saved_active = g_active_ctx;
     /* Thread identity: a zeroed scratch ctx used to run callbacks as thread_id 0
      * -- aliasing the main thread in every owner-tracking primitive. Inherit the
@@ -4535,10 +4578,9 @@ extern "C" uint64_t ppu_guest_call(uint32_t opd_addr,
 #else
     ctx.thread_id = saved_active ? saved_active->thread_id : 0x7FFF0000ull;
 #endif
-    g_active_ctx = &ctx;
+    ppu_active_context_scope active_scope(&ctx);
     fn(&ctx);
     while (PPU_TRAMPOLINE(&ctx)) { void (*tf)(void*) = PPU_TRAMPOLINE(&ctx); PPU_TRAMPOLINE(&ctx) = 0; tf(&ctx); }
-    g_active_ctx = saved_active;
     return ctx.gpr[3];
 }
 
@@ -4546,15 +4588,6 @@ extern "C" uint64_t ppu_guest_call(uint32_t opd_addr,
  * callbacks whose OPD is captured at registration time and may later be
  * clobbered in guest memory (e.g. the GCM flip/vblank handler OPDs). Same
  * scratch-stack + trampoline-drain behaviour as ppu_guest_call. */
-/* Restore host context even when a synchronous callback throws. */
-struct ppu_active_context_scope {
-    ppu_context* previous;
-    explicit ppu_active_context_scope(ppu_context* current) : previous(g_active_ctx) {
-        g_active_ctx = current;
-    }
-    ~ppu_active_context_scope() { g_active_ctx = previous; }
-};
-
 extern "C" int ppu_guest_call_ct_checked(uint32_t code, uint32_t toc,
                                       uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3,
                                       uint64_t a4, uint64_t a5, uint64_t a6, uint64_t a7,
@@ -4566,16 +4599,14 @@ extern "C" int ppu_guest_call_ct_checked(uint32_t code, uint32_t toc,
     ppu_fn fn = ppu_lookup(code);
     if (!fn) { fprintf(stderr, "[ppu] guest_call_ct: code 0x%08X not registered\n", code); return 0; }
 
-    ppu_context ctx;
-    memset(&ctx, 0, sizeof(ctx));
+    callback_context scratch;
+    ppu_context& ctx = scratch.owner->ctx;
     ctx.gpr[1]  = ppu_cb_stack_sp(g_active_ctx);   /* per host thread, see above */
     ctx.gpr[2]  = toc;
     ctx.gpr[3]  = a0; ctx.gpr[4] = a1; ctx.gpr[5] = a2; ctx.gpr[6] = a3;
     ctx.gpr[7]  = a4; ctx.gpr[8] = a5; ctx.gpr[9] = a6; ctx.gpr[10] = a7;
     ctx.gpr[13] = PPU_TLS_TP;
     ctx.cia     = code;
-    /* Save/restore g_active_ctx (see ppu_guest_call): the scratch ctx is stack-local,
-     * so a dangling g_active_ctx after return corrupts the crash handler / diagnostics. */
     ppu_context* saved_active = g_active_ctx;
     /* Inherit the caller's thread identity (see ppu_guest_call above). */
 #ifdef _WIN32
