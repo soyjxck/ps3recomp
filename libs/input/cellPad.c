@@ -1143,6 +1143,33 @@ static void pad_poll_host_input(void)
     if (in.r2 > hs->trigger_r2) hs->trigger_r2 = in.r2;
 }
 
+int cellPad_preview(u16* buttons)
+{
+#if PAD_BACKEND_SDL
+    static int active;
+    if (s_pad_initialized) return 0;
+    if (!buttons) {
+        if (active) {
+            pad_sdl_close_all();
+            for (int i = 0; i < PAD_MAX_HOST_PORTS; ++i) s_host_kind[i] = CELL_PAD_HOST_NONE;
+        }
+        active = 0;
+        return 0;
+    }
+    if (!active && !(active = pad_sdl_start())) return 0;
+    PadHostState st[PAD_MAX_HOST_PORTS];
+    pad_sdl_read(st);
+    *buttons = st[0].buttons;
+    return st[0].connected ? s_host_kind[0] : 0;
+#else
+    (void)buttons;
+    return 0;
+#endif
+}
+
+static cellPad_remap_fn s_remap;
+void cellPad_set_remap(cellPad_remap_fn fn) { s_remap = fn; }
+
 static void pad_poll_sweep(void);
 static void pad_poll_backend(void)
 {
@@ -1196,6 +1223,23 @@ static void pad_poll_sweep(void)
 #elif PAD_BACKEND_CONSOLE
     pad_poll_console();
 #endif
+    if (s_remap) {
+        for (int i = 0; i < PAD_MAX_HOST_PORTS; ++i) {
+            PadHostState* hs = &s_host_state[i];
+            if (!hs->connected || !s_remap(i, s_host_kind[i], &hs->buttons,
+                                            &hs->trigger_l2, &hs->trigger_r2)) continue;
+            hs->press_right = (hs->buttons & CELL_PAD_CTRL_RIGHT) ? 255 : 0;
+            hs->press_left = (hs->buttons & CELL_PAD_CTRL_LEFT) ? 255 : 0;
+            hs->press_up = (hs->buttons & CELL_PAD_CTRL_UP) ? 255 : 0;
+            hs->press_down = (hs->buttons & CELL_PAD_CTRL_DOWN) ? 255 : 0;
+            hs->press_triangle = (hs->buttons & CELL_PAD_CTRL_TRIANGLE) ? 255 : 0;
+            hs->press_circle = (hs->buttons & CELL_PAD_CTRL_CIRCLE) ? 255 : 0;
+            hs->press_cross = (hs->buttons & CELL_PAD_CTRL_CROSS) ? 255 : 0;
+            hs->press_square = (hs->buttons & CELL_PAD_CTRL_SQUARE) ? 255 : 0;
+            hs->press_l1 = (hs->buttons & CELL_PAD_CTRL_L1) ? 255 : 0;
+            hs->press_r1 = (hs->buttons & CELL_PAD_CTRL_R1) ? 255 : 0;
+        }
+    }
     if (s_host_input_fn) {
         pad_poll_host_input();
         return;

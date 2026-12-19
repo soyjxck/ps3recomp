@@ -216,6 +216,14 @@ void cellPad_poll(void);
 #define CELL_PAD_HOST_OTHER   6   /* a pad of no known family */
 int cellPad_host_kind(u32 port);
 
+/* Install before guest startup. Called on a fresh host snapshot before
+ * merging virtual inputs. Return nonzero to refresh digital pressures. */
+typedef int (*cellPad_remap_fn)(u32 port, int kind, u16* buttons, u8* l2, u8* r2);
+void cellPad_set_remap(cellPad_remap_fn fn);
+
+/* Optional launcher polling before cellPadInit. Pass NULL to close. */
+int cellPad_preview(u16* buttons);
+
 /* A port's own keyboard and mouse as port 0's pad, in place of the built-in
  * keyboard fallback. Asked at every sweep of the host's pads, with whether
  * the title's window has the focus: what it holds goes in `out` (buttons as
