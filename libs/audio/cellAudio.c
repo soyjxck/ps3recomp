@@ -333,16 +333,24 @@ static IAudioClient*        s_wasapi_client = NULL;
 static IAudioRenderClient*  s_wasapi_render = NULL;
 static HANDLE               s_wasapi_event  = NULL;
 static UINT32               s_wasapi_buf_frames = 0;
+static LPWSTR s_endpoint_id;
+static __declspec(thread) int s_com_ready;
+
+static int audio_com_ready(void)
+{
+    if (!s_com_ready) {
+        HRESULT hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
+        if (FAILED(hr) && hr != RPC_E_CHANGED_MODE) return 0;
+        s_com_ready = 1;
+    }
+    return 1;
+}
 
 static int audio_backend_init(void)
 {
     HRESULT hr;
 
-    hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
-    if (FAILED(hr) && hr != S_FALSE && hr != RPC_E_CHANGED_MODE) {
-        printf("[cellAudio] CoInitializeEx failed: 0x%08lX\n", hr);
-        return -1;
-    }
+    if (!audio_com_ready()) return -1;
 
     IMMDeviceEnumerator* enumerator = NULL;
     hr = CoCreateInstance(&CLSID_MMDeviceEnumerator, NULL, CLSCTX_ALL,
@@ -361,6 +369,7 @@ static int audio_backend_init(void)
         return -1;
     }
 
+    device->lpVtbl->GetId(device, &s_endpoint_id);
     hr = device->lpVtbl->Activate(device, &IID_IAudioClient, CLSCTX_ALL,
                                    NULL, (void**)&s_wasapi_client);
     device->lpVtbl->Release(device);
@@ -441,6 +450,8 @@ static int audio_backend_init(void)
 
 static void audio_backend_shutdown(void)
 {
+    CoTaskMemFree(s_endpoint_id);
+    s_endpoint_id = NULL;
     if (s_wasapi_client) {
         s_wasapi_client->lpVtbl->Stop(s_wasapi_client);
     }
@@ -516,6 +527,26 @@ static void audio_backend_reopen(void)
 /* Frames the device can take right now; -1 with no device open. */
 static int audio_backend_room(void)
 {
+    /* A change of default does not invalidate the previous endpoint. */
+    static ULONGLONG next_check;
+    const ULONGLONG now = GetTickCount64();
+    if (!s_wasapi_lost && s_endpoint_id && now >= next_check && audio_com_ready()) {
+        next_check = now + 2000;
+        IMMDeviceEnumerator* en = NULL;
+        if (SUCCEEDED(CoCreateInstance(&CLSID_MMDeviceEnumerator, NULL, CLSCTX_ALL,
+                                       &IID_IMMDeviceEnumerator, (void**)&en))) {
+            IMMDevice* dev = NULL;
+            if (SUCCEEDED(en->lpVtbl->GetDefaultAudioEndpoint(en,eRender,eConsole,&dev))) {
+                LPWSTR id = NULL;
+                if (SUCCEEDED(dev->lpVtbl->GetId(dev,&id))) {
+                    s_wasapi_lost = wcscmp(id,s_endpoint_id) != 0;
+                    CoTaskMemFree(id);
+                }
+                dev->lpVtbl->Release(dev);
+            }
+            en->lpVtbl->Release(en);
+        }
+    }
     if (s_wasapi_lost) {
         audio_backend_reopen();
         if (s_wasapi_lost) return -1;
@@ -1123,7 +1154,13 @@ s32 cellAudioInit(void)
     memset(s_notify_queues, 0, sizeof(s_notify_queues));
     mutex_init(&s_audio_mutex);
 
+#if AUDIO_BACKEND_WASAPI
+    s_wasapi_lost = 0;
+#endif
     if (audio_backend_init() < 0) {
+#if AUDIO_BACKEND_WASAPI
+        s_wasapi_lost = 1;
+#endif
         printf("[cellAudio] WARNING: Audio backend init failed, continuing silently\n");
         /* Don't fail -- games should still run without audio */
     }
