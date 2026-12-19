@@ -4313,10 +4313,17 @@ extern "C" void (*g_ppu_thread_entry_trampoline)(ppu_context*);
  * The PRX path (sys_initialize_tls in ppu_sysprx.cpp) has always done this per
  * block; this is the same thing for the static path.
  *
- * ponytail: bump allocator, never freed. A thread's block is dead once it
- * exits, but the 1 MB window holds about 250 page-sized blocks (for a small
- * TLS image) and titles create their threads at boot and keep them. Reuse a
- * free list if a title ever churns threads. */
+ * A host thread keeps its block across interrupt re-entry and releases it
+ * on thread exit, including the sys_ppu_thread_exit longjmp path. */
+static std::atomic<bool> s_tls_used[(0x11000000u - PPU_TLS_IMG) / 4096u]{};
+struct tls_block_owner {
+    unsigned slot = 0;
+    ~tls_block_owner()
+    {
+        if (slot) s_tls_used[slot].store(false, std::memory_order_release);
+    }
+};
+static thread_local tls_block_owner t_tls_block;
 static uint32_t ppu_tls_new_block(void)
 {
     if (!g_tls_memsz) return 0;                 /* no PT_TLS: nothing to copy */
@@ -4327,17 +4334,23 @@ static uint32_t ppu_tls_new_block(void)
     uint32_t total = (g_tls_memsz + 0xFFFu) & ~0xFFFu;
     uint32_t lim   = 0x11000000u;               /* same bound the main block uses */
     if (ppu_vm_size && ppu_vm_size < lim) lim = ppu_vm_size;
-    /* Threads are created concurrently, so hand out offsets atomically. */
-    static uint32_t s_bump = 0;
-    uint32_t off  = __atomic_fetch_add(&s_bump, total, __ATOMIC_RELAXED);
-    uint32_t base = PPU_TLS_IMG + total + off;  /* main block occupies the first */
-    if (base + total > lim) {                   /* out of room: share, as before */
+    const unsigned count = total && lim > PPU_TLS_IMG ? (lim - PPU_TLS_IMG) / total : 0;
+    unsigned slot = t_tls_block.slot;
+    if (!slot) {
+        for (slot = 1; slot < count; ++slot) {
+            bool free = false;
+            if (s_tls_used[slot].compare_exchange_strong(free, true, std::memory_order_acquire)) break;
+        }
+    }
+    if (slot >= count) {
         static int s_warned = 0;
         if (!__atomic_exchange_n(&s_warned, 1, __ATOMIC_RELAXED))
             fprintf(stderr, "[ppu] TLS window full after %u thread blocks: later "
-                    "threads share the main thread's TLS\n", (unsigned)(off / total));
+                    "threads share the main thread's TLS\n", count ? count - 1 : 0);
         return 0;
     }
+    t_tls_block.slot = slot;
+    const uint32_t base = PPU_TLS_IMG + slot * total;
     if (g_tls_filesz) memcpy(vm_base + base, vm_base + g_tls_vaddr, g_tls_filesz);
     if (g_tls_memsz > g_tls_filesz)
         memset(vm_base + base + g_tls_filesz, 0, g_tls_memsz - g_tls_filesz);

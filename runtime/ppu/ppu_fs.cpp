@@ -34,6 +34,7 @@
 #include <atomic>
 #include <sys/stat.h>
 #include "../platform/win32_dirent.h"   /* <dirent.h>, or a Win32 stand-in */
+#include "../platform/guest_path.h"
 #include "../platform/ps3_dev_flash.h"   /* ps3_dev_flash_path: PS3_DEV_FLASH may name several roots */
 
 /* Guest-resolving host backtrace (ppu_loader.cpp). Must be declared at file scope:
@@ -156,6 +157,10 @@ static FILE* fs_tmpfile(void);   /* a file with no name (below) */
  * prefixes are stripped; the rest is appended to the root. */
 static void host_path(char* out, size_t cap, const char* guest)
 {
+    if (ps3_guest_parent_component(guest)) {
+        if (cap > 0) out[0] = 0;
+        return;
+    }
     if (guest && (strcmp(guest, "/dev/null") == 0 || strcmp(guest, "dev/null") == 0)) {
 #ifdef _WIN32
         snprintf(out, cap, "NUL");

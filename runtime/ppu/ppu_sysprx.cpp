@@ -188,37 +188,35 @@ static struct LwmSlot* lwm_find(uint32_t addr){
     if(!addr) return nullptr;
     uint32_t h=(addr*2654435761u)&(LWM_HASH-1);
     for(uint32_t i=0;i<LWM_HASH;i++){ uint32_t idx=(h+i)&(LWM_HASH-1);
-        long cur=g_lwm[idx].addr;
+        long cur=__atomic_load_n(&g_lwm[idx].addr, __ATOMIC_ACQUIRE);
         if((uint32_t)cur==addr) return &g_lwm[idx];
         if(cur==0) return nullptr; }
     return nullptr;
 }
+/* A destroyed guest mutex leaves a tombstone, so collision chains remain
+ * searchable. Serialize insertion and destruction, keeping hits lock-free. */
+static constexpr uint32_t LWM_DELETED = UINT32_MAX;
 static struct LwmSlot* lwm_slot(uint32_t addr)
 {
-    if (!addr) return nullptr;
-    uint32_t h = (addr * 2654435761u) & (LWM_HASH - 1);
-    for (uint32_t i = 0; i < LWM_HASH; i++) {
-        uint32_t idx = (h + i) & (LWM_HASH - 1);
-        long cur = __atomic_load_n(&g_lwm[idx].addr, __ATOMIC_ACQUIRE);
-        if ((uint32_t)cur == addr) return &g_lwm[idx];
-        if (cur == 0) {
-            while (_InterlockedExchange(&g_lwm_tab_lock, 1)) YieldProcessor();
-            struct LwmSlot* r = nullptr;
-            if (g_lwm[idx].addr == 0) {
-                g_lwm[idx].state = 0;                                   /* free */
-                /* publish AFTER init; release pairs with the acquire load above
-                 * (x86 is TSO, but arm64 needs the ordering spelled out) */
-                __atomic_store_n(&g_lwm[idx].addr, (long)addr, __ATOMIC_RELEASE);
-                r = &g_lwm[idx];
-            } else if ((uint32_t)g_lwm[idx].addr == addr) {
-                r = &g_lwm[idx];
-            }
-            _InterlockedExchange(&g_lwm_tab_lock, 0);
-            if (r) return r;
-            /* someone else claimed this slot for a different addr -> keep probing */
+    if (!addr || addr == LWM_DELETED) return nullptr;
+    if (auto* found = lwm_find(addr)) return found;
+    while (_InterlockedExchange(&g_lwm_tab_lock, 1)) YieldProcessor();
+    LwmSlot* slot = lwm_find(addr);
+    if (!slot) {
+        uint32_t h = (addr * 2654435761u) & (LWM_HASH - 1);
+        for (uint32_t i = 0; i < LWM_HASH; ++i) {
+            auto* candidate = &g_lwm[(h + i) & (LWM_HASH - 1)];
+            uint32_t key = (uint32_t)__atomic_load_n(&candidate->addr, __ATOMIC_ACQUIRE);
+            if (key && key != LWM_DELETED) continue;
+            candidate->holder = 0;
+            candidate->state = 0;
+            __atomic_store_n(&candidate->addr, (long)addr, __ATOMIC_RELEASE);
+            slot = candidate;
+            break;
         }
     }
-    return nullptr;   /* table full (raise LWM_HASH) */
+    _InterlockedExchange(&g_lwm_tab_lock, 0);
+    return slot;
 }
 /* The lock itself is the slot's state word: 0 free, 1 held, 2 held with a
  * thread waiting (or that was) -- what the PS3's own lwmutex is (the
@@ -764,9 +762,10 @@ static void sys_lwcond_wait(ppu_context* ctx)
     uint32_t lwcond  = (uint32_t)ctx->gpr[3];
     const uint64_t timeout_us = ctx->gpr[4];
     uint32_t lwmutex = vm_read32(lwcond + 0x00);
+    bool expired = false;
     struct LwmSlot* sl = lwm_slot(lwmutex);
     if (sl) {
-        std::atomic<uint32_t>* g = lwc_sleep_mode() ? nullptr : lwc_gen(lwcond);
+        std::atomic<uint32_t>* g = (!timeout_us && lwc_sleep_mode()) ? nullptr : lwc_gen(lwcond);
         const uint32_t seen = g ? g->load(std::memory_order_acquire) : 0;   /* before the unlock: no lost signal */
         uint32_t own = vm_read32(lwmutex + LWM_OWNER);
         uint32_t rc  = vm_read32(lwmutex + LWM_RECUR);
@@ -775,9 +774,19 @@ static void sys_lwcond_wait(ppu_context* ctx)
         ppu_thread_note_block(ctx->thread_id);
         lwm_release(sl);
         if (g) {
-            uint32_t max_us = lwc_poll_us();
-            if (timeout_us && timeout_us < max_us) max_us = (uint32_t)timeout_us;
-            if (g->load(std::memory_order_acquire) == seen) lwc_wait(g, seen, max_us);
+            if (!timeout_us) {
+                if (g->load(std::memory_order_acquire) == seen) lwc_wait(g, seen, lwc_poll_us());
+            } else {
+                using Clock = std::chrono::steady_clock;
+                const auto start = Clock::now();
+                while (g->load(std::memory_order_acquire) == seen) {
+                    const uint64_t elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
+                        Clock::now() - start).count();
+                    if (elapsed >= timeout_us) { expired = true; break; }
+                    const uint64_t left = timeout_us - elapsed;
+                    lwc_wait(g, seen, left > 1000000 ? 1000000u : (uint32_t)left);
+                }
+            }
         } else {
             Sleep(1);
         }
@@ -785,7 +794,7 @@ static void sys_lwcond_wait(ppu_context* ctx)
         vm_write32(lwmutex + LWM_OWNER, own);
         vm_write32(lwmutex + LWM_RECUR, rc ? rc : 1);
     }
-    ctx->gpr[3] = 0;
+    ctx->gpr[3] = expired ? 0x8001000Bu : 0;   /* CELL_ETIMEDOUT after relocking */
 }
 
 /* sys_ppu_thread_get_id(vm::ptr<u64> id) -> *id = calling thread's real id.
@@ -859,7 +868,12 @@ static void sys_lwmutex_destroy_counted(ppu_context* ctx)
       if (lwm_count_log() && (_n<=24 || (_n%50000)==0))
         fprintf(stderr, "[LWM] destroy #%lld lwm=0x%08X r4=0x%08X r5=0x%08X\n", _n,
                 (uint32_t)ctx->gpr[3], (uint32_t)ctx->gpr[4], (uint32_t)ctx->gpr[5]); }
-    ctx->gpr[3] = 0;
+    while (_InterlockedExchange(&g_lwm_tab_lock, 1)) YieldProcessor();
+    LwmSlot* slot = lwm_find((uint32_t)ctx->gpr[3]);
+    const bool busy = slot && (slot->state || slot->qlock || slot->qhead || slot->qtail);
+    if (slot && !busy) __atomic_store_n(&slot->addr, (long)LWM_DELETED, __ATOMIC_RELEASE);
+    _InterlockedExchange(&g_lwm_tab_lock, 0);
+    ctx->gpr[3] = busy ? 0x8001000Au : 0; /* CELL_EBUSY */
 }
 
 /* Real preemptive thread create/exit live in the lv2 syscall layer

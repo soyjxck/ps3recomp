@@ -440,17 +440,20 @@ void vm_watch_unarm(uint32_t ea, uint32_t len)
     const uint32_t p0 = (uint32_t)(start >> s_shift);
     uint32_t p1 = (uint32_t)((end - 1) >> s_shift);
     if (p1 >= s_count) p1 = s_count - 1;
+    /* Publish an open-page marker before clearing protection. A fault
+     * queued before mprotect can reach the handler after this loop. */
+    const uint32_t now = wp_now_ms() - 120000u; /* already expired, allow immediate rearm */
     uint32_t run0 = 0;
     int in_run = 0;
     for (uint32_t p = p0; p <= p1; p++) {
-        s_quar[p] = 0;
         if (s_streak) s_streak[p] = 0;
         if (s_prot[p]) {
+            s_quar[p] = now ? now : 1;
             if (!in_run) { in_run = 1; run0 = p; }
         } else if (in_run) {
             wp_set(s_base + ((uint64_t)run0 << s_shift), (size_t)(p - run0) << s_shift, 1);
             for (uint32_t q = run0; q < p; q++) {
-                s_prot[q] = 0;
+                __atomic_store_n(&s_prot[q], 0, __ATOMIC_RELEASE);
                 if (s_gen) __atomic_add_fetch(&s_gen[q], 1u, __ATOMIC_RELEASE);
             }
             in_run = 0;
@@ -459,7 +462,7 @@ void vm_watch_unarm(uint32_t ea, uint32_t len)
     if (in_run) {
         wp_set(s_base + ((uint64_t)run0 << s_shift), (size_t)(p1 - run0 + 1) << s_shift, 1);
         for (uint32_t q = run0; q <= p1; q++) {
-            s_prot[q] = 0;
+            __atomic_store_n(&s_prot[q], 0, __ATOMIC_RELEASE);
             if (s_gen) __atomic_add_fetch(&s_gen[q], 1u, __ATOMIC_RELEASE);
         }
     }
@@ -471,7 +474,7 @@ int vm_watch_fault(uintptr_t addr, int is_write)
     if (!s_on || addr < (uintptr_t)s_base || addr >= (uintptr_t)s_base + s_size) return 0;
     const uint32_t p = (uint32_t)((addr - (uintptr_t)s_base) >> s_shift);
     if (p >= s_count) return 0;
-    if (s_prot[p]) {
+    if (__atomic_load_n(&s_prot[p], __ATOMIC_ACQUIRE)) {
         wp_open(p, wp_now_ms(), 1);
         __atomic_add_fetch(&s_faults, 1u, __ATOMIC_RELAXED);
         return 1;

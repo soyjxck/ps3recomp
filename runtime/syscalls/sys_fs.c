@@ -6,6 +6,7 @@
 #include "sys_fs.h"
 #include "../../libs/filesystem/edat.h"
 #include "../memory/vm.h"
+#include "../platform/guest_path.h"
 #include "../platform/ps3_dev_flash.h"
 #include "../memory/vm_watch_hooks.h"
 #include <errno.h>
@@ -268,6 +269,10 @@ static void ps3game_fallback(char* path, size_t cap)
 
 void sys_fs_translate_path(const char* ps3_path, char* host_path, int host_path_size)
 {
+    if (ps3_guest_parent_component(ps3_path)) {
+        if (host_path_size > 0) host_path[0] = 0;
+        return;
+    }
     /* /dev/null / dev/null device mapping */
     if (ps3_path && (strcmp(ps3_path, "/dev/null") == 0 || strcmp(ps3_path, "dev/null") == 0)) {
 #ifdef _WIN32
