@@ -78,6 +78,33 @@ int main(int argc, char** argv)
 
     const uint32_t A = 0x10008, A_LINE_OTHER = 0x10040, B = 0x10108;
     if (!resv_off) {
+        /* Race a load-reserve against an SPU-style line write. The reader
+         * may see the new value or lose its reservation, never miss both.
+         * No test-side fence between the write and the actual line scan. */
+        std::atomic<long> start{0}, finished{0};
+        std::thread writer([&] {
+            for (long n = 1; n <= rounds; ++n) {
+                while (start.load(std::memory_order_acquire) != n) {}
+                if (n & 1) __atomic_store_n((uint32_t*)(arena + A), 1u, __ATOMIC_RELAXED);
+                else __atomic_store_n((uint64_t*)(arena + A), 1ull, __ATOMIC_RELAXED);
+                ppu_resv_break_line(A_LINE_OTHER);
+                finished.store(n, std::memory_order_release);
+            }
+        });
+        g_active_ctx = &g_main;
+        for (long n = 1; n <= rounds; ++n) {
+            std::memset(arena + A, 0, 8);
+            __atomic_store_n(&g_main.reserve_addr, 0, __ATOMIC_RELAXED);
+            g_main.gpr[4] = A;
+            start.store(n, std::memory_order_release);
+            if (n & 1) func_00001000(&g_main);
+            else func_00003000(&g_main);
+            while (finished.load(std::memory_order_acquire) != n) {}
+            CHECK(g_main.gpr[3] || __atomic_load_n(&g_main.reserve_addr, __ATOMIC_RELAXED) != A);
+        }
+        writer.join();
+        std::memset(arena + A, 0, 8);
+
         /* A successful store-conditional breaks another context's reservation. */
         on_thread([&] { ll(g_other, A); });
         ll(g_main, A); CHECK(sc(g_main, A, 5));
@@ -151,10 +178,6 @@ int main(int argc, char** argv)
             while (!stop.load(std::memory_order_relaxed)) {
                 if (n++ & 1) ll(c, W2);              /* move the count between lines */
                 ll(c, W);
-                /* The lifted lwarx publishes reserve_addr with a plain store:
-                 * order it before reading `done` (the runtime's breaks are
-                 * best effort against that store, see ppu_resv_break_store). */
-                std::atomic_thread_fence(std::memory_order_seq_cst);
                 const long d0 = done.load();
                 for (volatile unsigned i = 0; i < (n & 255); i = i + 1) {}
                 const long d1 = done.load();
