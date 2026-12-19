@@ -16,6 +16,7 @@
 #include <cstring>
 #include <cstdint>
 #include <pthread.h>
+#include <thread>
 #include <sched.h>
 #include <sys/mman.h>
 #include "win32_compat.h"
@@ -41,6 +42,7 @@ void (*g_ppu_thread_entry_trampoline)(uint32_t, uint64_t, uint32_t, uint64_t);
 const func_entry function_table[1] = {{0, nullptr, nullptr}};   // no lifted program: registered by hand below
 const uint64_t function_table_count = 0;
 uint32_t ps3_hle_count(void) { return 0; }
+void ppu_resv_break_line(uint32_t);
 void ppu_register_function(uint64_t addr, void (*fn)(ppu_context*));
 uint64_t ppu_guest_call(uint32_t opd, uint64_t, uint64_t, uint64_t, uint64_t,
                         uint64_t, uint64_t, uint64_t, uint64_t);
@@ -90,6 +92,14 @@ static int intact(uint32_t sp, uint32_t tag)
 static uint32_t s_churn_sp;
 static void callback(ppu_context* ctx)
 {
+    // A different host thread must be able to break this callback's reservation.
+    if (ctx->gpr[4] != 2) {
+        const uint32_t ea = 0x20000 + (uint32_t)ctx->gpr[3] * 128;
+        __atomic_store_n(&ctx->reserve_addr, ea, __ATOMIC_RELAXED);
+        std::thread writer([ea] { ppu_resv_break_line(ea); });
+        writer.join();
+        if (__atomic_load_n(&ctx->reserve_addr, __ATOMIC_RELAXED) == ea) std::abort();
+    }
     if (ctx->gpr[4] == 2) { s_churn_sp = (uint32_t)ctx->gpr[1]; return; }
     const int t = (int)ctx->gpr[3];
     const uint32_t sp = (uint32_t)ctx->gpr[1];

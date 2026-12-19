@@ -21,9 +21,11 @@ extern "C" int ppu_guest_call_ct_checked(uint32_t c,uint32_t t,uint64_t a,uint64
 #include <cassert>
 #include <cstdio>
 #include <stdexcept>
+struct callback_context { ppu_context ctx{}; callback_context* owner=this; };
 using ppu_fn=void(*)(ppu_context*);
 static ppu_context* g_active_ctx=nullptr;
 static void(*g_trampoline_fn)(void*)=nullptr;
+#define PPU_TRAMPOLINE(ctx) g_trampoline_fn
 #define PPU_TLS_TP 0x74000130
 static uint32_t ppu_cb_stack_sp(ppu_context*) { return 0x50000; }
 static unsigned calls=0;static bool throwing=false,trampoline=false;
