@@ -1095,6 +1095,15 @@ static inline bool ppu_resv_line_clear(ppu_context* self, uint32_t ea)
  * Best-effort/unlocked: the break is a single word write; a concurrent stwcx
  * recheck reads reserve_addr under its slot lock and the value-CAS backstops the
  * narrow race. Skips already-invalid slots. */
+static inline void resv_invalidate(ppu_context* c, uint32_t base, uint32_t mask)
+{
+    uint64_t a = __atomic_load_n(&c->reserve_addr, __ATOMIC_RELAXED);
+    /* A different reservation may have replaced the one we just saw. */
+    while (a < PPU_RESV_INVALID && ((uint32_t)a & mask) == base) {
+        if (__atomic_compare_exchange_n(&c->reserve_addr, &a, PPU_RESV_INVALID, false,
+                                        __ATOMIC_RELAXED, __ATOMIC_RELAXED)) break;
+    }
+}
 extern "C" void ppu_resv_break_store(uint64_t ea)
 {
     if (ppu_resv_line_clear(nullptr, (uint32_t)ea)) return;   /* opt-in, see ppu_resv_open_note */
@@ -1102,8 +1111,7 @@ extern "C" void ppu_resv_break_store(uint64_t ea)
     long n = __atomic_load_n(&g_resv_ctx_n, __ATOMIC_ACQUIRE);
     for (long i = 0; i < n; i++) {
         ppu_context* c = g_resv_ctxs[i];
-        if (c && c->reserve_addr < PPU_RESV_INVALID && ((uint32_t)c->reserve_addr & ~3u) == a)
-            c->reserve_addr = PPU_RESV_INVALID;
+        if (c) resv_invalidate(c, a, ~3u);
     }
 }
 /* Break every PPU reservation in ea's 128-byte line, except the calling
@@ -1115,15 +1123,16 @@ extern "C" void ppu_resv_break_store(uint64_t ea)
  * Called (via spu_coh_notify_write) for every write to an SPU-reserved line. */
 extern "C" void ppu_resv_break_line(uint32_t ea)
 {
+    /* Publish the line write before even the fast-path check. Paired with
+     * address publication before lwarx/ldarx read the reserved value. */
+    std::atomic_thread_fence(std::memory_order_seq_cst);
     const uint32_t line = ea & ~127u;
     ppu_context* self = g_active_ctx;
     if (ppu_resv_line_clear(self, ea)) return;   /* opt-in, see ppu_resv_open_note */
     long n = __atomic_load_n(&g_resv_ctx_n, __ATOMIC_ACQUIRE);
     for (long i = 0; i < n; i++) {
         ppu_context* c = g_resv_ctxs[i];
-        if (c && c != self && c->reserve_addr < PPU_RESV_INVALID &&
-            ((uint32_t)c->reserve_addr & ~127u) == line)
-            c->reserve_addr = PPU_RESV_INVALID;
+        if (c && c != self) resv_invalidate(c, line, ~127u);
     }
 }
 static inline volatile LONG* resv_slot(uint64_t ea) { return &g_resv_locks[((uint32_t)ea >> 4) & (PPU_RESV_LOCKS - 1)]; }
@@ -1139,7 +1148,7 @@ static inline void ppu_resv_break(uint64_t addr)   /* MUST hold g_resv_lock */
     long n = __atomic_load_n(&g_resv_ctx_n, __ATOMIC_ACQUIRE);
     for (long i = 0; i < n; i++) {
         ppu_context* c = g_resv_ctxs[i];
-        if (c && c->reserve_addr == a) c->reserve_addr = PPU_RESV_INVALID;
+        if (c) resv_invalidate(c, (uint32_t)a, ~0u);
     }
 }
 /* RESV_DIAG: detect a stwcx whose ctx isn't in the registry -- if that fires,
@@ -1157,7 +1166,7 @@ static inline int resv_diag() { static int v = -1; if (v < 0) v = getenv("RESV_D
  * waiting" from before the task parked, and never signals it. */
 static inline int resv_still_held(ppu_context* self, uint64_t ea)
 {
-    return !self || self->reserve_addr == (uint32_t)ea;
+    return !self || __atomic_load_n(&self->reserve_addr, __ATOMIC_RELAXED) == (uint32_t)ea;
 }
 static void resv_check_reg(ppu_context* self)
 {
@@ -1221,7 +1230,7 @@ extern "C" int ppu_stwcx32_ctx(ppu_context* self, uint64_t ea, uint32_t expected
     if (resv_diag() && self) resv_check_reg(self);
     volatile LONG* L = resv_slot(ea);
     resv_lock(L);
-    if (self && self->reserve_addr != (uint32_t)ea) { resv_unlock(L); return 0; }   /* reservation lost */
+    if (self && __atomic_load_n(&self->reserve_addr, __ATOMIC_RELAXED) != (uint32_t)ea) { resv_unlock(L); return 0; }   /* reservation lost */
     /* On a line an SPU has reserved, take the lock-line lock around the CAS and
      * notify: the same serialization the coherent stores use, so a PPU commit
      * cannot land inside an SPU PUTLLC's compare/commit window (nor the
@@ -1311,7 +1320,7 @@ extern "C" int ppu_stdcx64_ctx(ppu_context* self, uint64_t ea, uint64_t expected
     if (resv_diag() && self) resv_check_reg(self);
     volatile LONG* L = resv_slot(ea);   /* ea and ea+4 share a 16-byte-block slot */
     resv_lock(L);
-    if (self && self->reserve_addr != (uint32_t)ea) { resv_unlock(L); return 0; }
+    if (self && __atomic_load_n(&self->reserve_addr, __ATOMIC_RELAXED) != (uint32_t)ea) { resv_unlock(L); return 0; }
     int coh = spu_coh_is_reserved((uint32_t)ea);
     if (coh) {
         spu_lockline_lock();
