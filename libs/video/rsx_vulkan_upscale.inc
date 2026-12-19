@@ -664,10 +664,13 @@ static void eng_two_draw(void)
                          ? &s_pipe[r->pipeline - 1] : NULL;
     const rsx_be_render_state* rs = p ? &p->rs : NULL;
     const u32 cm = rs ? rs->color_mask : 0;
-    const int zwrite = rs && rs->depth_test && rs->depth_write;
+    /* EDS removes depth state from the pipeline key. Use this draw's values. */
+    const int dt = s_has_eds ? r->eds_depth_test : (rs && rs->depth_test);
+    const int dw = s_has_eds ? r->eds_depth_write : (rs && rs->depth_write);
+    const int zwrite = rs && dt && dw;
     const int wall0 = (cm & 0xFFu) && ((cm >> 8) & 0xFFu) && ((cm >> 16) & 0xFFu) && ((cm >> 24) & 0xFFu);
     const int blend0 = rs && rs->blend_enable;
-    const int ztest = rs && (rs->depth_test || rs->stencil_enable);
+    const int ztest = rs && (dt || rs->stencil_enable);
     EngObj* d = r->nrt == 1 ? eng_obj(r->rt[0]) : NULL;
     const u32 dh = d && d->kind == OBJ_COLOR && d->disp ? r->rt[0] : 0;
     const EngObj* z = eng_obj(r->depth);
@@ -921,7 +924,13 @@ static int eng_up_fsr3(const EngRecord* r, const EngUpInfo* u)
     }
     s_up_fsr3_used = 1;
     const float ko[4] = { 0.0f, 1.0f, 0.0f, 0.0f };   /* (sharpened by FSR; linear light encoded) */
-    return eng_up_pass(s_taa_out_pso, r->resolve_dst, &u->up_out, 1, ko, 4);
+    const int resolved = eng_up_pass(s_taa_out_pso, r->resolve_dst, &u->up_out, 1, ko, 4);
+    static int reported;
+    if (resolved && !reported) {
+        fprintf(stderr, "[rsx engine/vulkan] FSR 3.1 dispatch and resolve recorded (EDS=%d)\n", (int)s_has_eds);
+        reported = 1;
+    }
+    return resolved;
 #else
     (void)r; (void)u;
     return 0;
