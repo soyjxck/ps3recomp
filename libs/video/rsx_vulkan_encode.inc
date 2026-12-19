@@ -2589,7 +2589,9 @@ static void eng_submit(u32 present_surface, int wait)
                 }
             }
         }
-        if (src && s_swap && !s_surface_lost && !s_chain_stale) {
+        /* A carried image has no sampling view for the HDR conversion pass.
+         * Hold the last converted frame until a sampleable surface arrives. */
+        if (src && !(carried && s_hdr_on) && s_swap && !s_surface_lost && !s_chain_stale) {
 #ifdef __ANDROID__
             if (!__atomic_load_n(&s_fg_resume, __ATOMIC_ACQUIRE) &&
                 __atomic_exchange_n(&s_fg_turbo_pending, 0, __ATOMIC_ACQ_REL))
