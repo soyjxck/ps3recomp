@@ -3187,6 +3187,8 @@ static DWORD WINAPI eng_warmup_thread_win(LPVOID arg)
 static void eng_warmup_start(void)
 {
     const char* off = getenv("RSX_VK_WARMUP");
+    const char* workers = getenv("RSX_VK_WARMUP_THREADS");
+    if (workers && strcmp(workers, "0") == 0) off = "0";
     char** lines = NULL;
     u32 n = 0;
     AcquireSRWLockExclusive(&s_pl_lock);
