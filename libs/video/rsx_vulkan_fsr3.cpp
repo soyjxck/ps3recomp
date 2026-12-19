@@ -57,6 +57,16 @@
 /* the shaders: third_party/fidelityfx_vk/gen_ffx_shaders.py, in place of the
  * SDK's FidelityFX_SC permutation tables */
 #include "ffx_fsr3upscaler_vk.h"
+#ifdef _WIN32
+#include <FidelityFX/host/ffx_frameinterpolation.h>
+#include <FidelityFX/host/ffx_opticalflow.h>
+#include "ffx_shaders_vk.h"
+#ifdef PS3RECOMP_DLSS
+#define NOMINMAX
+#include <windows.h>
+#include <nvsdk_ngx_helpers_vk.h>
+#endif
+#endif
 
 namespace {
 
@@ -261,6 +271,16 @@ bool wait_ring(uint64_t fence)
 extern "C" FfxErrorCode ffxGetPermutationBlobByIndex(FfxEffect effect, FfxPass pass, FfxBindStage, uint32_t options,
                                                      FfxShaderBlob* out)
 {
+#ifdef _WIN32
+    if (effect == FFX_EFFECT_FRAMEINTERPOLATION && (unsigned)pass < FFX_FRAMEINTERPOLATION_PASS_COUNT) {
+        memcpy(out, &ffx_fi_blobs[(options & (1u << 2)) != 0][pass], sizeof *out);
+        return FFX_OK;
+    }
+    if (effect == FFX_EFFECT_OPTICALFLOW && (unsigned)pass < FFX_OPTICALFLOW_PASS_COUNT) {
+        memcpy(out, &ffx_of_blobs[pass], sizeof *out);
+        return FFX_OK;
+    }
+#endif
     const uint32_t passes = (uint32_t)(sizeof ffx_fu_blobs[0] / sizeof ffx_fu_blobs[0][0]);
     if (effect != FFX_EFFECT_FSR3UPSCALER || (uint32_t)pass >= passes || !ffx_fu_blobs[0][pass].data) {
         fprintf(stderr, "[rsx engine/vulkan] fsr3: no shader for effect %d pass %d\n", (int)effect, (int)pass);
@@ -342,6 +362,9 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL rsx_ffx_vkGetDeviceProcAddr(VkDevice d,
 
 /* ---- the engine's side (rsx_vulkan_fsr3.h) ---- */
 
+#ifdef _WIN32
+#include "rsx_vulkan_windows.inc"
+#endif
 extern "C" int rsx_vk_fsr3_built(void) { return 1; }
 
 extern "C" void rsx_vk_fsr3_set_device(const rsx_vk_fsr3_device* d)
@@ -374,6 +397,16 @@ extern "C" int rsx_vk_fsr3_dispatch(const rsx_vk_fsr3_frame* f)
         F.failed = true;
         return 0;
     }
+#ifdef _WIN32
+    if (f->generate) fg_prepare(f);
+#ifdef PS3RECOMP_DLSS
+    if (f->dlss && !N.failed) {
+        if (dlss_run(f)) return 1;
+        N.failed = true;
+        log_line("DLSS unavailable, falling back to FSR 3.1");
+    }
+#endif
+#endif
     bool fresh = false;
     if (!F.live || f->w != F.w || f->h != F.h || f->ow != F.ow || f->oh != F.oh) {
         if (F.live) {
@@ -437,6 +470,12 @@ extern "C" int rsx_vk_fsr3_dispatch(const rsx_vk_fsr3_frame* f)
 
 extern "C" void rsx_vk_fsr3_release(void)
 {
+#ifdef _WIN32
+    fg_destroy();
+#ifdef PS3RECOMP_DLSS
+    dlss_destroy();
+#endif
+#endif
     if (F.waits)
         fprintf(stderr, "[rsx engine/vulkan] fsr3: %llu dispatches waited for an earlier one's submission\n",
                 (unsigned long long)F.waits);

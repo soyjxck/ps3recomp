@@ -271,6 +271,10 @@ static float s_scale = 1.0f;
  * any of this is in effect; s_up_mode: the upscaler, as this engine has it. */
 static float s_out_scale = 1.0f;
 static int s_split, s_up_mode;
+#if defined(_WIN32) && defined(PS3RECOMP_VK_FSR3)
+#define ENG_VK_FG 1
+static int s_vk_fg, s_vk_dlss;
+#endif
 static int eng_object_motion_wanted(void);   /* rsx_vulkan_upscale.inc */
 extern volatile int g_rsx_display_reload;   /* rsx_draw_engine.c */
 extern float g_rsx_backend_scale;           /* rsx_draw_engine.c */
@@ -328,6 +332,12 @@ static void eng_read_scale(void)
         asked = RSX_UPSCALE_OFF;
     }
 #endif
+#ifdef ENG_VK_FG
+    s_vk_fg = rsx_framegen_mode()==1 && (asked == RSX_UPSCALE_OFF || asked == RSX_UPSCALE_FSR3 ||
+                                         asked == RSX_UPSCALE_DLSS);
+    s_vk_dlss = asked == RSX_UPSCALE_DLSS;
+    if (s_vk_dlss || (s_vk_fg && asked == RSX_UPSCALE_OFF)) asked = RSX_UPSCALE_FSR3;
+#endif
     s_up_mode = asked;
     { static int said_mode = -1;
       const int present_up = asked == RSX_UPSCALE_FSR1;
@@ -354,6 +364,13 @@ static void eng_read_scale(void)
     const int present_up = asked == RSX_UPSCALE_FSR1;
     s_scale = s_out_scale;
     s_split = 0;
+#ifdef ENG_VK_FG
+    /* Keep the HDR highlight plane at native size. Frame interpolation
+     * operates on the game's SDR image before the HDR composite. */
+    if (d <= 0.0f && (s_vk_fg || s_vk_dlss) && (hdr_on || rsx_upscale_mode()==RSX_UPSCALE_OFF)) {
+        s_split = 1;
+    } else
+#endif
     if (hdr_on) {
         /* The highlight plane is the composite's own size: no scene fraction
          * and no upscaler (the present path's included), as before. Dynamic

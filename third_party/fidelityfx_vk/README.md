@@ -1,4 +1,4 @@
-# AMD FidelityFX SDK 1.1.4 (FSR 3.1 upscaler subset), for the Vulkan engine
+# AMD FidelityFX SDK 1.1.4 (FSR 3.1 upscaling and frame generation), for the Vulkan engine
 
 From <https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/tree/v1.1.4> (commit
 `c6efa6bf7f2027b3ec94f28578bb5965eabb9e55`), MIT (`LICENSE.txt`, Copyright (C) 2024 Advanced Micro Devices, Inc.),
@@ -13,8 +13,9 @@ What is here (`source.json` lists every file with its hash):
 
 - `sdk/include/FidelityFX/host`: the SDK's public headers, all of them, unchanged but one (below), because they include
   each other; `gpu`: the shader headers of the FSR 3 upscaler, SPD (which the upscaler's pyramids include), FSR 1
-  (whose RCAS the upscaler uses) and the common ones. TotK Recomp's frame interpolation and optical flow parts are not
-  taken.
+  (whose RCAS the upscaler uses) and the common ones. Windows also builds the SDK's optical flow and frame interpolation
+  components. Their GLSL sources and compiled SPIR-V table in `spirv/ffx_shaders_vk.h` come from the same
+  TotK Recomp revision. Its `tools/ffx_shaders.py` regenerates the table.
 - `sdk/src/components/fsr3upscaler`: the upscaler.
 - `sdk/src/backends/vk/ffx_vk.cpp` and its `shaders/fsr3upscaler` (GLSL).
 - `sdk/src/shared`: the SDK's assert, message, object-management and breadcrumb helpers.

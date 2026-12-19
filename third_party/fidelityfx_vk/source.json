@@ -17,7 +17,7 @@
       "license": "MIT, Copyright (c) 2026 Revivedx and the Savage Wind Recomp contributors, Copyright (c) 2026 Peiikai"
     }
   ],
-  "note": "The FSR 3.1 upscaler subset of TotK Recomp's copy of the SDK: the files below, compared with the tag's (line endings aside); README.md says what each change is.",
+  "note": "The FSR 3.1 upscaler, optical flow and interpolation subset of TotK Recomp's copy of the SDK: the files below, compared with the tag's (line endings aside); README.md says what each change is.",
   "upstream_files": [
     {
       "path": "sdk/include/FidelityFX/gpu/brixelizer/ffx_brixelizer_host_gpu_shared.h",
@@ -561,7 +561,7 @@
     {
       "path": "README.md",
       "origin": "written for this repository, from TotK Recomp's README.md of the same folder",
-      "sha256": "ae4d8cadadca68acef7547d20c5e4a3ee8cae26aa61a6af9187bb135bce37998"
+      "sha256": "1fe517195d04490d47939e5b72f452e17b3258348f7904c3205aa22881974a4c"
     },
     {
       "path": "LICENSE-TotK-Recomp.txt",
@@ -572,6 +572,251 @@
       "path": "LICENSE-SavageWindRecomp.txt",
       "origin": "https://github.com/Revivedx/SavageWindRecomp LICENSE (default branch, read 2026-12-09), unchanged",
       "sha256": "dd43b1a9e7b006ba06f9bb9290a5c38a3ea175dae0f1dba63305a6245f7513b7"
+    },
+    {
+      "path": "sdk/include/FidelityFX/gpu/frameinterpolation/ffx_frameinterpolation.h",
+      "origin": "TotK Recomp a08476d1 runtime/third_party/FidelityFX, unchanged",
+      "sha256": "9b9280a86a00850e2930fd6e19442d2984aa36964dd22a077a328a573f7b4830"
+    },
+    {
+      "path": "sdk/include/FidelityFX/gpu/frameinterpolation/ffx_frameinterpolation_callbacks_glsl.h",
+      "origin": "TotK Recomp a08476d1 runtime/third_party/FidelityFX, unchanged",
+      "sha256": "e1e132729a80fe8e812c83d527056a17d62e7d815a79511465bfd1b0f8483095"
+    },
+    {
+      "path": "sdk/include/FidelityFX/gpu/frameinterpolation/ffx_frameinterpolation_callbacks_hlsl.h",
+      "origin": "TotK Recomp a08476d1 runtime/third_party/FidelityFX, unchanged",
+      "sha256": "001340a5c8e7873d830846474b340ab920b73eb981b1ee855de05b60c24cd6ac"
+    },
+    {
+      "path": "sdk/include/FidelityFX/gpu/frameinterpolation/ffx_frameinterpolation_common.h",
+      "origin": "TotK Recomp a08476d1 runtime/third_party/FidelityFX, unchanged",
+      "sha256": "3e0e8a8109e4ba19441216e1400d52370a37ab7a1520029d5456368df24a22cb"
+    },
+    {
+      "path": "sdk/include/FidelityFX/gpu/frameinterpolation/ffx_frameinterpolation_compute_game_vector_field_inpainting_pyramid.h",
+      "origin": "TotK Recomp a08476d1 runtime/third_party/FidelityFX, unchanged",
+      "sha256": "78b97b96fda75b0aa7c84dde5594eb63883e43c39dc098b8d05c648674a4b16e"
+    },
+    {
+      "path": "sdk/include/FidelityFX/gpu/frameinterpolation/ffx_frameinterpolation_compute_inpainting_pyramid.h",
+      "origin": "TotK Recomp a08476d1 runtime/third_party/FidelityFX, unchanged",
+      "sha256": "dd29e6171180b949342585bdfe70f8f8aec631058b19773432150f48da73d45b"
+    },
+    {
+      "path": "sdk/include/FidelityFX/gpu/frameinterpolation/ffx_frameinterpolation_debug_view.h",
+      "origin": "TotK Recomp a08476d1 runtime/third_party/FidelityFX, unchanged",
+      "sha256": "2ea6e00a345968b50e5aa89f4dbd2c1037eebb97066d9b322de6ed0afa024558"
+    },
+    {
+      "path": "sdk/include/FidelityFX/gpu/frameinterpolation/ffx_frameinterpolation_disocclusion_mask.h",
+      "origin": "TotK Recomp a08476d1 runtime/third_party/FidelityFX, unchanged",
+      "sha256": "5e7fe2cb7a60e838c6f0d2e009db2dfa5e09b2c2813e62726795cfb983bf0ea5"
+    },
+    {
+      "path": "sdk/include/FidelityFX/gpu/frameinterpolation/ffx_frameinterpolation_game_motion_vector_field.h",
+      "origin": "TotK Recomp a08476d1 runtime/third_party/FidelityFX, unchanged",
+      "sha256": "8f998e6c2a71e70bf54dc02db63cd64df6131ee6508b5dde702cce5320d467b4"
+    },
+    {
+      "path": "sdk/include/FidelityFX/gpu/frameinterpolation/ffx_frameinterpolation_inpainting.h",
+      "origin": "TotK Recomp a08476d1 runtime/third_party/FidelityFX, unchanged",
+      "sha256": "42cc6f6b11f98d4c2a827834da9707c43f5bc817f190aeb3b1a071c5b8ca1149"
+    },
+    {
+      "path": "sdk/include/FidelityFX/gpu/frameinterpolation/ffx_frameinterpolation_optical_flow_vector_field.h",
+      "origin": "TotK Recomp a08476d1 runtime/third_party/FidelityFX, unchanged",
+      "sha256": "950e5736eb49d0886f9c5703fa0bccea1210c8834170243f29b3d8a07cd1a8c3"
+    },
+    {
+      "path": "sdk/include/FidelityFX/gpu/frameinterpolation/ffx_frameinterpolation_reconstruct_dilated_velocity_and_previous_depth.h",
+      "origin": "TotK Recomp a08476d1 runtime/third_party/FidelityFX, unchanged",
+      "sha256": "80a8cc026cc9352185ffb7366fbc275f3957b1fef2e1fdf9345509e1188c5ff4"
+    },
+    {
+      "path": "sdk/include/FidelityFX/gpu/frameinterpolation/ffx_frameinterpolation_reconstruct_previous_depth.h",
+      "origin": "TotK Recomp a08476d1 runtime/third_party/FidelityFX, unchanged",
+      "sha256": "64bdc3e1b6e5278955c1ef66ed65918e11e05b1452d7411c6601ea7bd77edbcc"
+    },
+    {
+      "path": "sdk/include/FidelityFX/gpu/frameinterpolation/ffx_frameinterpolation_resources.h",
+      "origin": "TotK Recomp a08476d1 runtime/third_party/FidelityFX, unchanged",
+      "sha256": "aa9daea4d768cdc014de54bd42890673ffdef2d7d8cf796c986c2b873ad98ac9"
+    },
+    {
+      "path": "sdk/include/FidelityFX/gpu/frameinterpolation/ffx_frameinterpolation_setup.h",
+      "origin": "TotK Recomp a08476d1 runtime/third_party/FidelityFX, unchanged",
+      "sha256": "b8c785a0b09a8f148f12a19ca928f5a8178e82429c1f32e176ef300ae5e87493"
+    },
+    {
+      "path": "sdk/include/FidelityFX/gpu/opticalflow/ffx_opticalflow_callbacks_glsl.h",
+      "origin": "TotK Recomp a08476d1 runtime/third_party/FidelityFX, unchanged",
+      "sha256": "a6105db7ddfee06ab636dcd9a54e783d14e63980b844df64806f642eddce646b"
+    },
+    {
+      "path": "sdk/include/FidelityFX/gpu/opticalflow/ffx_opticalflow_callbacks_hlsl.h",
+      "origin": "TotK Recomp a08476d1 runtime/third_party/FidelityFX, unchanged",
+      "sha256": "9161766e8f639d573591362822b4ff6a06dbbbda4e412ce80d6b7fb12504260b"
+    },
+    {
+      "path": "sdk/include/FidelityFX/gpu/opticalflow/ffx_opticalflow_common.h",
+      "origin": "TotK Recomp a08476d1 runtime/third_party/FidelityFX, unchanged",
+      "sha256": "9d4b9466bf831e7d4a9c1c3e5e61af4977582c4e24439751eca8b866feadb33a"
+    },
+    {
+      "path": "sdk/include/FidelityFX/gpu/opticalflow/ffx_opticalflow_compute_luminance_pyramid.h",
+      "origin": "TotK Recomp a08476d1 runtime/third_party/FidelityFX, unchanged",
+      "sha256": "c5cda3dbbceffe27b9837952b04440a3095fb16fbe15092f8568b5b78f6c6d69"
+    },
+    {
+      "path": "sdk/include/FidelityFX/gpu/opticalflow/ffx_opticalflow_compute_optical_flow_v5.h",
+      "origin": "TotK Recomp a08476d1 runtime/third_party/FidelityFX, unchanged",
+      "sha256": "8360c1840cb067b47485cbef4853392eae5f8826e9de17fa50af746502acb7a0"
+    },
+    {
+      "path": "sdk/include/FidelityFX/gpu/opticalflow/ffx_opticalflow_compute_scd_divergence.h",
+      "origin": "TotK Recomp a08476d1 runtime/third_party/FidelityFX, unchanged",
+      "sha256": "c254d8777507fccfaffdcaad304d5bd484473c0b19f38e35a3d05396537aa7b6"
+    },
+    {
+      "path": "sdk/include/FidelityFX/gpu/opticalflow/ffx_opticalflow_filter_optical_flow_v5.h",
+      "origin": "TotK Recomp a08476d1 runtime/third_party/FidelityFX, unchanged",
+      "sha256": "b4818d2e0ad597d2dcfee9c3d4f2b513f483cebb94098012ececc01a7c126a61"
+    },
+    {
+      "path": "sdk/include/FidelityFX/gpu/opticalflow/ffx_opticalflow_generate_scd_histogram.h",
+      "origin": "TotK Recomp a08476d1 runtime/third_party/FidelityFX, unchanged",
+      "sha256": "0c941d937d2dcb87e423016fb41fe24c39e6b4884c74445e41a276cb282f2351"
+    },
+    {
+      "path": "sdk/include/FidelityFX/gpu/opticalflow/ffx_opticalflow_prepare_luma.h",
+      "origin": "TotK Recomp a08476d1 runtime/third_party/FidelityFX, unchanged",
+      "sha256": "6f3cec87a8ad0d68c2d8bd78e8b0862eea7143e708580946eea85cfbfe5a32a4"
+    },
+    {
+      "path": "sdk/include/FidelityFX/gpu/opticalflow/ffx_opticalflow_resources.h",
+      "origin": "TotK Recomp a08476d1 runtime/third_party/FidelityFX, unchanged",
+      "sha256": "cbb2a75305c6bb45d8efd2dd5b4e471529afed9005a8003eed39a330f2cfa079"
+    },
+    {
+      "path": "sdk/include/FidelityFX/gpu/opticalflow/ffx_opticalflow_scale_optical_flow_advanced_v5.h",
+      "origin": "TotK Recomp a08476d1 runtime/third_party/FidelityFX, unchanged",
+      "sha256": "8e1f3d2e2b98a25e836e1dadb97fcbba5b0b126a2113f1551be45cdc1e696d4d"
+    },
+    {
+      "path": "sdk/src/backends/vk/shaders/frameinterpolation/ffx_frameinterpolation_compute_game_vector_field_inpainting_pyramid_pass.glsl",
+      "origin": "TotK Recomp a08476d1 runtime/third_party/FidelityFX, unchanged",
+      "sha256": "0637a0d5ecf54a5e1b4161dc48db334c1cdf33a6cdd475b5262254d74d8dd506"
+    },
+    {
+      "path": "sdk/src/backends/vk/shaders/frameinterpolation/ffx_frameinterpolation_compute_inpainting_pyramid_pass.glsl",
+      "origin": "TotK Recomp a08476d1 runtime/third_party/FidelityFX, unchanged",
+      "sha256": "0641760d7ccc676c4cfbc8a5b958435933eb523bb736fcdd42d270d05e5cc180"
+    },
+    {
+      "path": "sdk/src/backends/vk/shaders/frameinterpolation/ffx_frameinterpolation_debug_view_pass.glsl",
+      "origin": "TotK Recomp a08476d1 runtime/third_party/FidelityFX, unchanged",
+      "sha256": "a4bc6277a40c00b847ad9b3dbea2114344ddec7caa1b976d83777735d3fab19f"
+    },
+    {
+      "path": "sdk/src/backends/vk/shaders/frameinterpolation/ffx_frameinterpolation_disocclusion_mask_pass.glsl",
+      "origin": "TotK Recomp a08476d1 runtime/third_party/FidelityFX, unchanged",
+      "sha256": "5e8a4eafecc3c4c72ba076e2c45ea066f9abf083f962a55bd62b3a4bdbdec9d1"
+    },
+    {
+      "path": "sdk/src/backends/vk/shaders/frameinterpolation/ffx_frameinterpolation_game_motion_vector_field_pass.glsl",
+      "origin": "TotK Recomp a08476d1 runtime/third_party/FidelityFX, unchanged",
+      "sha256": "30ba7806d9451d89f6568b670eee6f1c6cc0f3fb5d98a89f6fafb75f51595b37"
+    },
+    {
+      "path": "sdk/src/backends/vk/shaders/frameinterpolation/ffx_frameinterpolation_inpainting_pass.glsl",
+      "origin": "TotK Recomp a08476d1 runtime/third_party/FidelityFX, unchanged",
+      "sha256": "0e9e87f6f323c1e7284ea3dd86022035be1db37953a9b988feee57a45d4ffb38"
+    },
+    {
+      "path": "sdk/src/backends/vk/shaders/frameinterpolation/ffx_frameinterpolation_optical_flow_vector_field_pass.glsl",
+      "origin": "TotK Recomp a08476d1 runtime/third_party/FidelityFX, unchanged",
+      "sha256": "30279e09bba6c44051fd0e7d5c7e5e0606ff472c168985fba8250ab1eb6a874e"
+    },
+    {
+      "path": "sdk/src/backends/vk/shaders/frameinterpolation/ffx_frameinterpolation_pass.glsl",
+      "origin": "TotK Recomp a08476d1 runtime/third_party/FidelityFX, unchanged",
+      "sha256": "d7787ed6241e4f5f3951997abf6a35389dd9f215923306c81e8c4b3977c6cd0f"
+    },
+    {
+      "path": "sdk/src/backends/vk/shaders/frameinterpolation/ffx_frameinterpolation_reconstruct_and_dilate_pass.glsl",
+      "origin": "TotK Recomp a08476d1 runtime/third_party/FidelityFX, unchanged",
+      "sha256": "4728c67aeaf2b480668e2a54a5c0acd2780303ccfe86f3056c150bc97a7f52d7"
+    },
+    {
+      "path": "sdk/src/backends/vk/shaders/frameinterpolation/ffx_frameinterpolation_reconstruct_previous_depth_pass.glsl",
+      "origin": "TotK Recomp a08476d1 runtime/third_party/FidelityFX, unchanged",
+      "sha256": "b5fc5291656ed9770e22216fd90dddd354f17891b4ec84d300642c0584556cb5"
+    },
+    {
+      "path": "sdk/src/backends/vk/shaders/frameinterpolation/ffx_frameinterpolation_setup_pass.glsl",
+      "origin": "TotK Recomp a08476d1 runtime/third_party/FidelityFX, unchanged",
+      "sha256": "23f1bd8bb68060c2a5f95cd0261bbc42dce74054690e884bdda33a3aea7aa57e"
+    },
+    {
+      "path": "sdk/src/backends/vk/shaders/opticalflow/ffx_opticalflow_compute_luminance_pyramid_pass.glsl",
+      "origin": "TotK Recomp a08476d1 runtime/third_party/FidelityFX, unchanged",
+      "sha256": "09c878c33ddac648cff4669a8544016e233a5d6784f9ab08fb39085f23a26d3d"
+    },
+    {
+      "path": "sdk/src/backends/vk/shaders/opticalflow/ffx_opticalflow_compute_optical_flow_advanced_pass_v5.glsl",
+      "origin": "TotK Recomp a08476d1 runtime/third_party/FidelityFX, unchanged",
+      "sha256": "43adca846366f513cd65f818de14147cca58f0534fc8f1513b7db2c3f0611bcf"
+    },
+    {
+      "path": "sdk/src/backends/vk/shaders/opticalflow/ffx_opticalflow_compute_scd_divergence_pass.glsl",
+      "origin": "TotK Recomp a08476d1 runtime/third_party/FidelityFX, unchanged",
+      "sha256": "cb01c895ac97f986bcff9174574b2e7a37a913333f505f80f3d161b719a6bbfa"
+    },
+    {
+      "path": "sdk/src/backends/vk/shaders/opticalflow/ffx_opticalflow_filter_optical_flow_pass_v5.glsl",
+      "origin": "TotK Recomp a08476d1 runtime/third_party/FidelityFX, unchanged",
+      "sha256": "a313c2174790efc245ee722c2899f3743fef96ede28709ab636626930b66d4b5"
+    },
+    {
+      "path": "sdk/src/backends/vk/shaders/opticalflow/ffx_opticalflow_generate_scd_histogram_pass.glsl",
+      "origin": "TotK Recomp a08476d1 runtime/third_party/FidelityFX, unchanged",
+      "sha256": "aa831f7f27d7f49ed2da9476b2ad9e0daad79ea6ed59a5166c9ca5ba3ebc2d97"
+    },
+    {
+      "path": "sdk/src/backends/vk/shaders/opticalflow/ffx_opticalflow_prepare_luma_pass.glsl",
+      "origin": "TotK Recomp a08476d1 runtime/third_party/FidelityFX, unchanged",
+      "sha256": "4ce523b2c9596565f836cc1975404aedca0f3341f62d16316ddf9e4e4260218d"
+    },
+    {
+      "path": "sdk/src/backends/vk/shaders/opticalflow/ffx_opticalflow_scale_optical_flow_advanced_pass_v5.glsl",
+      "origin": "TotK Recomp a08476d1 runtime/third_party/FidelityFX, unchanged",
+      "sha256": "82637bbf53fe960034e972fc00d0621dfbca84d91f608c737e2a6d74252fdf77"
+    },
+    {
+      "path": "sdk/src/components/frameinterpolation/ffx_frameinterpolation.cpp",
+      "origin": "TotK Recomp a08476d1 runtime/third_party/FidelityFX, unchanged",
+      "sha256": "a0d322d4753cbf7f174fe945a18aef536c23ec4447a7e127de2fa3f5bbb75969"
+    },
+    {
+      "path": "sdk/src/components/frameinterpolation/ffx_frameinterpolation_private.h",
+      "origin": "TotK Recomp a08476d1 runtime/third_party/FidelityFX, unchanged",
+      "sha256": "e14534f233c2f824361f303fe9df82a2959dc871a482c064601cda5cc009f150"
+    },
+    {
+      "path": "sdk/src/components/opticalflow/ffx_opticalflow.cpp",
+      "origin": "TotK Recomp a08476d1 runtime/third_party/FidelityFX, unchanged",
+      "sha256": "4ffe3b19a4d1dea4f59e08cf2311441c6f3fc847c8ee161343a6aede5b5abb07"
+    },
+    {
+      "path": "sdk/src/components/opticalflow/ffx_opticalflow_private.h",
+      "origin": "TotK Recomp a08476d1 runtime/third_party/FidelityFX, unchanged",
+      "sha256": "7ec5a22c60d5525b1276442e6793c70b0f9ca7770484a4cef1b37031b27a9215"
+    },
+    {
+      "path": "spirv/ffx_shaders_vk.h",
+      "origin": "TotK Recomp a08476d1 runtime/third_party/FidelityFX, unchanged",
+      "sha256": "d005788d118b5205b968abb0c0f02fd5129e7162b0041504d3121daf2b11d1c3"
     }
   ]
 }

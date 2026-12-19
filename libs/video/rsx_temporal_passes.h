@@ -68,16 +68,23 @@ static const char kTemporalHLSL[] =
     "float2 ps_motion(VSOut i) : SV_Target {\n"
     "    const int2 p = int2(i.pos.xy);\n"
     "    const float d = zsrc.Load(int3(p, 0));\n"
-    "    if (k3.z > 0.5) {\n"
-    "        const float4 o = own.Load(int3(p, 0));\n"
-    "        if (o.a > 0.5 && abs(o.z - d) <= k3.w) return o.xy;\n"
-    "    }\n"
     "    const float2 uv = (float2(p) + 0.5) * k4.zw;\n"
     "    const float4 h = float4(uv, d, 1.0);\n"
     "    const float w = dot(k2, h);\n"
     "    if (w <= 1e-6) return float2(0.0, 0.0);\n"
     "    const float2 prev = float2(dot(k0, h), dot(k1, h)) / w * float2(0.5, -0.5) + 0.5;\n"
-    "    return prev - (uv - k3.xy);\n"
+    "    const float2 camera = prev - (uv - k3.xy);\n"
+    /* Identical skinned meshes can trade draw order. A mismatched previous
+     * pose projects part of an enemy onto another soldier across the screen.
+     * Reject extreme motion relative to the camera, so a fast pan alone
+     * never trips the guard. Measure distance in scene heights. */
+    "    if (k3.z > 0.5) {\n"
+    "        const float4 o = own.Load(int3(p, 0));\n"
+    "        const float2 delta = (o.xy - camera) * k4.xy;\n"
+    "        const float limit = k4.y * 0.125;\n"
+    "        if (o.a > 0.5 && abs(o.z - d) <= k3.w && dot(delta, delta) <= limit * limit) return o.xy;\n"
+    "    }\n"
+    "    return camera;\n"
     "}\n"
     /* ---- accumulation: k0.xy the scene's size, k0.zw its inverse; k1.xy
      * the frame's size, k1.zw its inverse; k2.xy the sub-pixel offset in

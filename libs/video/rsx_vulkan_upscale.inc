@@ -199,6 +199,11 @@ static int eng_up_pass(VkPipeline pso, u32 dst_h, const u32* tex, u32 n, const f
  * the surfaces' own motion (RGBA32F, the scene's). Objects without a guest
  * size, so eng_rescale leaves them alone; made again here when a size
  * changes; zeroed in the next list. */
+#ifdef ENG_VK_FG
+static u32 s_fg_scene, s_fg_output, s_fg_surface;
+static int s_fg_pair, s_fg_original, s_fg_consumed;
+static double s_fg_period, s_fg_last;
+#endif
 static u32 s_up_z_obj, s_mv_obj, s_hist_obj[2], s_up_in_obj, s_up_out_obj, s_om_obj;
 static u32 eng_up_target(u32* slot, VkFormat fmt, u32 w, u32 h, int storage)
 {
@@ -480,6 +485,12 @@ static int eng_up_info_make(u32 dh, const u32 sc[4])
         if (fsr) {
             ui = eng_up_target(&s_up_in_obj, VK_FORMAT_R16G16B16A16_SFLOAT, rw, rh, 0);
             uo = eng_up_target(&s_up_out_obj, VK_FORMAT_R16G16B16A16_SFLOAT, ow, oh, 1);
+#ifdef ENG_VK_FG
+            if (s_vk_fg) {
+                eng_up_target(&s_fg_scene, VK_FORMAT_R8G8B8A8_UNORM, ow, oh, 0);
+                eng_up_target(&s_fg_output, VK_FORMAT_R8G8B8A8_UNORM, ow, oh, 1);
+            }
+#endif
         } else {
             hp = eng_up_target(&s_hist_obj[s_hist_at], VK_FORMAT_R16G16B16A16_SFLOAT, ow, oh, 0);
             hn = eng_up_target(&s_hist_obj[!s_hist_at], VK_FORMAT_R16G16B16A16_SFLOAT, ow, oh, 0);
@@ -912,6 +923,11 @@ static int eng_up_fsr3(const EngRecord* r, const EngUpInfo* u)
     f.sharpness = sharp;
     f.fov_y = u->fov_y; f.z_near = u->z_near; f.z_far = u->z_far;
     f.fence = s_fence_value + 1u;   /* (the submit being recorded) */
+#ifdef ENG_VK_FG
+    f.color_view=ci->view; f.motion_view=mi->view; f.depth_view=zi->view; f.out_view=oi->view;
+    f.dlss=s_vk_dlss;
+    f.generate=s_vk_fg && s_fg_scene && s_fg_output;
+#endif
     const int ok = rsx_vk_fsr3_dispatch(&f);
     /* FSR bound pipelines and sets of its own: all of it is bound again */
     st_reset();
@@ -925,6 +941,15 @@ static int eng_up_fsr3(const EngRecord* r, const EngUpInfo* u)
     s_up_fsr3_used = 1;
     const float ko[4] = { 0.0f, 1.0f, 0.0f, 0.0f };   /* (sharpened by FSR; linear light encoded) */
     const int resolved = eng_up_pass(s_taa_out_pso, r->resolve_dst, &u->up_out, 1, ko, 4);
+#ifdef ENG_VK_FG
+    /* At native resolution the highlight plane follows this exact scene.
+     * The HDR shader separately verifies the colour at each pixel. */
+    if (resolved && s_hdr_on && s_plane_surface && eng_owner(s_plane_surface)==eng_owner(r->rt[0]) &&
+        f.w==f.ow && f.h==f.oh) s_plane_surface=r->resolve_dst;
+    if (resolved && f.generate && eng_up_pass(s_taa_out_pso, s_fg_scene, &u->up_out, 1, ko, 4))
+        s_fg_surface = r->resolve_dst;
+    if (f.dlss) return resolved;
+#endif
     static int reported;
     if (resolved && !reported) {
         fprintf(stderr, "[rsx engine/vulkan] FSR 3.1 dispatch and resolve recorded (EDS=%d)\n", (int)s_has_eds);
@@ -1341,8 +1366,12 @@ static void eng_encode_velocity(const EngRecord* r)
 /* The upscaler's own images let go (a new internal resolution, the end). */
 static void eng_up_release_objects(void)
 {
-    u32* slots[7] = { &s_up_z_obj, &s_mv_obj, &s_hist_obj[0], &s_hist_obj[1], &s_up_in_obj, &s_up_out_obj, &s_om_obj };
-    for (u32 i = 0; i < 7; i++) {
+    u32* slots[] = {
+#ifdef ENG_VK_FG
+        &s_fg_scene, &s_fg_output,
+#endif
+        &s_up_z_obj, &s_mv_obj, &s_hist_obj[0], &s_hist_obj[1], &s_up_in_obj, &s_up_out_obj, &s_om_obj };
+    for (u32 i = 0; i < sizeof slots/sizeof slots[0]; i++) {
         if (*slots[i] && eng_obj(*slots[i])) eng_obj_release(NULL, *slots[i]);
         *slots[i] = 0;
     }

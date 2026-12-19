@@ -39,6 +39,10 @@ typedef struct rsx_vk_fsr3_frame {
     VkCommandBuffer cb;
     VkImage color, depth, motion, out;
     uint32_t w, h, ow, oh;
+#ifdef _WIN32
+    VkImageView color_view, depth_view, motion_view, out_view;
+    int dlss, generate;
+#endif
     float jx, jy;                    /* the jitter the scene was drawn with, scene pixels (x right, y down) */
     float dt_ms;                     /* since the last upscaled frame */
     int reset;                       /* no usable history (a cut, a new size, the first frame) */
@@ -56,6 +60,11 @@ void rsx_vk_fsr3_set_device(const rsx_vk_fsr3_device* d);
  * descriptor sets of its own. 0 when it failed (logged): FSR stays off for
  * the run. */
 int  rsx_vk_fsr3_dispatch(const rsx_vk_fsr3_frame* f);
+#ifdef _WIN32
+int rsx_vk_interpolate(VkCommandBuffer cb, VkImage current, VkImage hudless, VkImage output,
+                       uint32_t w, uint32_t h, uint64_t fence);
+void rsx_vk_interpolation_gap(void);
+#endif
 /* Everything let go, before the device goes; harmless when nothing was made.
  * The GPU must be idle. */
 void rsx_vk_fsr3_release(void);
