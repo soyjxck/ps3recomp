@@ -5,6 +5,12 @@
 #include "trophy_pack.h"
 
 #include <stdio.h>
+#include <errno.h>
+#ifdef _WIN32
+#include <io.h>
+#else
+#include <unistd.h>
+#endif
 #include <stdlib.h>
 #include <string.h>
 
@@ -420,25 +426,36 @@ void trophy_unlocks_path(const char* storage_dir, const char* np_comm_id, char* 
 int trophy_unlocks_load(const char* json_path, TrophyUnlocks* u)
 {
     memset(u, 0, sizeof *u);
+    errno = 0;
     FILE* fp = tp_fopen(json_path, "rb");
-    if (!fp) return 0;   /* nothing yet */
+    if (!fp) return errno == ENOENT ? 0 : -1;
+    TrophyUnlocks parsed = {0};
     char line[512];
+    int list = 0, end = 0, closed = 0, ok = 1;
     while (fgets(line, sizeof line, fp)) {
-        const char* id_pos = strstr(line, "\"id\":");
-        if (!id_pos) continue;
-        unsigned tid = 0;
-        unsigned long long ts = 0;
-        if (sscanf(id_pos, "\"id\": %u", &tid) != 1 || tid >= TROPHY_PACK_MAX) continue;
-        const char* ts_pos = strstr(line, "\"timestamp\":");
-        if (ts_pos) sscanf(ts_pos, "\"timestamp\": %llu", &ts);
-        u->unlocked[tid] = 1;
-        u->at[tid] = (uint64_t)ts;
+        if (strstr(line, "\"trophies\":")) list = 1;
+        if (list && strchr(line, ']')) end = 1;
+        if (end && strchr(line, '}')) closed = 1;
+        const char* id = strstr(line, "\"id\":");
+        if (!id) continue;
+        unsigned tid;
+        unsigned long long ts;
+        const char* stamp = strstr(id, "\"timestamp\":");
+        if (!list || sscanf(id, "\"id\": %u", &tid)!=1 || tid>=TROPHY_PACK_MAX ||
+            !stamp || sscanf(stamp, "\"timestamp\": %llu",&ts)!=1 || strstr(id+1,"\"id\":")) {
+            ok = 0;
+            break;
+        }
+        parsed.unlocked[tid] = 1;
+        parsed.at[tid] = (uint64_t)ts;
     }
-    fclose(fp);
+    if (ferror(fp)) ok = 0;
+    if (fclose(fp) || !ok || !closed) return -1;
+    *u = parsed;
     return 0;
 }
 
-int trophy_unlocks_save(const char* json_path, const TrophyUnlocks* u, const char* np_comm_id)
+static int tp_write(const char* json_path, const TrophyUnlocks* u, const char* np_comm_id)
 {
     char tmp[1100];
     snprintf(tmp, sizeof tmp, "%s.tmp", json_path);
@@ -454,8 +471,36 @@ int trophy_unlocks_save(const char* json_path, const TrophyUnlocks* u, const cha
         first = 0;
     }
     fprintf(fp, "\n  ]\n}\n");
-    const int ok = fflush(fp) == 0;
-    fclose(fp);
+    int ok = fflush(fp) == 0 && !ferror(fp);
+#ifdef _WIN32
+    if (ok && _commit(_fileno(fp))) ok = 0;
+#else
+    if (ok && fsync(fileno(fp))) ok = 0;
+#endif
+    if (fclose(fp)) ok = 0;
     if (!ok || tp_rename(tmp, json_path) != 0) { remove(tmp); return -1; }
     return 0;
+}
+
+int trophy_unlocks_save(const char* path, const TrophyUnlocks* u, const char* id)
+{
+    /* Unlocks are monotonic. Re-read on every write, including Term, so a
+     * transient read failure at boot cannot replace existing progress. */
+    char backup[1024];
+    if (snprintf(backup,sizeof backup,"%s.bak",path) >= (int)sizeof backup-5) return -1;
+    TrophyUnlocks disk;
+    if (trophy_unlocks_load(path,&disk)) return -1;
+    int changed = 0, any = 0;
+    for (int i=0;i<TROPHY_PACK_MAX;i++) {
+        any |= disk.unlocked[i];
+        if (u->unlocked[i] && !disk.unlocked[i]) changed = 1;
+    }
+    if (any && !changed) return 0;
+    if (any && tp_write(backup,&disk,id)) return -1;
+    for (int i=0;i<TROPHY_PACK_MAX;i++) {
+        if (!u->unlocked[i] || disk.unlocked[i]) continue;
+        disk.unlocked[i] = 1;
+        disk.at[i] = u->at[i];
+    }
+    return tp_write(path,&disk,id);
 }
