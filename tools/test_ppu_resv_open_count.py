@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """PPU reservation breaks with PS3RECOMP_PPU_RESV_OPEN_COUNT off and on.
 
-Lifts lwarx and stwcx. with ppu_lifter.py --resv-open-count, builds them with
+Lifts lwarx, ldarx and stwcx. with ppu_lifter.py --resv-open-count, builds them with
 the real runtime/ppu/ppu_loader.cpp and runtime/ppu/tests/test_ppu_resv_open_count.cpp,
 and runs the driver with the counts off and on (with and without
 PPU_RESV_STORE=1). PPU_RESV_OFF=1 (plain value CAS) must make the stress
@@ -24,20 +24,26 @@ ROOT = Path(__file__).resolve().parents[1]
 def lift(open_count):
     lifter = L.PPULifter()
     lifter.resv_open_count = open_count
-    for addr, mnemonic, operands in ((0x1000, 'lwarx', 'r3,0,r4'), (0x2000, 'stwcx.', 'r5,0,r4')):
+    for addr, mnemonic, operands in ((0x1000, 'lwarx', 'r3,0,r4'), (0x2000, 'stwcx.', 'r5,0,r4'),
+                                      (0x3000, 'ldarx', 'r3,0,r4')):
         insns = [Instruction(addr, 0, mnemonic, operands), Instruction(addr + 4, 0, 'blr', '')]
         lifter.lift_function(insns, addr, addr + 8)
     return lifter.emit_header(), lifter.emit_source()
 
 
 def main():
-    if os.name == 'nt':
-        print('SKIP: driver builds with the POSIX toolchain')
-        return
     header, source = lift(False)
     assert 'ppu_resv_open_note' not in header + source, 'default lift must not change'
     header, source = lift(True)
-    assert source.count('ppu_resv_open_note(ctx, (uint32_t)ea)') == 1, 'lwarx must note its reservation'
+    assert source.count('ppu_resv_open_note(ctx, (uint32_t)ea)') == 2, 'both loads must note their reservation'
+    for width in (32, 64):
+        load = source.index(f'= vm_read{width}(ea)')
+        note = source.rindex('ppu_resv_open_note(ctx, (uint32_t)ea)', 0, load)
+        publish = source.index('__atomic_store_n(&ctx->reserve_addr', note, load)
+        assert 'PPU_FENCE(seq_cst)' in source[publish:load]
+    if os.name == 'nt':
+        print('PASS: load-reserve emission. SKIP: driver builds with the POSIX toolchain')
+        return
     with tempfile.TemporaryDirectory(prefix='ppu-resv-open-count-') as tmp:
         tmp = Path(tmp)
         (tmp / 'ppu_recomp.h').write_text(header)
