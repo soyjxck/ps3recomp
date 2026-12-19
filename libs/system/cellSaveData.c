@@ -93,6 +93,8 @@ static void ensure_dirs(const char* path)
     HOST_MKDIR(tmp);
 }
 
+#include "save_transaction.inc"
+
 static void build_save_path(char* buf, size_t buf_size, const char* dirName)
 {
     adopt_gamedata_root();
@@ -479,6 +481,7 @@ static u32 enumerate_save_dirs(const char* prefix, CellSaveDataDirList* dirList,
 
     adopt_gamedata_root();
     ensure_dirs(s_save_root);
+    if (!sd_recover()) return 0;
 
 #ifdef _WIN32
     {
@@ -579,13 +582,13 @@ static int pfd_has(const char* save_path, const char* name)
     return found;
 }
 
-static void pfd_add(const char* save_path, const char* name)
+static int pfd_add(const char* save_path, const char* name)
 {
-    if (pfd_has(save_path, name)) return;
+    if (pfd_has(save_path, name)) return 1;
     char path[1024];
     pfd_path(save_path, path, sizeof(path));
     FILE* fp = fopen(path, "ab");
-    if (fp) { fprintf(fp, "%s\n", name); fclose(fp); }
+    return fp && sd_finish(fp, fprintf(fp, "%s\n", name) > 0);
 }
 
 static u32 savedata_file_type(const char* save_path, const char* name)
@@ -715,9 +718,9 @@ static s32 process_file_op(const char* save_path, CellSaveDataFileSet* set)
         }
         if (set->fileOffset > 0) {
 #ifdef _MSC_VER
-            _fseeki64(fp, (long long)set->fileOffset, SEEK_SET);
+            if (_fseeki64(fp, (long long)set->fileOffset, SEEK_SET)) { fclose(fp); return CELL_SAVEDATA_ERROR_ACCESS_ERROR; }
 #else
-            fseeko(fp, (off_t)set->fileOffset, SEEK_SET);
+            if (fseeko(fp, (off_t)set->fileOffset, SEEK_SET)) { fclose(fp); return CELL_SAVEDATA_ERROR_ACCESS_ERROR; }
 #endif
         }
         size_t read_size = (size_t)set->fileSize;
@@ -739,7 +742,7 @@ static s32 process_file_op(const char* save_path, CellSaveDataFileSet* set)
             mode = "r+b";
         }
         FILE* fp = fopen(file_path, mode);
-        if (!fp) {
+        if (!fp && errno == ENOENT) {
             fp = fopen(file_path, "wb");
         }
         if (!fp) {
@@ -748,23 +751,23 @@ static s32 process_file_op(const char* save_path, CellSaveDataFileSet* set)
         }
         if (set->fileOffset > 0) {
 #ifdef _MSC_VER
-            _fseeki64(fp, (long long)set->fileOffset, SEEK_SET);
+            if (_fseeki64(fp, (long long)set->fileOffset, SEEK_SET)) { fclose(fp); return CELL_SAVEDATA_ERROR_ACCESS_ERROR; }
 #else
-            fseeko(fp, (off_t)set->fileOffset, SEEK_SET);
+            if (fseeko(fp, (off_t)set->fileOffset, SEEK_SET)) { fclose(fp); return CELL_SAVEDATA_ERROR_ACCESS_ERROR; }
 #endif
         }
         size_t write_size = (size_t)set->fileSize;
         if (write_size > set->fileBufSize) write_size = set->fileBufSize;
         size_t wrote = fwrite(set->fileBuf, 1, write_size, fp);
         int failed = wrote != write_size;
-        if (fclose(fp) != 0) failed = 1;
+        if (!sd_finish(fp, !failed)) failed = 1;
         if (!failed && set->fileType == CELL_SAVEDATA_FILETYPE_SECUREFILE)
-            pfd_add(save_path, name);
+            failed = !pfd_add(save_path, name);
         return failed ? CELL_SAVEDATA_ERROR_ACCESS_ERROR : (s32)wrote;
     }
 
     case CELL_SAVEDATA_FILEOP_DELETE:
-        remove(file_path);
+        if (remove(file_path) && errno != ENOENT) return CELL_SAVEDATA_ERROR_ACCESS_ERROR;
         return 0;
 
     default:
@@ -774,9 +777,9 @@ static s32 process_file_op(const char* save_path, CellSaveDataFileSet* set)
 
 /* Write PARAM.SFO as a real binary PSF (layout in ps3_psf.h). The old simplified text file was not a
  * PSF, so RPCS3 and a PS3 rejected the save. */
-static void write_param_sfo(const char* save_path, const CellSaveDataSystemFileParam* param)
+static int write_param_sfo(const char* save_path, const CellSaveDataSystemFileParam* param)
 {
-    if (!param) return;
+    if (!param) return 0;
 
     char sfo_path[1024];
     snprintf(sfo_path, sizeof(sfo_path), "%s/PARAM.SFO", save_path);
@@ -801,12 +804,11 @@ static void write_param_sfo(const char* save_path, const CellSaveDataSystemFileP
 
     uint8_t buf[4096];
     size_t n = ps3_psf_build(buf, sizeof buf, dir, title, sub, detail, param->attribute, lp);
-    if (!n) return;
+    if (!n) return 0;
 
     FILE* fp = fopen(sfo_path, "wb");
-    if (!fp) return;
-    fwrite(buf, 1, n, fp);
-    fclose(fp);
+    if (!fp) return 0;
+    return sd_finish(fp, fwrite(buf, 1, n, fp) == n);
 }
 
 /* Read PARAM.SFO: a binary PSF, or the old simplified text file that earlier builds wrote (existing saves keep
@@ -880,7 +882,7 @@ static s32 savedata_execute(const char* dirName, int is_save,
                              CellSaveDataFileCallback funcFile,
                              void* userdata)
 {
-    __atomic_add_fetch(&s_savedata_busy, 1, __ATOMIC_ACQ_REL);
+    if (__atomic_exchange_n(&s_savedata_busy, 1, __ATOMIC_ACQ_REL)) return CELL_SAVEDATA_ERROR_BUSY;
     const s32 r = savedata_execute_run(dirName, is_save, setBuf, funcStat, funcFile, userdata);
     __atomic_sub_fetch(&s_savedata_busy, 1, __ATOMIC_ACQ_REL);
     return r;
@@ -898,6 +900,10 @@ static s32 savedata_execute_run(const char* dirName, int is_save,
     char save_path[1024];
     build_save_path(save_path, sizeof(save_path), dirName);
 
+    if (!*dirName || *dirName == '.' || strpbrk(dirName, "/\\:") ||
+        strlen(s_save_root)+strlen(dirName)+CELL_SAVEDATA_FILENAME_SIZE+32 >= sizeof save_path)
+        return CELL_SAVEDATA_ERROR_PARAM;
+    if (!sd_recover() || sd_dir(save_path)<0) return CELL_SAVEDATA_ERROR_ACCESS_ERROR;
     int is_new = !dir_has_save(save_path);
 
     printf("[cellSaveData] %s dir='%s' (new=%d)\n",
@@ -983,13 +989,22 @@ static s32 savedata_execute_run(const char* dirName, int is_save,
         return CELL_SAVEDATA_ERROR_CBRESULT;
     }
 
+    char live[1024], old[1024];
+    if (is_save) {
+        strcpy(live,save_path);
+        if (!sd_stage(dirName,live,save_path,old)) {
+            free(fileList);
+            return CELL_SAVEDATA_ERROR_ACCESS_ERROR;
+        }
+    }
+
     /* Write PARAM.SFO if stat set provided params and we're saving */
     if (is_save && statSet.setParam) {
         ensure_dirs(save_path);
         CellSaveDataSystemFileParam params;
         memcpy(&params, statSet.setParam, sizeof(params));
         params.attribute = ps3_bswap32(params.attribute);
-        write_param_sfo(save_path, &params);
+        if (!write_param_sfo(save_path, &params)) { free(fileList); return CELL_SAVEDATA_ERROR_ACCESS_ERROR; }
     }
 
     /* Each NEXT callback requests one operation. LAST ends the sequence;
@@ -1019,6 +1034,7 @@ static s32 savedata_execute_run(const char* dirName, int is_save,
         return CELL_SAVEDATA_ERROR_CBRESULT;
     }
 
+    if (is_save && !sd_publish(live,save_path,old)) return CELL_SAVEDATA_ERROR_ACCESS_ERROR;
     printf("[cellSaveData] %s complete for '%s'\n",
            is_save ? "SAVE" : "LOAD", dirName);
     return CELL_OK;
@@ -1334,11 +1350,6 @@ s32 cellSaveDataAutoLoad2(u32 version, const char* dirName,
      * into guest BE memory and dispatch through g_ps3_guest_caller.
      * Even on first-run-no-data, the game observes funcStat fire with
      * isNewData=1 so its title state machine can advance. */
-    char save_path[1024];
-    build_save_path(save_path, sizeof(save_path), dirName);
-    int is_new = !dir_has_save(save_path);
-
-    (void)is_new;
     /* Full sequence: funcStat, then the funcFile loop that reads the files.
      * Stopping after funcStat (OK_NEXT) left a title with a save on disk
      * waiting for its data forever -- GH3's second boot sat on "Checking HDD".
@@ -1443,11 +1454,6 @@ s32 cellSaveDataAutoSave(u32 version, const char* dirName,
      * fires and returns a real result the game can act on. (Persisting the file
      * bytes needs the funcFile marshalling loop; the stat callback running is
      * the correct, honest first step and matches the load path's behaviour.) */
-    char save_path[1024];
-    build_save_path(save_path, sizeof(save_path), dirName);
-    int is_new = !dir_has_save(save_path);
-
-    (void)is_new;
     /* Run the whole sequence: funcStat, then the funcFile loop that writes the
      * files. Stopping after funcStat left the title waiting for file callbacks
      * that never came -- GH3 sat on "Saving..." forever after its first
@@ -1471,11 +1477,6 @@ s32 cellSaveDataAutoLoad(u32 version, const char* dirName,
     if (!dirName || !setBuf || !funcStat)
         return CELL_SAVEDATA_ERROR_PARAM;
 
-    char save_path[1024];
-    build_save_path(save_path, sizeof(save_path), dirName);
-    int is_new = !dir_has_save(save_path);
-
-    (void)is_new;
     /* Same as cellSaveDataAutoLoad2 above, including flОw's first-boot compat
      * return (it calls this old non-_2 variant). */
     s32 r = savedata_execute(dirName, 0, setBuf, funcStat, funcFile, userdata);

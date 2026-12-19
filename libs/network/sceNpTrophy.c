@@ -190,7 +190,8 @@ static void trophy_load(TrophyContext* ctx)
 {
     char filepath[1024];
     trophy_get_filepath(ctx, filepath, sizeof(filepath));
-    trophy_unlocks_load(filepath, &ctx->u);
+    if (trophy_unlocks_load(filepath, &ctx->u) && trophy_unlocks_load(filepath, &ctx->u))
+        fprintf(stderr, "[sceNpTrophy] Unlocks unreadable, retrying before save\n");
     for (u32 i = ctx->total_trophies; i < SCE_NP_TROPHY_MAX_NUM_TROPHIES; i++) ctx->u.unlocked[i] = 0;
     printf("[sceNpTrophy] %u unlocked, from %s\n", (unsigned)trophy_count_unlocked(ctx), filepath);
 }
