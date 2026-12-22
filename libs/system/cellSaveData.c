@@ -75,6 +75,14 @@ static void adopt_gamedata_root(void)
         snprintf(s_save_root, sizeof(s_save_root), "%s/dev_hdd0/home/00000001/savedata", env);
 }
 
+static void savedata_mkdir(const char* path)
+{
+    HOST_STAT_T st;
+    if (!HOST_STAT(path, &st)) return;
+    if (HOST_MKDIR(path) && errno != EEXIST)
+        fprintf(stderr, "[cellSaveData] mkdir '%s': errno=%d\n", path, errno);
+}
+
 /* Ensure directory (and parents) exist */
 static void ensure_dirs(const char* path)
 {
@@ -86,11 +94,11 @@ static void ensure_dirs(const char* path)
         if (*p == '/' || *p == '\\') {
             char saved = *p;
             *p = '\0';
-            HOST_MKDIR(tmp);
+            savedata_mkdir(tmp);
             *p = saved;
         }
     }
-    HOST_MKDIR(tmp);
+    savedata_mkdir(tmp);
 }
 
 #include "save_transaction.inc"
@@ -713,7 +721,7 @@ static s32 process_file_op(const char* save_path, CellSaveDataFileSet* set)
     case CELL_SAVEDATA_FILEOP_READ: {
         FILE* fp = fopen(file_path, "rb");
         if (!fp) {
-            printf("[cellSaveData] file read: cannot open '%s'\n", file_path);
+            printf("[cellSaveData] file read: cannot open '%s' (errno=%d)\n", file_path, errno);
             return CELL_SAVEDATA_ERROR_ACCESS_ERROR;
         }
         if (set->fileOffset > 0) {
@@ -746,7 +754,7 @@ static s32 process_file_op(const char* save_path, CellSaveDataFileSet* set)
             fp = fopen(file_path, "wb");
         }
         if (!fp) {
-            printf("[cellSaveData] file write: cannot open '%s'\n", file_path);
+            printf("[cellSaveData] file write: cannot open '%s' (errno=%d)\n", file_path, errno);
             return CELL_SAVEDATA_ERROR_ACCESS_ERROR;
         }
         if (set->fileOffset > 0) {
@@ -760,6 +768,8 @@ static s32 process_file_op(const char* save_path, CellSaveDataFileSet* set)
         if (write_size > set->fileBufSize) write_size = set->fileBufSize;
         size_t wrote = fwrite(set->fileBuf, 1, write_size, fp);
         int failed = wrote != write_size;
+        if (failed) fprintf(stderr, "[cellSaveData] write '%s': %zu/%zu bytes (errno=%d)\n",
+                            file_path, wrote, write_size, errno);
         if (!sd_finish(fp, !failed)) failed = 1;
         if (!failed && set->fileType == CELL_SAVEDATA_FILETYPE_SECUREFILE)
             failed = !pfd_add(save_path, name);
@@ -903,6 +913,16 @@ static s32 savedata_execute_run(const char* dirName, int is_save,
     if (!*dirName || *dirName == '.' || strpbrk(dirName, "/\\:") ||
         strlen(s_save_root)+strlen(dirName)+CELL_SAVEDATA_FILENAME_SIZE+32 >= sizeof save_path)
         return CELL_SAVEDATA_ERROR_PARAM;
+    printf("[cellSaveData] %s path='%s'\n", is_save ? "SAVE" : "LOAD", save_path);
+#ifdef PS3RECOMP_HOST_CONSOLE
+    /* Fresh installs may have gamedata but no home or savedata tree yet.
+     * Establish the parent before probing the rollback and slot names. */
+    ensure_dirs(s_save_root);
+    if (sd_dir(s_save_root) != 1) {
+        fprintf(stderr, "[cellSaveData] unavailable save root '%s' (errno=%d)\n", s_save_root, errno);
+        return CELL_SAVEDATA_ERROR_ACCESS_ERROR;
+    }
+#endif
     if (!sd_recover() || sd_dir(save_path)<0) return CELL_SAVEDATA_ERROR_ACCESS_ERROR;
     int is_new = !dir_has_save(save_path);
 
@@ -993,6 +1013,7 @@ static s32 savedata_execute_run(const char* dirName, int is_save,
     if (is_save) {
         strcpy(live,save_path);
         if (!sd_stage(dirName,live,save_path,old)) {
+            fprintf(stderr, "[cellSaveData] stage '%s' failed (errno=%d)\n", live, errno);
             free(fileList);
             return CELL_SAVEDATA_ERROR_ACCESS_ERROR;
         }
@@ -1034,7 +1055,10 @@ static s32 savedata_execute_run(const char* dirName, int is_save,
         return CELL_SAVEDATA_ERROR_CBRESULT;
     }
 
-    if (is_save && !sd_publish(live,save_path,old)) return CELL_SAVEDATA_ERROR_ACCESS_ERROR;
+    if (is_save && !sd_publish(live,save_path,old)) {
+        fprintf(stderr, "[cellSaveData] publish '%s' failed (errno=%d)\n", live, errno);
+        return CELL_SAVEDATA_ERROR_ACCESS_ERROR;
+    }
     printf("[cellSaveData] %s complete for '%s'\n",
            is_save ? "SAVE" : "LOAD", dirName);
     return CELL_OK;
@@ -1343,8 +1367,10 @@ s32 cellSaveDataAutoLoad2(u32 version, const char* dirName,
     printf("[cellSaveData] AutoLoad2(version=%u, dir='%s')\n",
            version, dirName ? dirName : "<null>");
 
-    if (!dirName || !setBuf || !funcStat)
+    if (!dirName || !setBuf || !funcStat) {
+        printf("[cellSaveData] AutoLoad2 invalid arguments (dir=%d buf=%d stat=%d)\n", !!dirName, !!setBuf, !!funcStat);
         return CELL_SAVEDATA_ERROR_PARAM;
+    }
 
     /* funcStat is the GAME's guest-OPD address. Marshal StatGet/Set/CB
      * into guest BE memory and dispatch through g_ps3_guest_caller.
@@ -1364,7 +1390,9 @@ s32 cellSaveDataAutoLoad2(u32 version, const char* dirName,
      * compat return until that is understood -- it was dropped once already
      * in the fold merge and cost a boot regression. */
     s32 r = savedata_execute(dirName, 0, setBuf, funcStat, funcFile, userdata);
-    return r == CELL_SAVEDATA_ERROR_NODATA ? CELL_OK : r;
+    s32 result = r == CELL_SAVEDATA_ERROR_NODATA ? CELL_OK : r;
+    printf("[cellSaveData] AutoLoad2 result=0x%08x (operation=0x%08x)\n", (unsigned)result, (unsigned)r);
+    return result;
 }
 
 s32 cellSaveDataDelete2(u32 container)
@@ -1444,8 +1472,10 @@ s32 cellSaveDataAutoSave(u32 version, const char* dirName,
     (void)errDialog; (void)funcFile; (void)container;
     printf("[cellSaveData] AutoSave(version=%u, dir='%s')\n",
            version, dirName ? dirName : "<null>");
-    if (!dirName || !setBuf || !funcStat)
+    if (!dirName || !setBuf || !funcStat) {
+        printf("[cellSaveData] AutoSave invalid arguments (dir=%d buf=%d stat=%d)\n", !!dirName, !!setBuf, !!funcStat);
         return CELL_SAVEDATA_ERROR_PARAM;
+    }
 
     /* This used to return CELL_OK WITHOUT running funcStat -- the game believed
      * its profile saved while nothing happened (silent data loss). Run the
@@ -1459,7 +1489,9 @@ s32 cellSaveDataAutoSave(u32 version, const char* dirName,
      * that never came -- GH3 sat on "Saving..." forever after its first
      * autosave. savedata_execute marshals both callbacks through guest memory
      * (dispatch_func_stat_full / dispatch_func_file). */
-    return savedata_execute(dirName, 1, setBuf, funcStat, funcFile, userdata);
+    s32 r = savedata_execute(dirName, 1, setBuf, funcStat, funcFile, userdata);
+    printf("[cellSaveData] AutoSave result=0x%08x\n", (unsigned)r);
+    return r;
 }
 
 s32 cellSaveDataAutoLoad(u32 version, const char* dirName,

@@ -16,7 +16,12 @@ static int sd_finish(FILE* f, int ok)
 #else
     if (ok && fsync(fileno(f))) ok = 0;
 #endif
-    return fclose(f) == 0 && ok;
+    if (!ok) fprintf(stderr, "[cellSaveData] write/flush failed (errno=%d)\n", errno);
+    if (fclose(f) != 0) {
+        fprintf(stderr, "[cellSaveData] close failed (errno=%d)\n", errno);
+        return 0;
+    }
+    return ok;
 }
 
 static int sd_dir(const char* path)
@@ -28,7 +33,37 @@ static int sd_dir(const char* path)
     return (a & FILE_ATTRIBUTE_DIRECTORY) && !(a & FILE_ATTRIBUTE_REPARSE_POINT) ? 1 : -1;
 #else
     struct stat st;
-    if (lstat(path, &st)) return errno == ENOENT ? 0 : -1;
+    if (lstat(path, &st)) {
+        const int error = errno;
+        if (error == ENOENT) return 0;
+#ifdef PS3RECOMP_HOST_CONSOLE
+        /* Some console mounts do not report POSIX ENOENT for an absent
+         * entry. Confirm absence by listing the parent. Never infer it
+         * from a failed lookup of an existing or unreadable entry. */
+        char parent[1024];
+        const char* slash = strrchr(path, '/');
+        if (slash && slash != path && (size_t)(slash-path) < sizeof(parent)) {
+            memcpy(parent, path, slash-path);
+            parent[slash-path] = 0;
+            DIR* d = opendir(parent);
+            if (d) {
+                struct dirent* e;
+                do {
+                    errno = 0;
+                    e = readdir(d);
+                } while (e && strcmp(e->d_name, slash+1));
+                int absent = !e && !errno;
+                if (!closedir(d) && absent) {
+                    printf("[cellSaveData] confirmed missing '%s' (lstat errno=%d)\n", path, error);
+                    return 0;
+                }
+            }
+        }
+#endif
+        fprintf(stderr, "[cellSaveData] lstat '%s' failed (errno=%d)\n", path, error);
+        errno = error;
+        return -1;
+    }
     return S_ISDIR(st.st_mode) ? 1 : -1;
 #endif
 }
@@ -37,8 +72,12 @@ static int sd_sync_dir(const char* dir)
 {
 #ifndef _WIN32
     int fd = open(dir, O_RDONLY);
-    if (fd < 0) return 0;
+    if (fd < 0) {
+        fprintf(stderr, "[cellSaveData] open directory '%s' failed (errno=%d)\n", dir, errno);
+        return 0;
+    }
     int ok = fsync(fd) == 0 || errno == EINVAL;
+    if (!ok) fprintf(stderr, "[cellSaveData] sync directory '%s' failed (errno=%d)\n", dir, errno);
     close(fd);
     return ok;
 #else
@@ -52,7 +91,9 @@ static int sd_move(const char* a, const char* b)
 #ifdef _WIN32
     return MoveFileExA(a,b,MOVEFILE_WRITE_THROUGH) != 0;
 #else
-    return rename(a,b) == 0;
+    if (!rename(a,b)) return 1;
+    fprintf(stderr, "[cellSaveData] rename '%s' to '%s' failed (errno=%d)\n", a, b, errno);
+    return 0;
 #endif
 }
 
