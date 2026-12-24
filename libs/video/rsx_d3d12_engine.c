@@ -4427,6 +4427,9 @@ static void eng_vp_sc(const EngRecord* r, float f, u32 tw, u32 th, D3D12_VIEWPOR
     vp->Width = r->vp[2] * f;    vp->Height = r->vp[3] * f;
     vp->MinDepth = 0.0f; vp->MaxDepth = 1.0f;
     if (vp->Width <= 0.0f || vp->Height <= 0.0f) { vp->TopLeftX = vp->TopLeftY = 0.0f; vp->Width = (float)tw; vp->Height = (float)th; }
+    /* D3D12 floors the viewport edge; a full-surface viewport must cover the target. */
+    if (vp->TopLeftX <= 0.0f && vp->TopLeftX + vp->Width > (float)tw - 1.0f) { vp->TopLeftX = 0.0f; vp->Width = (float)tw; }
+    if (vp->TopLeftY <= 0.0f && vp->TopLeftY + vp->Height > (float)th - 1.0f) { vp->TopLeftY = 0.0f; vp->Height = (float)th; }
     u32 x = r->sc[0], y = r->sc[1], w = r->sc[2], h = r->sc[3];
     if (w && h && f != 1.0f) {
         const u32 x0 = (u32)((float)x * f + 0.5f), y0 = (u32)((float)y * f + 0.5f);
@@ -4435,6 +4438,8 @@ static void eng_vp_sc(const EngRecord* r, float f, u32 tw, u32 th, D3D12_VIEWPOR
     }
     if (w && h) { sc->left = (LONG)x; sc->top = (LONG)y; sc->right = (LONG)(x + w); sc->bottom = (LONG)(y + h); }
     else { sc->left = 0; sc->top = 0; sc->right = (LONG)tw; sc->bottom = (LONG)th; }
+    if (sc->right > (LONG)tw) sc->right = (LONG)tw;
+    if (sc->bottom > (LONG)th) sc->bottom = (LONG)th;
 }
 
 static ID3D12PipelineState* eng_pso_for(u32 pipeline, int cls, int unscaled);   /* below */
